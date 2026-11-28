@@ -162,6 +162,11 @@ function solutionIsReplaceable(q) {
  * @param {string} paperId
  * @returns {{ ok: boolean, cleared: number, kept: number, error?: string }}
  */
+/**
+ * After Quality check auto-repair: clear solutions that are still unreadable so Hybrid AI
+ * can fill the gaps. Covers coaching-institute PDFs, solutions on the same question PDF,
+ * and a separate answer-key / solutions PDF (from_paper). Never clears a hand edit.
+ */
 export function clearPoorInstituteSolutionsForHybrid(paperId) {
   const paper = getOfficialPyqPendingPaper(paperId)
   if (!paper) return { ok: false, cleared: 0, kept: 0, error: 'Paper not found.' }
@@ -175,7 +180,17 @@ export function clearPoorInstituteSolutionsForHybrid(paperId) {
     const src = String(q?.solutionSource ?? '')
     const sol = String(q?.solution ?? '').trim()
     if (!sol) return q
-    if (src !== 'institute' && src !== 'draft' && src !== 'ai_generated') {
+    if (q?.adminEdited === true || src === 'manual' || src === 'admin_edit') {
+      kept += 1
+      return q
+    }
+    const clearable =
+      src === 'institute' ||
+      src === 'draft' ||
+      src === 'ai_generated' ||
+      src === 'from_paper' ||
+      src === ''
+    if (!clearable) {
       kept += 1
       return q
     }

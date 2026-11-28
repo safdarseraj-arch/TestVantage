@@ -1368,10 +1368,13 @@ export default function OfficialPyqPending({ kind = 'official', embedded = false
         setError(result.error)
         return
       }
-      if (result.paper?.status === 'pending_review') {
+      if (result.paper?.status === 'pending_review' || result.paper?.status === 'approved') {
         const { persistOfficialPyqQualityRun } = await import('../utils/officialPyqLocalQuality.js')
+        const { clearPoorInstituteSolutionsForHybrid } = await import('../utils/officialPyqInstituteSolutions.js')
         const fresh = getOfficialPyqPendingPaper(paperId)
         if (fresh) persistOfficialPyqQualityRun(fresh)
+        // Same as Quality check: heal solutions from this answer PDF, clear unreadable leftovers.
+        clearPoorInstituteSolutionsForHybrid(paperId)
       }
       const left = result.noAnswer.length
         ? ` Still no answer: Q ${result.noAnswer.slice(0, 12).join(', ')}${result.noAnswer.length > 12 ? ' …' : ''} — Hybrid AI can fill them after Approve.`
@@ -1380,7 +1383,7 @@ export default function OfficialPyqPending({ kind = 'official', embedded = false
       setMessage(
         result.unchanged
           ? `“${fileName}” matches the answers already on this paper. Nothing new to add.${left}${partsNote}`
-          : `Read “${fileName}”: ${result.answers} answer(s) and ${result.solutions} solution(s) put on the questions, marked as printed on the paper.${left}${partsNote}`,
+          : `Read “${fileName}”: ${result.answers} answer(s) and ${result.solutions} solution(s) put on the questions, quality-checked, marked as printed on the paper.${left}${partsNote}`,
       )
       setPreviewReload((n) => n + 1)
       bump()
@@ -2060,8 +2063,8 @@ export default function OfficialPyqPending({ kind = 'official', embedded = false
                 )
                 setMessage(
                   rawPdfSols
-                    ? 'Quality check finished. Some institute solutions still look like raw PDF letters — use “Re-read institute with Mathpix” below (or add the PDF again). Hybrid AI fills only leftovers.'
-                    : 'Quality check and local fix finished. Unreadable institute solutions were cleared for Hybrid AI gap-fill.',
+                    ? 'Quality check finished (questions + solutions). Some solutions still look like raw PDF letters — use “Re-read institute with Mathpix” or add the answer/solutions PDF again. Hybrid AI fills only leftovers.'
+                    : 'Quality check and local fix finished for questions and solutions (same PDF or a separate answer/institute PDF). Unreadable solutions were cleared for Hybrid AI gap-fill.',
                 )
               } catch {
                 setError('Quality check could not finish. Try again.')
@@ -2172,7 +2175,8 @@ export default function OfficialPyqPending({ kind = 'official', embedded = false
                           Same idea as PYQ upload: <strong>Mathpix first</strong> for clear drawn maths. If solutions
                           are in <strong>three subject PDFs</strong>, select all three at once (max 3). FIITJEE font-junk
                           PDF text never becomes a student solution — only answers from that layer.{' '}
-                          <strong>Run quality check and fix</strong> is local only. If solutions still look like raw
+                          <strong>Run quality check and fix</strong> also auto-repairs solutions from the same paper
+                          PDF or a separate answer/institute PDF (local only). If solutions still look like raw
                           letters, press <strong>Re-read institute with Mathpix</strong>. Unreadable leftovers are
                           cleared so <strong>Hybrid AI</strong> fills only the remaining gap (~5–10%). The official
                           answer key always wins.

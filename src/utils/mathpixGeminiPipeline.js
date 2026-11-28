@@ -28,6 +28,18 @@ import {
   GEMINI_LIGHT_MODEL,
 } from './uploadLocalFirstPipeline.js'
 import { raceStepTimeout } from './ocrTimeout.js'
+import { stampBankQuestionsWithQuality } from './bankLocalQuality.js'
+
+/** Stamp OCR engine + run Official-PYQ-style quality check before Draft save. */
+function withBankQuality(questions, text, engine) {
+  const list = (Array.isArray(questions) ? questions : []).map((q) => ({
+    ...q,
+    ocrEngine: q.ocrEngine || engine || 'mathpix',
+    extractedRaw: q.extractedRaw || text,
+    preparedText: q.preparedText || text,
+  }))
+  return stampBankQuestionsWithQuality(list, text)
+}
 
 const GEMINI_STRUCTURE_MISSING =
   'OCR text is ready. Add GEMINI_API_KEY to onlinetest/.env, keep the bottom panel open, then press F5 so Gemini (flash-lite) can split questions if local split failed.'
@@ -225,6 +237,9 @@ export async function structureTextThenMaybeSave(rawText, opts = {}) {
       loadExistingBankSafe(),
       opts.paperMeta,
     )
+    if (opts.officialPyq !== true) {
+      questions = withBankQuality(questions, text, engine)
+    }
     let savedDrafts = []
     if (opts.saveToBank && questions.length && typeof window !== 'undefined') {
       savedDrafts = addUploadedQuestionsBulk(questions)
@@ -339,6 +354,9 @@ export async function structureTextThenMaybeSave(rawText, opts = {}) {
       ),
       text,
     ),
+  }
+  if (opts.officialPyq !== true) {
+    mapped = { ...mapped, drafts: withBankQuality(mapped.drafts, text, engine) }
   }
 
   let savedDrafts = []

@@ -160,6 +160,7 @@ export async function importFilesToPending(files, meta, io = {}) {
 async function finalizePendingImport(result, meta) {
   const paper = result?.paper
   if (!paper?.id) return result
+  let current = paper
   try {
     const { maybeRebuildPendingFromSolutionsOcr } = await import('./officialPyqInstituteSolutions.js')
     const rebuilt = maybeRebuildPendingFromSolutionsOcr(paper.id, {
@@ -173,9 +174,10 @@ async function finalizePendingImport(result, meta) {
         pictures?.ok && pictures.saved
           ? ` Kept ${pictures.saved} solution picture(s) from the booklet PDF.`
           : ''
-      return {
+      current = getOfficialPyqPendingPaper(paper.id) || rebuilt.paper
+      result = {
         ...result,
-        paper: getOfficialPyqPendingPaper(paper.id) || rebuilt.paper,
+        paper: current,
         cloudNote: [
           String(result.cloudNote || '').trim(),
           `Detected institute solutions booklet — rebuilt ${rebuilt.built} question(s) with ${rebuilt.withAns} answers and ${rebuilt.withSol} solutions.${picNote}`,
@@ -186,6 +188,20 @@ async function finalizePendingImport(result, meta) {
     }
   } catch {
     /* keep the normal split */
+  }
+  // Same Quality check + Auto-fix as Official PYQ — runs for PYQ, any paper, and book ranges.
+  try {
+    const { persistOfficialPyqQualityRun } = await import('./officialPyqLocalQuality.js')
+    const { getOfficialPyqPendingPaper } = await import('./officialPyqPendingStore.js')
+    const fresh = getOfficialPyqPendingPaper(paper.id) || current
+    if (fresh && String(fresh.status || '') === 'pending_review') {
+      const checked = persistOfficialPyqQualityRun(fresh)
+      if (checked) {
+        result = { ...result, paper: checked }
+      }
+    }
+  } catch {
+    /* quality runs again from the Pending list if this fails */
   }
   return result
 }

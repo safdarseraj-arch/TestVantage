@@ -369,6 +369,47 @@ export function saveOfficialPyqCompareResult(paperId, index, result, comparedCar
   const saved = updateOfficialPyqPendingPaper(paper.id, { questions })
   if (!saved) return null
   notifyOfficialPyqCardChanged(paper.id, index)
+  try {
+    const compare = saved.questions?.[index]?.originalCompare
+    const v = compare?.verdict
+    const goTo = index + 1
+    if (v === 'differs' || v === 'error' || compare?.notFound) {
+      const diffs = Array.isArray(compare?.differences)
+        ? compare.differences.map((d) => d?.detail || d?.kind).filter(Boolean).slice(0, 4).join('; ')
+        : ''
+      void import('./appErrorLog.js')
+        .then((m) =>
+          m.recordAppError({
+            source: 'compare_question',
+            kind: v === 'error' ? 'compare_error' : compare?.notFound ? 'compare_not_found' : 'compare_differs',
+            message:
+              compare?.error ||
+              diffs ||
+              (compare?.notFound
+                ? `Compare this question: Q ${goTo} not found on the original page`
+                : `Compare this question: Q ${goTo} differs from the original`),
+            detail: diffs || compare?.error || undefined,
+            paperId: paper.id,
+            goTo,
+          }),
+        )
+        .catch(() => {})
+    } else if (v === 'matches') {
+      void import('./appErrorLog.js')
+        .then((m) =>
+          m.resolveAppErrorsMatching({
+            paperId: paper.id,
+            goTo,
+            sources: ['compare_question'],
+            status: 'auto_fixed',
+            fixNote: 'Auto-fixed: Compare this question matches',
+          }),
+        )
+        .catch(() => {})
+    }
+  } catch {
+    /* never block compare */
+  }
   return saved
 }
 
@@ -385,7 +426,23 @@ export async function compareOneOfficialPyqCard(paperId, index, opts = {}) {
     return { ok: true, result, card: saved?.questions?.[index] ?? null }
   } catch (err) {
     if (err instanceof DOMException && err.name === 'AbortError') throw err
-    return { ok: false, error: err instanceof Error ? err.message : 'Compare failed.', stop: true }
+    const message = err instanceof Error ? err.message : 'Compare failed.'
+    try {
+      void import('./appErrorLog.js')
+        .then((m) =>
+          m.recordAppError({
+            source: 'compare_question',
+            kind: 'compare_stop',
+            message,
+            paperId,
+            goTo: index + 1,
+          }),
+        )
+        .catch(() => {})
+    } catch {
+      /* ignore */
+    }
+    return { ok: false, error: message, stop: true }
   }
 }
 

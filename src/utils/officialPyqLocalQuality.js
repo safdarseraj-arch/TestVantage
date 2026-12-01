@@ -1926,6 +1926,30 @@ export function persistOfficialPyqQualityRun(paper) {
       questionsChanged = true
     }
   }
+  if (saved?.localQuality) {
+    try {
+      const quality = saved.localQuality
+      const paperId = saved.id
+      if (quality.passed === false) {
+        void import('./appErrorLog.js')
+          .then((m) => m.recordQualityCheckFailures({ paperId, quality, source: 'official_pyq' }))
+          .catch(() => {})
+      } else if (quality.passed === true && paperId) {
+        void import('./appErrorLog.js')
+          .then((m) =>
+            m.resolveAppErrorsMatching({
+              paperId,
+              sources: ['quality_check'],
+              status: 'auto_fixed',
+              fixNote: 'Auto-fixed: quality check passed',
+            }),
+          )
+          .catch(() => {})
+      }
+    } catch {
+      /* never block quality */
+    }
+  }
   return saved ? { ...saved, questionsChanged } : null
 }
 

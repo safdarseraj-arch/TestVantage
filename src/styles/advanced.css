@@ -1835,6 +1835,38 @@ h4.compose-entry-title .draft-conf-inline {
   margin: 0.5rem 0;
 }
 
+.app-error-log-panel {
+  width: min(720px, 100%);
+}
+
+.app-error-log-filters {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.55rem 0.75rem;
+}
+
+.app-error-log-list {
+  max-height: min(52vh, 480px);
+}
+
+.app-error-log-fix-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.4rem;
+  margin-top: 0.45rem;
+  align-items: center;
+}
+
+.app-error-log-note {
+  flex: 1 1 12rem;
+  min-width: 8rem;
+  padding: 0.35rem 0.5rem;
+  border: 1px solid var(--border-light);
+  border-radius: 6px;
+  font: inherit;
+}
+
 .upload-history-actions {
   display: flex;
   flex-wrap: wrap;

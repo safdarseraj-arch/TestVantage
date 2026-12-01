@@ -40,6 +40,8 @@ import OfficialPyqHybridFill from '../components/OfficialPyqHybridFill.jsx'
 import OfficialPyqTabList, { paperListTitle } from './OfficialPyqTabList.jsx'
 import OfficialPyqPreviewPager from './OfficialPyqPreviewPager.jsx'
 import OfficialPyqKnownUploadErrors from '../components/OfficialPyqKnownUploadErrors.jsx'
+import AppErrorLogPanel from '../components/AppErrorLogPanel.jsx'
+import { countOpenAppErrors } from '../utils/appErrorLog.js'
 import { resetOfficialPyqSplitWorker, peekOfficialPyqSplitKeep } from '../utils/officialPyqSplitWorker.js'
 import {
   listOfficialPyqMissingSlots,
@@ -294,6 +296,14 @@ export default function OfficialPyqPending({ kind = 'official', embedded = false
   const [instituteBusy, setInstituteBusy] = useState(false)
   const [institutePct, setInstitutePct] = useState(0)
   const [qualityBusyId, setQualityBusyId] = useState('')
+  const [errorLogOpen, setErrorLogOpen] = useState(false)
+  const [errorLogOpenCount, setErrorLogOpenCount] = useState(() => {
+    try {
+      return countOpenAppErrors()
+    } catch {
+      return 0
+    }
+  })
   const [progressPct, setProgressPct] = useState(0)
   const [progressLabel, setProgressLabel] = useState('')
   const [rejectReason, setRejectReason] = useState('')
@@ -1998,6 +2008,38 @@ export default function OfficialPyqPending({ kind = 'official', embedded = false
       )}
 
       <OfficialPyqKnownUploadErrors />
+
+      <div className="official-pyq-actions" style={{ margin: '0.5rem 0 1rem' }}>
+        <button
+          type="button"
+          className="btn btn-ghost btn-sm"
+          data-testid="official-pyq-error-log"
+          onClick={() => {
+            try {
+              setErrorLogOpenCount(countOpenAppErrors())
+            } catch {
+              /* ignore */
+            }
+            setErrorLogOpen(true)
+          }}
+        >
+          Error log{errorLogOpenCount > 0 ? ` (${errorLogOpenCount} open)` : ''}
+        </button>
+        <span className="form-hint">
+          Quality check, Compare, upload, and user reports are saved here so the same problem is harder to miss twice.
+        </span>
+      </div>
+      <AppErrorLogPanel
+        open={errorLogOpen}
+        onClose={() => {
+          setErrorLogOpen(false)
+          try {
+            setErrorLogOpenCount(countOpenAppErrors())
+          } catch {
+            /* ignore */
+          }
+        }}
+      />
 
       <section className="card official-pyq-list">
         <h2>2. Review &amp; approve</h2>

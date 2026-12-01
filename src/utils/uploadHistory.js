@@ -73,6 +73,22 @@ export function recordUploadHistory(entry = {}) {
   } catch {
     /* quota / private mode */
   }
+  if (row.error || row.mode === 'error') {
+    try {
+      void import('./appErrorLog.js')
+        .then((m) =>
+          m.recordAppError({
+            source: 'upload',
+            kind: row.mode === 'error' ? 'upload_failed' : 'upload_error',
+            message: row.error || `Upload failed (${row.fileName || 'file'})`,
+            detail: [row.engine, row.detectedType, row.stemPreview].filter(Boolean).join(' · ') || undefined,
+          }),
+        )
+        .catch(() => {})
+    } catch {
+      /* never block upload history */
+    }
+  }
   return row
 }
 

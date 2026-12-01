@@ -227,6 +227,37 @@ export function persistBankDraftsQualityRun(opts = {}) {
     })
   }
 
+  if (lastQuality) {
+    try {
+      if (failed > 0 && lastQuality.passed === false) {
+        void import('./appErrorLog.js')
+          .then((m) =>
+            m.recordQualityCheckFailures({
+              quality: lastQuality,
+              source: 'bank_drafts',
+            }),
+          )
+          .catch(() => {})
+      } else if (lastQuality.passed === true && drafts.length) {
+        void import('./appErrorLog.js')
+          .then((m) => {
+            for (const q of drafts) {
+              if (!q?.id) continue
+              m.resolveAppErrorsMatching({
+                questionId: String(q.id),
+                sources: ['quality_check'],
+                status: 'auto_fixed',
+                fixNote: 'Auto-fixed: bank quality check passed',
+              })
+            }
+          })
+          .catch(() => {})
+      }
+    } catch {
+      /* never block bank quality */
+    }
+  }
+
   return { checked, passed, failed, changed, quality: lastQuality }
 }
 

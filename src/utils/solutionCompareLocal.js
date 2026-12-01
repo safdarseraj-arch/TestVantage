@@ -124,6 +124,44 @@ export function compareOfficialPyqCardSolution(paperId, index) {
   const saved = updateOfficialPyqPendingPaper(paper.id, { questions })
   if (!saved) return { ok: false, error: 'Could not save compare result.' }
   notifyOfficialPyqCardChanged(paper.id, index)
+  try {
+    const v = solutionCompare.verdict
+    const goTo = index + 1
+    if (v === 'differs' || v === 'missing' || v === 'error') {
+      void import('./appErrorLog.js')
+        .then((m) =>
+          m.recordAppError({
+            source: 'compare_solution',
+            kind: `solution_${v}`,
+            message:
+              solutionCompare.detail ||
+              (v === 'missing'
+                ? `Compare this solution: Q ${goTo} has no matching solution`
+                : `Compare this solution: Q ${goTo} ${v}`),
+            detail: Array.isArray(solutionCompare.qualityErrors) && solutionCompare.qualityErrors.length
+              ? solutionCompare.qualityErrors.slice(0, 3).join('; ')
+              : undefined,
+            paperId: paper.id,
+            goTo,
+          }),
+        )
+        .catch(() => {})
+    } else if (v === 'matches') {
+      void import('./appErrorLog.js')
+        .then((m) =>
+          m.resolveAppErrorsMatching({
+            paperId: paper.id,
+            goTo,
+            sources: ['compare_solution'],
+            status: 'auto_fixed',
+            fixNote: 'Auto-fixed: Compare this solution matches',
+          }),
+        )
+        .catch(() => {})
+    }
+  } catch {
+    /* never block solution compare */
+  }
   return { ok: true, card: saved.questions?.[index], result: solutionCompare, paper: saved }
 }
 

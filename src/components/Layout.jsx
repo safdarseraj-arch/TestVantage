@@ -93,6 +93,7 @@ const ADMIN_NAV = [
   { to: '/upload', label: 'Upload PDF', icon: '📄' },
   { to: '/question-bank/review', label: 'Review & Publish', icon: '✅' },
   { to: '/question-bank/reports', label: 'Question Reports', icon: '🚩' },
+  { to: '/admin/error-log', label: 'Error log', icon: '🧾' },
   { to: '/merge-banks', label: 'Merge Banks', icon: '🔀' },
   { to: '/create-test', label: 'Create Test', icon: '➕' },
   { to: '/admin/paper-patterns', label: 'Paper Patterns', icon: '📐' },
@@ -145,6 +146,7 @@ const PAGE_TITLES = {
   '/question-bank/ai-generate': 'Hybrid AI',
   '/question-bank/review': 'Review & Publish',
   '/question-bank/reports': 'Question Reports',
+  '/admin/error-log': 'Error log',
   '/merge-banks': 'Merge Banks',
   '/create-test': 'Create Test',
   '/edit-test': 'Edit Test',
@@ -418,7 +420,10 @@ export default function Layout() {
       ? [{ to: '/question-bank/review', label: 'Review & Publish', icon: '✅' }]
       : []),
     ...(hasPermission(PERMS.UPLOAD_QUESTIONS)
-      ? [{ to: '/question-bank/reports', label: 'Question Reports', icon: '🚩' }]
+      ? [
+          { to: '/question-bank/reports', label: 'Question Reports', icon: '🚩' },
+          { to: '/admin/error-log', label: 'Error log', icon: '🧾' },
+        ]
       : []),
     ...(hasPermission(PERMS.CREATE_PAPER)
       ? [

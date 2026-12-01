@@ -1764,6 +1764,7 @@ export function repairOfficialPyqUntilQuality(paper) {
   }
 
   let failedGoTo = failedNow()
+  const initiallyFailed = [...failedGoTo]
   for (let pass = 0; pass < MAX_QUALITY_PASSES && failedGoTo.length; pass += 1) {
     let changed = false
     for (const go of failedGoTo) {
@@ -1786,27 +1787,34 @@ export function repairOfficialPyqUntilQuality(paper) {
     factsForPaper(paper),
     { cardsOnly: paper?.officialPyq === false },
   )
-  return {
-    paper: { ...paper, questions },
-    quality: {
-      ...withAdminFactsScanNote(
-        withInstituteNotes(
-          withAnswerDisagreementNote(
-            withHindiOnlyFlag(mergeQualityResults(failedGoTo, review, cardDamageReasons(questions, ocr, true, structureCodeRules(paper))), ocr),
-            questions,
-          ),
+  const quality = {
+    ...withAdminFactsScanNote(
+      withInstituteNotes(
+        withAnswerDisagreementNote(
+          withHindiOnlyFlag(mergeQualityResults(failedGoTo, review, cardDamageReasons(questions, ocr, true, structureCodeRules(paper))), ocr),
           questions,
         ),
-        paper,
-        ocr,
+        questions,
       ),
-      revision: LOCAL_QUALITY_REVISION,
-      checkedAt: Date.now(),
-      by: 'local',
-      questionCount: questions.length,
-      sameCheck: SAME_CHECK,
-    },
+      paper,
+      ocr,
+    ),
+    revision: LOCAL_QUALITY_REVISION,
+    checkedAt: Date.now(),
+    by: 'local',
+    questionCount: questions.length,
+    sameCheck: SAME_CHECK,
+  }
+  const stillFailed = new Set(
+    Array.isArray(quality.failedGoTo) ? quality.failedGoTo.map(Number).filter((n) => n > 0) : [],
+  )
+  const autoFixedGoTo = initiallyFailed.filter((n) => Number(n) > 0 && !stillFailed.has(Number(n)))
+  return {
+    paper: { ...paper, questions },
+    quality,
     questionsChanged,
+    autoFixedGoTo,
+    initiallyFailedGoTo: initiallyFailed,
   }
 }
 
@@ -1824,6 +1832,12 @@ export function persistOfficialPyqQualityRun(paper) {
   if (!paper?.id) return null
   let full = getOfficialPyqPendingPaper(paper.id) || paper
   let ocr = getOfficialPyqPendingOcrText(paper.id) || String(full?.preparedText ?? '')
+  const previousFailedGoTo = Array.isArray(full?.localQuality?.failedGoTo)
+    ? full.localQuality.failedGoTo.map(Number).filter((n) => n > 0)
+    : []
+  const previousLines = Array.isArray(full?.localQuality?.lines)
+    ? full.localQuality.lines.filter(Boolean)
+    : []
   const status = String(full?.status ?? '')
   const countOff = status === 'pending_review' ? countOffFacts(full, stripHindiOcr(ocr)) : 0
   // Never re-split a paper already rebuilt from institute solutions OCR (FIITJEE JEE Main booklet).
@@ -1930,22 +1944,19 @@ export function persistOfficialPyqQualityRun(paper) {
     try {
       const quality = saved.localQuality
       const paperId = saved.id
-      if (quality.passed === false) {
-        void import('./appErrorLog.js')
-          .then((m) => m.recordQualityCheckFailures({ paperId, quality, source: 'official_pyq' }))
-          .catch(() => {})
-      } else if (quality.passed === true && paperId) {
-        void import('./appErrorLog.js')
-          .then((m) =>
-            m.resolveAppErrorsMatching({
-              paperId,
-              sources: ['quality_check'],
-              status: 'auto_fixed',
-              fixNote: 'Auto-fixed: quality check passed',
-            }),
-          )
-          .catch(() => {})
-      }
+      const autoFixedGoTo = Array.isArray(repaired?.autoFixedGoTo) ? repaired.autoFixedGoTo : []
+      void import('./appErrorLog.js')
+        .then((m) =>
+          m.syncQualityCheckAppErrors({
+            paperId,
+            quality,
+            previousFailedGoTo,
+            previousLines,
+            autoFixedGoTo,
+            source: 'official_pyq',
+          }),
+        )
+        .catch(() => {})
     } catch {
       /* never block quality */
     }

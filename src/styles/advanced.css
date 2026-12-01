@@ -1836,7 +1836,90 @@ h4.compose-entry-title .draft-conf-inline {
 }
 
 .app-error-log-panel {
-  width: min(720px, 100%);
+  width: min(780px, 100%);
+}
+
+.app-error-health-stats {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.45rem 1rem;
+  margin: 0.25rem 0 0.75rem;
+  font-size: 0.92rem;
+}
+
+.app-error-cause-board {
+  margin: 0.35rem 0 0.75rem;
+  padding: 0.65rem 0.75rem;
+  border: 1px solid var(--border-light);
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--surface, #fff) 92%, var(--border-light) 8%);
+}
+
+.app-error-cause-board--secondary {
+  background: transparent;
+}
+
+.app-error-cause-list--compact {
+  max-height: min(22vh, 200px);
+}
+
+.app-error-cause-board-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 0.35rem 0.75rem;
+  margin-bottom: 0.45rem;
+}
+
+.app-error-cause-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  gap: 0.55rem;
+  max-height: min(28vh, 260px);
+  overflow: auto;
+}
+
+.app-error-cause-item {
+  padding: 0.45rem 0.5rem;
+  border-radius: 6px;
+  border-left: 3px solid var(--border-light);
+}
+
+.app-error-cause-item--bad {
+  border-left-color: #c45c4a;
+  background: color-mix(in srgb, #c45c4a 8%, transparent);
+}
+
+.app-error-cause-item--ok {
+  border-left-color: #2f7d4a;
+  background: color-mix(in srgb, #2f7d4a 7%, transparent);
+}
+
+.app-error-cause-item--warn {
+  border-left-color: #b08a2e;
+  background: color-mix(in srgb, #b08a2e 8%, transparent);
+}
+
+.app-error-cause-pick {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.35rem 0.6rem;
+  width: 100%;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.app-error-cause-title {
+  font-weight: 600;
 }
 
 .app-error-log-filters {
@@ -1847,7 +1930,7 @@ h4.compose-entry-title .draft-conf-inline {
 }
 
 .app-error-log-list {
-  max-height: min(52vh, 480px);
+  max-height: min(42vh, 420px);
 }
 
 .app-error-log-fix-row {

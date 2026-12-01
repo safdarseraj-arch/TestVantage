@@ -6,10 +6,13 @@
  * All three use the same pipeline and review screen (upload → Quality check → Auto-fix →
  * Compare → Approve → Hybrid AI → Publish), so an improvement to one reaches all three.
  */
-import { useSearchParams } from 'react-router-dom'
+import { useState } from 'react'
+import { Link, useSearchParams } from 'react-router-dom'
+import AppErrorLogPanel from '../components/AppErrorLogPanel.jsx'
 import ErrorBoundary from '../components/ErrorBoundary.jsx'
 import OfficialPyqPending from './OfficialPyqPending.jsx'
 import { isAdminLoggedIn } from '../utils/auth.js'
+import { countOpenAppErrors } from '../utils/appErrorLog.js'
 
 export const UPLOAD_PORTAL_TYPES = [
   {
@@ -39,6 +42,14 @@ export default function UploadPortal() {
   const types = UPLOAD_PORTAL_TYPES.filter((t) => admin || !t.adminOnly)
   const asked = String(params.get('type') || '')
   const current = types.find((t) => t.id === asked) || types.find((t) => t.id === 'paper') || types[0]
+  const [errorLogOpen, setErrorLogOpen] = useState(false)
+  const [openErrors, setOpenErrors] = useState(() => {
+    try {
+      return countOpenAppErrors()
+    } catch {
+      return 0
+    }
+  })
 
   return (
     <div className="page upload-portal-page" data-testid="upload-portal">
@@ -50,7 +61,38 @@ export default function UploadPortal() {
           <strong>Approve</strong>, let <strong>Hybrid AI</strong> fill tags, answers and solutions, then{' '}
           <strong>Publish</strong>.
         </p>
+        <p>
+          <button
+            type="button"
+            className="btn btn-ghost btn-sm"
+            data-testid="upload-portal-error-log"
+            onClick={() => {
+              try {
+                setOpenErrors(countOpenAppErrors())
+              } catch {
+                /* ignore */
+              }
+              setErrorLogOpen(true)
+            }}
+          >
+            Error log{openErrors > 0 ? ` (${openErrors} open)` : ''}
+          </button>{' '}
+          <Link to="/admin/error-log" className="btn btn-ghost btn-sm">
+            Open full Error log page
+          </Link>
+        </p>
       </header>
+      <AppErrorLogPanel
+        open={errorLogOpen}
+        onClose={() => {
+          setErrorLogOpen(false)
+          try {
+            setOpenErrors(countOpenAppErrors())
+          } catch {
+            /* ignore */
+          }
+        }}
+      />
       <section className="card upload-portal-types" role="radiogroup" aria-label="Document type">
         <h2>Document type</h2>
         <div className="upload-portal-type-list">

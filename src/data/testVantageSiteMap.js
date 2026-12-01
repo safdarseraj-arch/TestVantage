@@ -548,6 +548,12 @@ export const SITE_MAP_TEACHER_FLOW = [
         desc: 'Platform and OCR configuration, plus teacher account tools for admins.',
         where: 'Top nav → Admin · path /admin',
       },
+      {
+        to: '/admin/error-log',
+        label: 'Error log',
+        desc: 'Platform cause backlog (glued words, figures, …) ranked for pipeline fixes — not one-question firefighting.',
+        where: 'Admin → Error log · also on Upload PDF (top of page)',
+      },
     ],
   },
 ]

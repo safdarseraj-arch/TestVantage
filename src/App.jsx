@@ -90,6 +90,7 @@ const QuestionReports = lazyPage(() => import('./pages/QuestionReports'), 'Quest
 const MergeBanks = lazyPage(() => import('./pages/MergeBanks'), 'Merge banks')
 const ExportBankRelay = lazyPage(() => import('./pages/ExportBankRelay'), 'Export bank')
 const AdminPanel = lazyPage(() => import('./pages/AdminPanel'), 'Admin')
+const AdminErrorLog = lazyPage(() => import('./pages/AdminErrorLog.jsx'), 'Error log')
 const TestList = lazyPage(() => import('./pages/TestList'), 'Tests')
 const Exam = lazyPage(() => import('./pages/Exam'), 'Exam')
 const Result = lazyPage(() => import('./pages/Result'), 'Result')
@@ -304,6 +305,14 @@ export default function App() {
           element={
             <RequirePermission adminOnly>
               {withSuspense(<AdminPanel />, 'Loading admin…')}
+            </RequirePermission>
+          }
+        />
+        <Route
+          path="admin/error-log"
+          element={
+            <RequirePermission permission={PERMS.UPLOAD_QUESTIONS}>
+              {withSuspense(<AdminErrorLog />, 'Loading Error log…')}
             </RequirePermission>
           }
         />

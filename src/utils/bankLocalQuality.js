@@ -141,6 +141,8 @@ export function runBankLocalQualityFix(questions, preparedText) {
     questions: stamped,
     quality,
     questionsChanged: Boolean(repaired.questionsChanged),
+    autoFixedGoTo: Array.isArray(repaired.autoFixedGoTo) ? repaired.autoFixedGoTo : [],
+    initiallyFailedGoTo: Array.isArray(repaired.initiallyFailedGoTo) ? repaired.initiallyFailedGoTo : [],
   }
 }
 
@@ -180,11 +182,30 @@ export function persistBankDraftsQualityRun(opts = {}) {
   let changed = 0
   /** @type {any} */
   let lastQuality = null
+  /** @type {{ questionId: string, quality: any, previousFailedGoTo: number[], previousLines: string[], autoFixedGoTo: number[] }[]} */
+  const errorSyncJobs = []
 
   for (const group of groups.values()) {
     const ocr = sharedOcrText(group)
+    const previousFailedGoTo = [
+      ...new Set(
+        group.flatMap((q) =>
+          Array.isArray(q?.localQuality?.failedGoTo)
+            ? q.localQuality.failedGoTo.map(Number).filter((n) => n > 0)
+            : Array.isArray(q?.localQuality?.paperFailedGoTo)
+              ? q.localQuality.paperFailedGoTo.map(Number).filter((n) => n > 0)
+              : [],
+        ),
+      ),
+    ]
+    const previousLines = [
+      ...new Set(
+        group.flatMap((q) => (Array.isArray(q?.localQuality?.lines) ? q.localQuality.lines.filter(Boolean) : [])),
+      ),
+    ]
     const result = runBankLocalQualityFix(group, ocr)
     lastQuality = result.quality
+    const autoFixedGoTo = Array.isArray(result.autoFixedGoTo) ? result.autoFixedGoTo : []
     checked += result.questions.length
     if (result.quality?.passed) passed += result.questions.length
     else failed += Array.isArray(result.quality?.failedGoTo) ? result.quality.failedGoTo.length : result.questions.length
@@ -224,35 +245,32 @@ export function persistBankDraftsQualityRun(opts = {}) {
         updateUploadedQuestion(prev.id, { localQuality: next.localQuality }, { skipHistory: true, silent: true })
         changed += 1
       }
+      errorSyncJobs.push({
+        questionId: String(prev.id),
+        quality: next.localQuality || result.quality,
+        previousFailedGoTo,
+        previousLines,
+        autoFixedGoTo,
+      })
     })
   }
 
-  if (lastQuality) {
+  if (errorSyncJobs.length) {
     try {
-      if (failed > 0 && lastQuality.passed === false) {
-        void import('./appErrorLog.js')
-          .then((m) =>
-            m.recordQualityCheckFailures({
-              quality: lastQuality,
+      void import('./appErrorLog.js')
+        .then((m) => {
+          for (const job of errorSyncJobs) {
+            m.syncQualityCheckAppErrors({
+              questionId: job.questionId,
+              quality: job.quality,
+              previousFailedGoTo: job.previousFailedGoTo,
+              previousLines: job.previousLines,
+              autoFixedGoTo: job.autoFixedGoTo,
               source: 'bank_drafts',
-            }),
-          )
-          .catch(() => {})
-      } else if (lastQuality.passed === true && drafts.length) {
-        void import('./appErrorLog.js')
-          .then((m) => {
-            for (const q of drafts) {
-              if (!q?.id) continue
-              m.resolveAppErrorsMatching({
-                questionId: String(q.id),
-                sources: ['quality_check'],
-                status: 'auto_fixed',
-                fixNote: 'Auto-fixed: bank quality check passed',
-              })
-            }
-          })
-          .catch(() => {})
-      }
+            })
+          }
+        })
+        .catch(() => {})
     } catch {
       /* never block bank quality */
     }

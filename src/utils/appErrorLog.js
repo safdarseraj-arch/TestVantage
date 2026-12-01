@@ -39,6 +39,8 @@ const STORE = 'entries'
  *   kind: string
  *   message: string
  *   detail?: string
+ *   cause?: string
+ *   prevention?: string
  *   paperId?: string
  *   questionId?: string
  *   goTo?: number
@@ -47,6 +49,7 @@ const STORE = 'entries'
  *   fingerprint: string
  *   knownErrorId?: string
  *   suggestedFix?: string
+ *   autoRepairable?: boolean
  * }} AppErrorEntry
  */
 
@@ -90,9 +93,32 @@ export function buildAppErrorFingerprint(parts = {}) {
 }
 
 /**
+ * Pull the human reason from a quality line like "Go to Q 3. Words are glued."
+ * @param {string} message
+ */
+export function extractQualityLineCause(message) {
+  try {
+    const text = String(message ?? '').trim()
+    if (!text) return ''
+    const m = text.match(/Go to Q\s+[\d,\s]+\.\s*(.+)$/i)
+    if (m?.[1]) return String(m[1]).replace(/\.\s*$/, '').trim().slice(0, 400)
+    return ''
+  } catch {
+    return ''
+  }
+}
+
+/**
  * Match a quality / compare message to the known Official PYQ catalog.
  * @param {string} fingerprintOrMessage
- * @returns {{ knownErrorId?: string, suggestedFix?: string, title?: string, auto?: boolean } | null}
+ * @returns {{
+ *   knownErrorId?: string
+ *   suggestedFix?: string
+ *   title?: string
+ *   auto?: boolean
+ *   cause?: string
+ *   prevention?: string
+ * } | null}
  */
 export function suggestFixForError(fingerprintOrMessage) {
   try {
@@ -137,14 +163,66 @@ export function suggestFixForError(fingerprintOrMessage) {
     scored.sort((a, b) => b.score - a.score)
     const best = scored[0]
     if (!best || best.score < 12) return null
+    const cause = String(best.err.what || best.err.title || '').trim()
+    const fix = String(best.err.fix || '').trim()
+    const auto = best.err.auto === true
     return {
       knownErrorId: best.err.id,
-      suggestedFix: best.err.fix,
+      suggestedFix: fix,
       title: best.err.title,
-      auto: best.err.auto === true,
+      auto,
+      cause: cause || undefined,
+      prevention: fix
+        ? auto
+          ? `Auto-repair tries this on every quality check. Manual backup: ${fix}`
+          : `To stop it coming back: ${fix}`
+        : undefined,
     }
   } catch {
     return null
+  }
+}
+
+/**
+ * Build cause + prevention for a log row from message / known catalog.
+ * @param {{ message?: string, cause?: string, prevention?: string, suggestedFix?: string, knownErrorId?: string, autoRepairable?: boolean }} parts
+ */
+export function diagnoseAppError(parts = {}) {
+  try {
+    const message = String(parts.message ?? '').trim()
+    const tip = parts.knownErrorId
+      ? suggestFixForError(String(parts.knownErrorId).replace(/-/g, ' ')) || suggestFixForError(message)
+      : suggestFixForError(message)
+    const lineCause = extractQualityLineCause(message)
+    const cause =
+      String(parts.cause ?? '').trim() ||
+      tip?.cause ||
+      lineCause ||
+      (message ? `Quality/check reported: ${message.slice(0, 220)}` : '')
+    const prevention =
+      String(parts.prevention ?? '').trim() ||
+      tip?.prevention ||
+      (tip?.suggestedFix
+        ? tip.auto
+          ? `Auto-repair tries this on every quality check. Manual backup: ${tip.suggestedFix}`
+          : `To stop it coming back: ${tip.suggestedFix}`
+        : 'Re-run quality check after editing the card against the original paper.')
+    return {
+      cause: cause.slice(0, 400) || undefined,
+      prevention: prevention.slice(0, 400) || undefined,
+      knownErrorId: parts.knownErrorId || tip?.knownErrorId,
+      suggestedFix: String(parts.suggestedFix ?? tip?.suggestedFix ?? '').trim().slice(0, 400) || undefined,
+      autoRepairable:
+        typeof parts.autoRepairable === 'boolean' ? parts.autoRepairable : tip?.auto === true,
+    }
+  } catch {
+    return {
+      cause: String(parts.cause ?? '').trim().slice(0, 400) || undefined,
+      prevention: String(parts.prevention ?? '').trim().slice(0, 400) || undefined,
+      knownErrorId: parts.knownErrorId,
+      suggestedFix: parts.suggestedFix,
+      autoRepairable: parts.autoRepairable,
+    }
   }
 }
 
@@ -174,9 +252,15 @@ function normalizeEntry(row) {
     const fingerprint =
       String(row.fingerprint ?? '').trim() ||
       buildAppErrorFingerprint({ kind, message, paperId, questionId, goTo })
-    const known = row.knownErrorId
-      ? { knownErrorId: String(row.knownErrorId), suggestedFix: String(row.suggestedFix ?? '') }
-      : suggestFixForError(fingerprint) || suggestFixForError(message)
+    const tip = suggestFixForError(fingerprint) || suggestFixForError(message)
+    const diagnosis = diagnoseAppError({
+      message,
+      cause: row.cause,
+      prevention: row.prevention,
+      suggestedFix: row.suggestedFix ?? tip?.suggestedFix,
+      knownErrorId: row.knownErrorId || tip?.knownErrorId,
+      autoRepairable: row.autoRepairable,
+    })
     return {
       id: String(row.id ?? '').trim() || newId(),
       at: String(row.at ?? new Date().toISOString()),
@@ -186,14 +270,17 @@ function normalizeEntry(row) {
       kind,
       message,
       detail: row.detail != null ? String(row.detail).slice(0, 800) : undefined,
+      cause: diagnosis.cause,
+      prevention: diagnosis.prevention,
       paperId: paperId || undefined,
       questionId: questionId || undefined,
       goTo: Number.isFinite(goTo) && goTo > 0 ? goTo : undefined,
       status: safeStatus(row.status),
       fixNote: row.fixNote != null ? String(row.fixNote).slice(0, 400) : undefined,
       fingerprint,
-      knownErrorId: known?.knownErrorId || undefined,
-      suggestedFix: known?.suggestedFix || undefined,
+      knownErrorId: diagnosis.knownErrorId || undefined,
+      suggestedFix: diagnosis.suggestedFix || undefined,
+      autoRepairable: diagnosis.autoRepairable === true ? true : undefined,
     }
   } catch {
     return null
@@ -226,6 +313,8 @@ function writeLsSummary(list) {
       source: e.source,
       kind: e.kind,
       message: e.message.slice(0, 220),
+      cause: e.cause ? String(e.cause).slice(0, 180) : undefined,
+      prevention: e.prevention ? String(e.prevention).slice(0, 180) : undefined,
       paperId: e.paperId,
       questionId: e.questionId,
       goTo: e.goTo,
@@ -234,6 +323,7 @@ function writeLsSummary(list) {
       fingerprint: e.fingerprint,
       knownErrorId: e.knownErrorId,
       suggestedFix: e.suggestedFix ? String(e.suggestedFix).slice(0, 160) : undefined,
+      autoRepairable: e.autoRepairable === true ? true : undefined,
     }))
     localStorage.setItem(
       APP_ERROR_LOG_LS_KEY,
@@ -394,8 +484,12 @@ export function recordAppError(entry = {}) {
         count: Math.max(1, Number(prev.count) || 1) + 1,
         detail: draft.detail || prev.detail,
         message: draft.message || prev.message,
+        cause: draft.cause || prev.cause,
+        prevention: draft.prevention || prev.prevention,
         knownErrorId: draft.knownErrorId || prev.knownErrorId,
         suggestedFix: draft.suggestedFix || prev.suggestedFix,
+        autoRepairable:
+          draft.autoRepairable === true || prev.autoRepairable === true ? true : draft.autoRepairable,
         // Keep open if still recurring unless caller marks auto_fixed
         status:
           draft.status === 'auto_fixed' || draft.status === 'fixed' || draft.status === 'wont_fix'
@@ -534,6 +628,8 @@ export async function updateAppErrorStatus(id, status, fixNote) {
  *   sources?: string[]
  *   status?: AppErrorStatus
  *   fixNote?: string
+ *   cause?: string
+ *   prevention?: string
  * }} opts
  * @returns {number} how many rows were updated
  */
@@ -547,6 +643,8 @@ export function resolveAppErrorsMatching(opts = {}) {
       : []
     const nextStatus = safeStatus(opts.status || 'auto_fixed')
     const fixNote = String(opts.fixNote ?? 'Auto-updated when the check passed').trim().slice(0, 400)
+    const cause = opts.cause != null ? String(opts.cause).trim().slice(0, 400) : ''
+    const prevention = opts.prevention != null ? String(opts.prevention).trim().slice(0, 400) : ''
     const list = ensureMemory().slice()
     let changed = 0
     for (let i = 0; i < list.length; i += 1) {
@@ -562,6 +660,8 @@ export function resolveAppErrorsMatching(opts = {}) {
         ...row,
         status: nextStatus,
         fixNote: fixNote || row.fixNote,
+        cause: cause || row.cause,
+        prevention: prevention || row.prevention,
         lastSeenAt: new Date().toISOString(),
       }
       changed += 1
@@ -601,11 +701,14 @@ export function countOpenAppErrors() {
 
 /**
  * Log quality failures for an Official PYQ / bank-style quality mark.
+ * Always attaches cause + prevention when diagnosable.
  * @param {{
  *   paperId?: string
  *   questionId?: string
  *   quality?: { passed?: boolean, failedGoTo?: number[], lines?: string[] } | null
  *   source?: string
+ *   status?: AppErrorStatus
+ *   fixNote?: string
  * }} opts
  */
 export function recordQualityCheckFailures(opts = {}) {
@@ -614,17 +717,37 @@ export function recordQualityCheckFailures(opts = {}) {
     if (!quality || quality.passed === true) return []
     const failed = Array.isArray(quality.failedGoTo) ? quality.failedGoTo.map(Number).filter((n) => n > 0) : []
     const lines = Array.isArray(quality.lines) ? quality.lines.filter(Boolean) : []
+    const status = safeStatus(opts.status || 'open')
+    const fixNote = opts.fixNote != null ? String(opts.fixNote).trim().slice(0, 400) : undefined
     /** @type {AppErrorEntry[]} */
     const logged = []
+
+    /** @param {Partial<AppErrorEntry> & { message: string }} base */
+    const pushDiagnosed = (base) => {
+      const diagnosis = diagnoseAppError(base)
+      const row = recordAppError({
+        ...base,
+        ...diagnosis,
+        source: 'quality_check',
+        status,
+        fixNote,
+        detail: base.detail || (opts.source ? `via ${opts.source}` : undefined),
+      })
+      if (row) logged.push(row)
+      return row
+    }
 
     if (lines.length) {
       for (const line of lines.slice(0, 40)) {
         const goMatch = String(line).match(/Go to Q\s+([\d,\s]+)/i)
-        const goTo = goMatch
-          ? Number(String(goMatch[1]).split(/[,\s]+/).find((p) => Number(p) > 0))
-          : undefined
-        const row = recordAppError({
-          source: 'quality_check',
+        const goNums = goMatch
+          ? String(goMatch[1])
+              .split(/[,\s]+/)
+              .map(Number)
+              .filter((n) => n > 0)
+          : []
+        const goTo = goNums[0]
+        pushDiagnosed({
           kind: 'quality_fail_line',
           message: String(line).slice(0, 400),
           paperId: opts.paperId,
@@ -632,12 +755,10 @@ export function recordQualityCheckFailures(opts = {}) {
           goTo: Number.isFinite(goTo) && goTo > 0 ? goTo : undefined,
           detail: opts.source ? `via ${opts.source}` : undefined,
         })
-        if (row) logged.push(row)
       }
     } else if (failed.length) {
       for (const goTo of failed.slice(0, 40)) {
-        const row = recordAppError({
-          source: 'quality_check',
+        pushDiagnosed({
           kind: 'quality_fail_goto',
           message: `Quality check failed for Q ${goTo}`,
           paperId: opts.paperId,
@@ -645,22 +766,143 @@ export function recordQualityCheckFailures(opts = {}) {
           goTo,
           detail: opts.source ? `via ${opts.source}` : undefined,
         })
-        if (row) logged.push(row)
       }
     } else {
-      const row = recordAppError({
-        source: 'quality_check',
+      pushDiagnosed({
         kind: 'quality_fail',
         message: 'Quality check did not pass',
         paperId: opts.paperId,
         questionId: opts.questionId,
         detail: opts.source ? `via ${opts.source}` : undefined,
       })
-      if (row) logged.push(row)
     }
     return logged
   } catch {
     return []
+  }
+}
+
+/**
+ * Find a quality line that mentions this Go-to number.
+ * @param {string[] | undefined} lines
+ * @param {number} goTo
+ */
+function qualityLineForGoTo(lines, goTo) {
+  if (!Array.isArray(lines) || !(goTo > 0)) return ''
+  for (const line of lines) {
+    const m = String(line).match(/Go to Q\s+([\d,\s]+)/i)
+    if (!m) continue
+    const nums = String(m[1])
+      .split(/[,\s]+/)
+      .map(Number)
+      .filter((n) => n > 0)
+    if (nums.includes(goTo)) return String(line)
+  }
+  return ''
+}
+
+/**
+ * After a quality + auto-repair pass: keep open failures with cause, and mark
+ * questions that were flagged then repaired as auto_fixed (with cause + repair note).
+ * Never throws.
+ * @param {{
+ *   paperId?: string
+ *   questionId?: string
+ *   quality?: { passed?: boolean, failedGoTo?: number[], lines?: string[] } | null
+ *   previousFailedGoTo?: number[]
+ *   previousLines?: string[]
+ *   autoFixedGoTo?: number[]
+ *   source?: string
+ * }} opts
+ * @returns {{ openLogged: number, autoFixed: number }}
+ */
+export function syncQualityCheckAppErrors(opts = {}) {
+  try {
+    const quality = opts.quality || null
+    const paperId = opts.paperId != null ? String(opts.paperId).trim() : ''
+    const questionId = opts.questionId != null ? String(opts.questionId).trim() : ''
+    const source = opts.source || 'quality'
+    const stillFailed = new Set(
+      Array.isArray(quality?.failedGoTo) ? quality.failedGoTo.map(Number).filter((n) => n > 0) : [],
+    )
+    const previous = Array.isArray(opts.previousFailedGoTo)
+      ? opts.previousFailedGoTo.map(Number).filter((n) => n > 0)
+      : []
+    const previousLines = Array.isArray(opts.previousLines) ? opts.previousLines.filter(Boolean) : []
+    const fromRepair = Array.isArray(opts.autoFixedGoTo)
+      ? opts.autoFixedGoTo.map(Number).filter((n) => n > 0)
+      : []
+    const autoFixedGoTo = [
+      ...new Set([...fromRepair, ...previous.filter((n) => !stillFailed.has(n))]),
+    ].filter((n) => n > 0 && !stillFailed.has(n))
+
+    let openLogged = 0
+    let autoFixed = 0
+
+    if (quality && quality.passed === false) {
+      openLogged = recordQualityCheckFailures({
+        paperId,
+        questionId,
+        quality,
+        source,
+      }).length
+    }
+
+    for (const goTo of autoFixedGoTo.slice(0, 60)) {
+      const line =
+        qualityLineForGoTo(previousLines, goTo) ||
+        qualityLineForGoTo(quality?.lines, goTo) ||
+        `Go to Q ${goTo}. Quality check flagged this card; auto-repair corrected it.`
+      const diagnosis = diagnoseAppError({ message: String(line) })
+      const fixNote = `Auto-fixed: quality auto-repair corrected Q ${goTo}`
+      const closed = resolveAppErrorsMatching({
+        paperId: paperId || undefined,
+        questionId: questionId || undefined,
+        goTo,
+        sources: ['quality_check'],
+        status: 'auto_fixed',
+        fixNote,
+        cause: diagnosis.cause,
+        prevention: diagnosis.prevention,
+      })
+      if (closed > 0) {
+        autoFixed += closed
+        continue
+      }
+      // No prior open row (flagged and repaired in the same pass) — keep a closed history row.
+      const row = recordAppError({
+        source: 'quality_check',
+        kind: 'quality_auto_repaired',
+        message: String(line).slice(0, 400),
+        paperId: paperId || undefined,
+        questionId: questionId || undefined,
+        goTo,
+        status: 'auto_fixed',
+        fixNote,
+        cause: diagnosis.cause,
+        prevention: diagnosis.prevention,
+        suggestedFix: diagnosis.suggestedFix,
+        knownErrorId: diagnosis.knownErrorId,
+        autoRepairable: true,
+        detail: `via ${source}; flagged then auto-repaired`,
+      })
+      if (row) autoFixed += 1
+    }
+
+    if (quality?.passed === true && (paperId || questionId)) {
+      const closedAll = resolveAppErrorsMatching({
+        paperId: paperId || undefined,
+        questionId: questionId || undefined,
+        sources: ['quality_check'],
+        status: 'auto_fixed',
+        fixNote: 'Auto-fixed: quality check passed',
+      })
+      autoFixed += closedAll
+    }
+
+    return { openLogged, autoFixed }
+  } catch {
+    return { openLogged: 0, autoFixed: 0 }
   }
 }
 
@@ -762,6 +1004,247 @@ export function labelAppErrorStatus(entry) {
     auto_fixed: 'Auto-fixed',
   }
   return map[entry?.status] || entry?.status || 'Still open'
+}
+
+/** Platform-level action: improve the product, not one card. */
+const PLATFORM_ACTIONS = {
+  'stem-missing-figure': 'Improve figure detect + attach on OCR/parse (scan → card).',
+  'scan-figure-lost': 'Harden figure recovery in quality auto-repair / Mathpix media map.',
+  'option-empty-structure': 'Better SMILES/structure OCR and empty-option detection.',
+  'option-repeats-stem-figure': 'Keep auto-dedupe of option figures; tighten stem/option figure matching.',
+  'solution-missing-figure': 'Institute/solution figure attach pipeline (not card-by-card crops).',
+  'broken-includegraphics': 'Sanitize/rebuild includegraphics paths during OCR tidy.',
+  'empty-mcq-option': 'Improve option split / re-parse when OCR drops a letter.',
+  'duplicate-options': 'Detect duplicate options in parse; prefer OCR re-split over hand edits.',
+  'glued-options': 'Strengthen glued-option splitter in local quality (OCR spacing).',
+  'list-layout': 'Harden List-I/II layout repair in quality + Compare.',
+  'key-line-as-solution': 'Keep stripping Ans./key lines from solution on ingest.',
+  'solution-in-stem': 'Strengthen peel of Ans./Sol. out of stem/options on parse.',
+  'raw-pdf-solution': 'Prefer Mathpix for institute solutions; reject font-extract garbage earlier.',
+  'answer-not-in-options': 'Printed-key sync + option slot matching on quality pass.',
+  'math-did-not-draw': 'TeX tidy / KaTeX repair pass on quality (platform-wide).',
+  'glued-words': 'OCR spacing repair on every quality check (platform-wide).',
+  runtime: 'Fix the crashing code path; add a regression test.',
+  upload: 'Harden upload/OCR ingest so the batch does not fail mid-pipeline.',
+  hybrid: 'Stabilize Hybrid AI sync / tagging failures.',
+  compare_question: 'Tighten Compare+Fix so diffs auto-resolve more often.',
+  compare_solution: 'Tighten solution Compare so institute vs card mismatches shrink.',
+  user_report: 'Turn repeated user reports into a known cause + auto-repair rule.',
+}
+
+/**
+ * @param {string} knownErrorId
+ * @param {{ autoRepairable?: boolean, source?: string }} [meta]
+ */
+export function platformActionForCause(knownErrorId, meta = {}) {
+  const id = String(knownErrorId || '').trim()
+  if (PLATFORM_ACTIONS[id]) return PLATFORM_ACTIONS[id]
+  if (id.startsWith('other:')) {
+    return 'Classify this as a known cause, then add parse/quality coverage so it stops recurring.'
+  }
+  if (meta.autoRepairable) {
+    return 'Keep auto-repair strong; if this still opens often, deepen the repair rule (not one-off card edits).'
+  }
+  const src = String(meta.source || '')
+  if (PLATFORM_ACTIONS[src]) return PLATFORM_ACTIONS[src]
+  return 'Improve the upload → OCR → quality → Compare pipeline so this cause stops appearing.'
+}
+
+/**
+ * Cause board for platform perfection: recurrence, papers hit, priority, pipeline action.
+ * @param {AppErrorEntry[]} [entries]
+ */
+export function summarizeAppErrorCauses(entries) {
+  try {
+    const list = Array.isArray(entries) ? entries : ensureMemory()
+    /** @type {Map<string, any>} */
+    const byId = new Map()
+
+    for (const err of flatKnownErrors()) {
+      byId.set(err.id, {
+        knownErrorId: err.id,
+        title: err.title,
+        cause: err.what,
+        prevention: err.auto
+          ? `Auto-repair runs on every quality check. Manual backup: ${err.fix}`
+          : `To stop it coming back: ${err.fix}`,
+        autoRepairable: err.auto === true,
+        open: 0,
+        autoFixed: 0,
+        fixed: 0,
+        wontFix: 0,
+        total: 0,
+        recurred: 0,
+        papers: new Set(),
+        sources: new Set(),
+        lastSeenAt: '',
+      })
+    }
+
+    for (const entry of list) {
+      if (!entry) continue
+      const tip = entry.knownErrorId
+        ? byId.get(entry.knownErrorId) || suggestFixForError(entry.knownErrorId.replace(/-/g, ' '))
+        : suggestFixForError(entry.message) || suggestFixForError(entry.cause || '')
+      const id =
+        entry.knownErrorId ||
+        tip?.knownErrorId ||
+        (entry.source === 'runtime'
+          ? 'runtime'
+          : entry.source === 'upload'
+            ? 'upload'
+            : entry.source === 'hybrid'
+              ? 'hybrid'
+              : `other:${normalizeAppErrorMessage(entry.cause || entry.message).slice(0, 48) || 'unknown'}`)
+      if (!byId.has(id)) {
+        byId.set(id, {
+          knownErrorId: id,
+          title: tip?.title || entry.cause || entry.message.slice(0, 80) || 'Other cause',
+          cause: entry.cause || tip?.cause || entry.message,
+          prevention:
+            entry.prevention || tip?.prevention || 'Improve the pipeline so this class of error stops appearing.',
+          autoRepairable: entry.autoRepairable === true || tip?.auto === true,
+          open: 0,
+          autoFixed: 0,
+          fixed: 0,
+          wontFix: 0,
+          total: 0,
+          recurred: 0,
+          papers: new Set(),
+          sources: new Set(),
+          lastSeenAt: '',
+        })
+      }
+      const row = byId.get(id)
+      const n = Math.max(1, Number(entry.count) || 1)
+      row.total += n
+      if (entry.status === 'open') row.open += n
+      else if (entry.status === 'auto_fixed') row.autoFixed += n
+      else if (entry.status === 'fixed') row.fixed += n
+      else if (entry.status === 'wont_fix') row.wontFix += n
+      if (n > 1 || /prior fix|came back|after being marked/i.test(String(entry.fixNote || entry.detail || ''))) {
+        row.recurred += 1
+      }
+      if (entry.paperId) row.papers.add(String(entry.paperId))
+      if (entry.source) row.sources.add(String(entry.source))
+      const touch = entry.lastSeenAt || entry.at || ''
+      if (touch && (!row.lastSeenAt || Date.parse(touch) > Date.parse(row.lastSeenAt))) row.lastSeenAt = touch
+      if (entry.cause && (!row.cause || row.cause.length < entry.cause.length)) row.cause = entry.cause
+      if (entry.prevention) row.prevention = entry.prevention
+      if (entry.autoRepairable) row.autoRepairable = true
+    }
+
+    return [...byId.values()]
+      .filter((row) => row.total > 0 || row.autoRepairable)
+      .map((row) => {
+        const papersHit = row.papers instanceof Set ? row.papers.size : 0
+        const solved = row.autoFixed + row.fixed
+        const futureSafe = row.open === 0 && row.autoRepairable && row.recurred === 0
+        /** @type {'pipeline_gap'|'recurring'|'auto_covered'|'manual_gap'|'healthy'|'watch'} */
+        let health = 'watch'
+        if (row.open > 0 && !row.autoRepairable) health = 'pipeline_gap'
+        else if (row.recurred > 0 || (row.open > 0 && row.autoRepairable)) health = 'recurring'
+        else if (row.autoRepairable && row.open === 0 && (row.total === 0 || solved > 0)) health = 'auto_covered'
+        else if (!row.autoRepairable && solved > 0 && row.open === 0) health = 'manual_gap'
+        else if (row.open === 0 && solved > 0) health = 'healthy'
+        else if (row.autoRepairable && row.total === 0) health = 'auto_covered'
+
+        // Priority: open weight + recurrence + papers hit; auto-covered with no opens ranks low.
+        const priority =
+          row.open * 40 +
+          row.recurred * 25 +
+          papersHit * 12 +
+          (row.autoRepairable ? 0 : row.open > 0 ? 20 : 8) +
+          Math.min(30, row.total) -
+          (health === 'auto_covered' || health === 'healthy' ? 40 : 0)
+
+        let statusLabel = 'Not seen yet'
+        if (health === 'pipeline_gap') statusLabel = 'Needs pipeline fix'
+        else if (health === 'recurring') statusLabel = 'Keeps coming back'
+        else if (health === 'auto_covered') statusLabel = 'Auto-repair covers this'
+        else if (health === 'manual_gap') statusLabel = 'Still needs product rule'
+        else if (health === 'healthy') statusLabel = 'Under control'
+        else if (row.open > 0) statusLabel = `${row.open} still open`
+
+        const platformAction = platformActionForCause(row.knownErrorId, {
+          autoRepairable: row.autoRepairable,
+          source: [...(row.sources || [])][0],
+        })
+
+        return {
+          knownErrorId: row.knownErrorId,
+          title: row.title,
+          cause: row.cause,
+          prevention: row.prevention,
+          autoRepairable: row.autoRepairable,
+          open: row.open,
+          autoFixed: row.autoFixed,
+          fixed: row.fixed,
+          wontFix: row.wontFix,
+          total: row.total,
+          recurred: row.recurred,
+          papersHit,
+          lastSeenAt: row.lastSeenAt || undefined,
+          statusLabel,
+          futureSafe: Boolean(futureSafe),
+          health,
+          priority,
+          platformAction,
+        }
+      })
+      .sort((a, b) => {
+        if (b.priority !== a.priority) return b.priority - a.priority
+        if (a.open !== b.open) return b.open - a.open
+        return String(a.title).localeCompare(String(b.title))
+      })
+  } catch {
+    return []
+  }
+}
+
+/**
+ * Platform health rollup for the Error log home view.
+ * @param {AppErrorEntry[]} [entries]
+ */
+export function buildPlatformErrorHealth(entries) {
+  try {
+    const causes = summarizeAppErrorCauses(entries)
+    const seen = causes.filter((c) => c.total > 0)
+    const backlog = seen.filter((c) => c.health === 'pipeline_gap' || c.health === 'recurring' || c.open > 0)
+    const covered = causes.filter((c) => c.health === 'auto_covered' || c.health === 'healthy')
+    const manualGaps = seen.filter((c) => c.health === 'manual_gap' || (c.open > 0 && !c.autoRepairable))
+    return {
+      causes,
+      backlog: backlog.slice(0, 12),
+      covered: covered.slice(0, 16),
+      manualGaps: manualGaps.slice(0, 12),
+      stats: {
+        causeTypesSeen: seen.length,
+        openCauseTypes: seen.filter((c) => c.open > 0).length,
+        pipelineGaps: seen.filter((c) => c.health === 'pipeline_gap').length,
+        recurring: seen.filter((c) => c.health === 'recurring').length,
+        autoCovered: covered.length,
+        openEntries: seen.reduce((s, c) => s + c.open, 0),
+        papersHit: seen.reduce((s, c) => s + (c.papersHit || 0), 0),
+      },
+    }
+  } catch {
+    return {
+      causes: [],
+      backlog: [],
+      covered: [],
+      manualGaps: [],
+      stats: {
+        causeTypesSeen: 0,
+        openCauseTypes: 0,
+        pipelineGaps: 0,
+        recurring: 0,
+        autoCovered: 0,
+        openEntries: 0,
+        papersHit: 0,
+      },
+    }
+  }
 }
 
 /** Test helper — clears memory + LS (not IDB). */

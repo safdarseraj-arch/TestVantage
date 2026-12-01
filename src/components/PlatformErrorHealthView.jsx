@@ -9,8 +9,10 @@ import {
   listAppErrors,
   listAppErrorsSync,
   resolveAppErrorsByCause,
+  trainLocalAiFromAppErrorLog,
   updateAppErrorStatus,
 } from '../utils/appErrorLog.js'
+import { LOCAL_AI_LEARNING_EVENT } from '../utils/localAiErrorLearning.js'
 
 /**
  * Platform cause health body (page or modal). Perfect the pipeline, not one Q.
@@ -61,11 +63,33 @@ export default function PlatformErrorHealthView({
       void refresh()
     }
     window.addEventListener(APP_ERROR_LOG_EVENT, onChange)
-    return () => window.removeEventListener(APP_ERROR_LOG_EVENT, onChange)
+    window.addEventListener(LOCAL_AI_LEARNING_EVENT, onChange)
+    return () => {
+      window.removeEventListener(APP_ERROR_LOG_EVENT, onChange)
+      window.removeEventListener(LOCAL_AI_LEARNING_EVENT, onChange)
+    }
   }, [refresh])
 
   const stats = health.stats || {}
   const nextFocus = health.nextFocus
+  const learning = health.learning || {}
+
+  const trainNow = () => {
+    void trainLocalAiFromAppErrorLog()
+      .then((result) => {
+        setFlash(
+          `Local AI trained from uploads + Error log + quality/compare/solutions: ${result.reinforced} reinforced · ${result.lessons} lessons` +
+            (result.fromUploads || result.fromPapers
+              ? ` (log ${result.fromErrorLog || 0}, uploads ${result.fromUploads || 0}, papers ${result.fromPapers || 0})`
+              : '') +
+            '.',
+        )
+        void refresh()
+      })
+      .catch(() => {
+        setFlash('Could not train Local AI from platform history.')
+      })
+  }
 
   const filteredBacklog = useMemo(() => {
     const q = normalizeLoose(causeQuery)
@@ -138,8 +162,9 @@ export default function PlatformErrorHealthView({
           JSON.stringify(
             {
               exportedAt: new Date().toISOString(),
-              purpose: 'Platform cause health — backlog for pipeline perfection',
+              purpose: 'Platform cause health + Local AI lessons for adaptive repair',
               nextFocus: rollup.nextFocus,
+              learning: rollup.learning,
               stats: rollup.stats,
               backlog: rollup.backlog,
               manualGaps: rollup.manualGaps,
@@ -192,6 +217,14 @@ export default function PlatformErrorHealthView({
         <button type="button" className="btn btn-ghost btn-sm" onClick={() => void onExport()}>
           Download health JSON
         </button>
+        <button
+          type="button"
+          className="btn btn-ghost btn-sm"
+          data-testid="app-error-train-local-ai"
+          onClick={trainNow}
+        >
+          Train Local AI (uploads + errors)
+        </button>
         <Link to="/upload" className="btn btn-ghost btn-sm">
           Upload PDF
         </Link>
@@ -224,7 +257,63 @@ export default function PlatformErrorHealthView({
             <span>
               <strong>{stats.autoCovered || 0}</strong> covered by auto-repair
             </span>
+            <span>
+              <strong>{stats.localAiLessons || learning.lessonCount || 0}</strong> Local AI lessons
+            </span>
+            <span>
+              <strong>{stats.localAiSelfSufficient || learning.selfSufficientScore || 0}</strong> self-sufficient
+            </span>
           </div>
+
+          <section className="app-error-cause-board" data-testid="app-error-local-ai" aria-label="Local AI learning">
+            <div className="app-error-cause-board-head">
+              <strong>Local AI learning</strong>
+              <span className="form-hint">
+                Learns from upload success/fail, quality auto-repair, Compare question/solution, Error log, and
+                resolutions — so suggestions get stronger next time
+              </span>
+            </div>
+            {(learning.sourcesCovered || []).length ? (
+              <p className="form-hint">
+                Sources learned: {(learning.sourcesCovered || []).join(', ')}
+              </p>
+            ) : null}
+            {(learning.topLessons || []).length === 0 ? (
+              <p className="form-hint">
+                No lessons yet. Upload a paper, run quality/Compare, then press{' '}
+                <strong>Train Local AI (uploads + errors)</strong>.
+              </p>
+            ) : (
+              <ul className="app-error-cause-list app-error-cause-list--compact">
+                {(learning.topLessons || []).map((lesson) => (
+                  <li
+                    key={`learn-${lesson.knownErrorId}`}
+                    className={`app-error-cause-item app-error-cause-item--${
+                      lesson.preferAuto && lesson.confidence >= 0.55 ? 'ok' : 'warn'
+                    }`}
+                  >
+                    <div className="app-error-cause-pick">
+                      <span className="app-error-cause-title">{lesson.title || lesson.knownErrorId}</span>
+                      <span
+                        className={`upload-history-badge upload-history-badge--${
+                          lesson.preferAuto && lesson.confidence >= 0.55 ? 'ok' : 'warn'
+                        }`}
+                      >
+                        {Math.round((lesson.confidence || 0) * 100)}% ·{' '}
+                        {lesson.preferAuto ? 'prefer auto-repair' : 'learned fix'}
+                      </span>
+                    </div>
+                    <p className="form-hint">Learned fix: {lesson.bestFix}</p>
+                    <p className="form-hint">
+                      Auto wins {lesson.autoWins || 0} · manual {lesson.manualWins || 0}
+                      {lesson.reopenCount ? ` · came back ${lesson.reopenCount}` : ''}
+                      {lesson.sources?.length ? ` · from ${lesson.sources.join(', ')}` : ''}
+                    </p>
+                  </li>
+                ))}
+              </ul>
+            )}
+          </section>
 
           {nextFocus ? (
             <section className="app-error-next-focus" data-testid="app-error-next-focus">

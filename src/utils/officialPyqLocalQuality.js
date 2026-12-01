@@ -38,6 +38,7 @@ import { reExtractOfficialPyqPendingPaperLocal } from './officialPyqLocalReparse
 import { numericalAlternativesOf } from './answerAlternatives.js'
 import { buildPaperFacts } from './officialPyqPaperFacts.js'
 import { ocrIsHindiOnly, stripHindiOcr } from './stripHindiOcr.js'
+import { getAdaptiveRepairSuggestion } from './localAiErrorLearning.js'
 import { dropStaleOfficialPyqCompares, officialPyqCurrentCompare } from './officialPyqCompareFreshness.js'
 import { codeOptionsAsPairs, tidyMatchListCard, withoutRepeatedListTwoText } from './matchListTidy.js'
 import { parseMatchingListForDisplay } from './parseMatchingListDisplay.js'
@@ -1809,6 +1810,29 @@ export function repairOfficialPyqUntilQuality(paper) {
     Array.isArray(quality.failedGoTo) ? quality.failedGoTo.map(Number).filter((n) => n > 0) : [],
   )
   const autoFixedGoTo = initiallyFailed.filter((n) => Number(n) > 0 && !stillFailed.has(Number(n)))
+  /** Adaptive Local AI: attach learned repair hints for remaining (and just-fixed) causes. */
+  try {
+    const hintLines = [
+      ...(Array.isArray(quality.lines) ? quality.lines : []),
+      ...autoFixedGoTo.map((n) => `Go to Q ${n}. Auto-repair corrected this card.`),
+    ]
+    const localAiHints = []
+    for (const line of hintLines.slice(0, 40)) {
+      const tip = getAdaptiveRepairSuggestion({ message: String(line) })
+      if (!tip?.learned || !tip.bestFix) continue
+      localAiHints.push({
+        message: String(line).slice(0, 220),
+        knownErrorId: tip.knownErrorId,
+        bestFix: tip.bestFix,
+        confidence: tip.confidence,
+        preferAuto: tip.preferAuto,
+        summary: tip.summary,
+      })
+    }
+    if (localAiHints.length) quality.localAiHints = localAiHints
+  } catch {
+    /* learning optional */
+  }
   return {
     paper: { ...paper, questions },
     quality,

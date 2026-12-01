@@ -32,7 +32,17 @@ const {
   buildPlatformErrorHealth,
   platformActionForCause,
   resolveAppErrorsByCause,
+  trainLocalAiFromAppErrorLog,
 } = await import('../src/utils/appErrorLog.js')
+
+const {
+  __resetLocalAiLearningForTests,
+  getAdaptiveRepairSuggestion,
+  learnFromErrorOutcome,
+  summarizeLocalAiLearning,
+  trainLocalAiFromUploads,
+  trainLocalAiFromPlatform,
+} = await import('../src/utils/localAiErrorLearning.js')
 
 __resetAppErrorLogForTests()
 
@@ -198,5 +208,53 @@ assert.equal(
     .length,
   0,
 )
+
+__resetLocalAiLearningForTests()
+const lesson = learnFromErrorOutcome({
+  knownErrorId: 'glued-words',
+  cause: 'OCR glued words',
+  status: 'auto_fixed',
+  auto: true,
+  fixNote: 'Local spacing repair on quality check',
+})
+assert.ok(lesson)
+assert.ok(lesson.preferAuto)
+learnFromErrorOutcome({
+  knownErrorId: 'glued-words',
+  status: 'auto_fixed',
+  auto: true,
+  fixNote: 'Local spacing repair on quality check',
+})
+const adaptive = getAdaptiveRepairSuggestion({ knownErrorId: 'glued-words', message: 'words are glued' })
+assert.ok(adaptive?.learned)
+assert.ok(adaptive.confidence > 0.4)
+const fromUploads = trainLocalAiFromUploads([
+  {
+    mode: 'ok',
+    engine: 'mathpix',
+    detectedType: 'official_pyq',
+    found: 12,
+    readyToSave: true,
+  },
+  {
+    mode: 'error',
+    error: 'Mathpix timeout',
+    needsAgentRepair: true,
+  },
+])
+assert.ok(fromUploads.reinforced >= 1)
+const trained = await trainLocalAiFromAppErrorLog()
+assert.ok(trained.lessons >= 1)
+const platform = await trainLocalAiFromPlatform({
+  errorEntries: listAppErrorsSync({ limit: 100 }),
+  uploads: [{ mode: 'ok', engine: 'mathpix', found: 3, readyToSave: true }],
+})
+assert.ok(platform.lessons >= 1)
+const learningSummary = summarizeLocalAiLearning()
+assert.ok(learningSummary.lessonCount >= 1)
+assert.ok(typeof learningSummary.selfSufficientScore === 'number')
+const healthLearned = buildPlatformErrorHealth(listAppErrorsSync({ limit: 100 }))
+assert.ok(healthLearned.learning)
+assert.ok((healthLearned.stats.localAiLessons || 0) >= 1)
 
 console.log('test-app-error-log: ok')

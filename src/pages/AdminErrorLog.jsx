@@ -33,9 +33,10 @@ export default function AdminErrorLog() {
       <header className="page-header">
         <h1>Platform error health</h1>
         <p className="form-hint">
-          Ranked causes from quality check, Compare, upload, Hybrid AI, reports, and crashes. Use{' '}
-          <strong>Do this next</strong> and <strong>Mark cause pipeline-fixed</strong> so the product stops
-          repeating the same class of error — not so you can patch one Q by hand.
+          Ranked causes for health diagnosis, auto-repair, and suggested fixes. Local AI learns from uploads,
+          quality, Compare question/solution, Error log, and resolutions — so the next similar problem gets a
+          stronger repair. Use <strong>Do this next</strong> and{' '}
+          <strong>Train Local AI (uploads + errors)</strong>.
           {openCount > 0 ? ` ${openCount} open samples.` : ' No open samples.'}
         </p>
         <p>

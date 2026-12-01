@@ -158,6 +158,19 @@ export function compareOfficialPyqCardSolution(paperId, index) {
           }),
         )
         .catch(() => {})
+      void import('./localAiErrorLearning.js')
+        .then((m) =>
+          m.learnFromErrorOutcome({
+            knownErrorId: 'compare-solution-match',
+            title: 'Compare solution matches',
+            cause: 'Solution matches institute/printed reference',
+            fixNote: 'Keep institute Mathpix + solution tidy pipeline',
+            status: 'auto_fixed',
+            auto: true,
+            source: 'compare_solution',
+          }),
+        )
+        .catch(() => {})
     }
   } catch {
     /* never block solution compare */

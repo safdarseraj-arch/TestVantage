@@ -4,6 +4,13 @@
  */
 
 import { OFFICIAL_PYQ_KNOWN_UPLOAD_ERROR_GROUPS } from '../data/officialPyqKnownUploadErrors.js'
+import {
+  getAdaptiveRepairSuggestion,
+  learnFromErrorOutcome,
+  summarizeLocalAiLearning,
+  trainLocalAiFromErrorLog,
+  trainLocalAiFromPlatform,
+} from './localAiErrorLearning.js'
 
 export const APP_ERROR_LOG_LS_KEY = 'tv-app-error-log-summary'
 export const APP_ERROR_LOG_EVENT = 'tv-app-error-log'
@@ -166,17 +173,28 @@ export function suggestFixForError(fingerprintOrMessage) {
     const cause = String(best.err.what || best.err.title || '').trim()
     const fix = String(best.err.fix || '').trim()
     const auto = best.err.auto === true
+    const learned = getAdaptiveRepairSuggestion({
+      knownErrorId: best.err.id,
+      message: raw,
+      cause,
+    })
+    const suggestedFix =
+      learned?.bestFix && learned.confidence >= 0.55 ? learned.bestFix : fix
     return {
       knownErrorId: best.err.id,
-      suggestedFix: fix,
+      suggestedFix,
       title: best.err.title,
-      auto,
+      auto: learned?.preferAuto === true ? true : auto,
       cause: cause || undefined,
-      prevention: fix
-        ? auto
-          ? `Auto-repair tries this on every quality check. Manual backup: ${fix}`
-          : `To stop it coming back: ${fix}`
+      prevention: suggestedFix
+        ? learned?.learned
+          ? `${learned.summary} Catalog backup: ${fix}`
+          : auto
+            ? `Auto-repair tries this on every quality check. Manual backup: ${fix}`
+            : `To stop it coming back: ${fix}`
         : undefined,
+      learned: learned?.learned === true,
+      confidence: learned?.confidence,
     }
   } catch {
     return null
@@ -199,8 +217,15 @@ export function diagnoseAppError(parts = {}) {
       tip?.cause ||
       lineCause ||
       (message ? `Quality/check reported: ${message.slice(0, 220)}` : '')
+    const learned =
+      getAdaptiveRepairSuggestion({
+        knownErrorId: parts.knownErrorId || tip?.knownErrorId,
+        message,
+        cause: parts.cause || tip?.cause || lineCause,
+      }) || null
     const prevention =
       String(parts.prevention ?? '').trim() ||
+      (learned?.summary ? String(learned.summary) : '') ||
       tip?.prevention ||
       (tip?.suggestedFix
         ? tip.auto
@@ -210,10 +235,15 @@ export function diagnoseAppError(parts = {}) {
     return {
       cause: cause.slice(0, 400) || undefined,
       prevention: prevention.slice(0, 400) || undefined,
-      knownErrorId: parts.knownErrorId || tip?.knownErrorId,
-      suggestedFix: String(parts.suggestedFix ?? tip?.suggestedFix ?? '').trim().slice(0, 400) || undefined,
+      knownErrorId: parts.knownErrorId || tip?.knownErrorId || learned?.knownErrorId,
+      suggestedFix:
+        String(parts.suggestedFix ?? learned?.bestFix ?? tip?.suggestedFix ?? '')
+          .trim()
+          .slice(0, 400) || undefined,
       autoRepairable:
-        typeof parts.autoRepairable === 'boolean' ? parts.autoRepairable : tip?.auto === true,
+        typeof parts.autoRepairable === 'boolean'
+          ? parts.autoRepairable
+          : learned?.preferAuto === true || tip?.auto === true,
     }
   } catch {
     return {
@@ -516,6 +546,16 @@ export function recordAppError(entry = {}) {
       draft.detail = [draft.detail, `This error came back after being marked ${prior.status}.`]
         .filter(Boolean)
         .join(' ')
+      try {
+        learnFromErrorOutcome({
+          knownErrorId: draft.knownErrorId || prior.knownErrorId,
+          cause: draft.cause || prior.cause,
+          fixNote: prior.fixNote,
+          reopened: true,
+        })
+      } catch {
+        /* learning optional */
+      }
     }
     if (prior?.knownErrorId && !draft.knownErrorId) {
       draft.knownErrorId = prior.knownErrorId
@@ -524,6 +564,20 @@ export function recordAppError(entry = {}) {
 
     list.unshift(draft)
     persistAll(list)
+    try {
+      if (draft.status === 'auto_fixed' || draft.status === 'fixed') {
+        learnFromErrorOutcome({
+          knownErrorId: draft.knownErrorId,
+          cause: draft.cause,
+          fixNote: draft.fixNote,
+          suggestedFix: draft.suggestedFix,
+          status: draft.status,
+          auto: draft.status === 'auto_fixed' || draft.autoRepairable === true,
+        })
+      }
+    } catch {
+      /* learning optional */
+    }
     return draft
   } catch {
     return null
@@ -612,6 +666,21 @@ export async function updateAppErrorStatus(id, status, fixNote) {
     }
     list[idx] = next
     persistAll(list)
+    try {
+      if (nextStatus === 'fixed' || nextStatus === 'auto_fixed') {
+        learnFromErrorOutcome({
+          knownErrorId: next.knownErrorId,
+          cause: next.cause,
+          title: next.cause,
+          fixNote: next.fixNote,
+          suggestedFix: next.suggestedFix,
+          status: nextStatus,
+          auto: nextStatus === 'auto_fixed' || next.autoRepairable === true,
+        })
+      }
+    } catch {
+      /* learning optional */
+    }
     return next
   } catch {
     return null
@@ -656,7 +725,7 @@ export function resolveAppErrorsMatching(opts = {}) {
       if (sources.length && !sources.includes(String(row.source || ''))) continue
       // Need at least one anchor so we do not close unrelated open rows.
       if (!paperId && !questionId && goTo == null) continue
-      list[i] = {
+      const updated = {
         ...row,
         status: nextStatus,
         fixNote: fixNote || row.fixNote,
@@ -664,7 +733,20 @@ export function resolveAppErrorsMatching(opts = {}) {
         prevention: prevention || row.prevention,
         lastSeenAt: new Date().toISOString(),
       }
+      list[i] = updated
       changed += 1
+      try {
+        learnFromErrorOutcome({
+          knownErrorId: updated.knownErrorId,
+          cause: updated.cause,
+          fixNote: updated.fixNote,
+          suggestedFix: updated.suggestedFix,
+          status: nextStatus,
+          auto: nextStatus === 'auto_fixed' || updated.autoRepairable === true,
+        })
+      } catch {
+        /* learning optional */
+      }
     }
     if (changed) persistAll(list)
     return changed
@@ -1238,14 +1320,27 @@ export function resolveAppErrorsByCause(knownErrorId, opts = {}) {
             normalizeAppErrorMessage(key.replace(/^other:/, '')),
           ))
       if (!matches) continue
-      list[i] = {
+      const updated = {
         ...row,
         status: nextStatus,
         fixNote,
         knownErrorId: row.knownErrorId || key,
         lastSeenAt: nowIso,
       }
+      list[i] = updated
       changed += 1
+      try {
+        learnFromErrorOutcome({
+          knownErrorId: updated.knownErrorId || key,
+          cause: updated.cause,
+          fixNote,
+          suggestedFix: updated.suggestedFix,
+          status: nextStatus,
+          auto: nextStatus === 'auto_fixed',
+        })
+      } catch {
+        /* learning optional */
+      }
     }
     if (changed) persistAll(list)
     return changed
@@ -1255,23 +1350,52 @@ export function resolveAppErrorsByCause(knownErrorId, opts = {}) {
 }
 
 /**
+ * Train Local AI from Error log + uploads + papers/compare/solutions.
+ * @returns {Promise<{ lessons: number, reinforced: number, fromErrorLog?: number, fromUploads?: number, fromPapers?: number }>}
+ */
+export async function trainLocalAiFromAppErrorLog() {
+  try {
+    return await trainLocalAiFromPlatform({ errorEntries: ensureMemory() })
+  } catch {
+    return { lessons: 0, reinforced: 0, fromErrorLog: 0, fromUploads: 0, fromPapers: 0 }
+  }
+}
+
+/**
  * Platform health rollup for the Error log home view.
  * @param {AppErrorEntry[]} [entries]
  */
 export function buildPlatformErrorHealth(entries) {
   try {
-    const causes = summarizeAppErrorCauses(entries)
+    const list = Array.isArray(entries) ? entries : ensureMemory()
+    try {
+      trainLocalAiFromErrorLog(list)
+    } catch {
+      /* learning optional */
+    }
+    const causes = summarizeAppErrorCauses(list)
     const seen = causes.filter((c) => c.total > 0)
     const backlog = seen.filter((c) => c.health === 'pipeline_gap' || c.health === 'recurring' || c.open > 0)
     const covered = causes.filter((c) => c.health === 'auto_covered' || c.health === 'healthy')
     const manualGaps = seen.filter((c) => c.health === 'manual_gap' || (c.open > 0 && !c.autoRepairable))
     const nextFocus = backlog[0] || manualGaps[0] || null
+    const learning = summarizeLocalAiLearning()
+    const baseScore =
+      100 -
+      Math.min(
+        90,
+        (seen.filter((c) => c.open > 0).length * 12 +
+          seen.filter((c) => c.health === 'recurring').length * 8 +
+          seen.filter((c) => c.health === 'pipeline_gap').length * 10) |
+          0,
+      )
     return {
       causes,
       backlog: backlog.slice(0, 12),
       covered: covered.slice(0, 16),
       manualGaps: manualGaps.slice(0, 12),
       nextFocus,
+      learning,
       stats: {
         causeTypesSeen: seen.length,
         openCauseTypes: seen.filter((c) => c.open > 0).length,
@@ -1280,15 +1404,9 @@ export function buildPlatformErrorHealth(entries) {
         autoCovered: covered.length,
         openEntries: seen.reduce((s, c) => s + c.open, 0),
         papersHit: seen.reduce((s, c) => s + (c.papersHit || 0), 0),
-        score:
-          100 -
-          Math.min(
-            90,
-            (seen.filter((c) => c.open > 0).length * 12 +
-              seen.filter((c) => c.health === 'recurring').length * 8 +
-              seen.filter((c) => c.health === 'pipeline_gap').length * 10) |
-              0,
-          ),
+        score: Math.round((baseScore * 0.7 + (learning.selfSufficientScore || 0) * 0.3) || baseScore),
+        localAiLessons: learning.lessonCount,
+        localAiSelfSufficient: learning.selfSufficientScore,
       },
     }
   } catch {
@@ -1298,6 +1416,7 @@ export function buildPlatformErrorHealth(entries) {
       covered: [],
       manualGaps: [],
       nextFocus: null,
+      learning: summarizeLocalAiLearning(),
       stats: {
         causeTypesSeen: 0,
         openCauseTypes: 0,
@@ -1307,6 +1426,8 @@ export function buildPlatformErrorHealth(entries) {
         openEntries: 0,
         papersHit: 0,
         score: 100,
+        localAiLessons: 0,
+        localAiSelfSufficient: 0,
       },
     }
   }

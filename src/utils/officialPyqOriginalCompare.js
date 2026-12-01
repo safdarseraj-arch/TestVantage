@@ -406,6 +406,19 @@ export function saveOfficialPyqCompareResult(paperId, index, result, comparedCar
           }),
         )
         .catch(() => {})
+      void import('./localAiErrorLearning.js')
+        .then((m) =>
+          m.learnFromErrorOutcome({
+            knownErrorId: 'compare-question-match',
+            title: 'Compare question matches',
+            cause: 'Card matches original page',
+            fixNote: 'Compare+Fix / quality path that produced a matching card',
+            status: 'auto_fixed',
+            auto: true,
+            source: 'compare_question',
+          }),
+        )
+        .catch(() => {})
     }
   } catch {
     /* never block compare */

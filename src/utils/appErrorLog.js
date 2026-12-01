@@ -1203,6 +1203,58 @@ export function summarizeAppErrorCauses(entries) {
 }
 
 /**
+ * Close every open sample for one platform cause (after a pipeline fix ships).
+ * Never throws.
+ * @param {string} knownErrorId
+ * @param {{ status?: AppErrorStatus, fixNote?: string }} [opts]
+ * @returns {number}
+ */
+export function resolveAppErrorsByCause(knownErrorId, opts = {}) {
+  try {
+    const key = String(knownErrorId ?? '').trim()
+    if (!key) return 0
+    const nextStatus = safeStatus(opts.status || 'fixed')
+    const fixNote = String(
+      opts.fixNote ?? `Pipeline fix shipped for cause ${key} — samples closed`,
+    )
+      .trim()
+      .slice(0, 400)
+    const list = ensureMemory().slice()
+    let changed = 0
+    const nowIso = new Date().toISOString()
+    for (let i = 0; i < list.length; i += 1) {
+      const row = list[i]
+      if (!row || row.status !== 'open') continue
+      const tip =
+        row.knownErrorId ||
+        suggestFixForError(row.message)?.knownErrorId ||
+        suggestFixForError(row.cause || '')?.knownErrorId ||
+        ''
+      const matches =
+        row.knownErrorId === key ||
+        tip === key ||
+        (key.startsWith('other:') &&
+          normalizeAppErrorMessage(row.cause || row.message).includes(
+            normalizeAppErrorMessage(key.replace(/^other:/, '')),
+          ))
+      if (!matches) continue
+      list[i] = {
+        ...row,
+        status: nextStatus,
+        fixNote,
+        knownErrorId: row.knownErrorId || key,
+        lastSeenAt: nowIso,
+      }
+      changed += 1
+    }
+    if (changed) persistAll(list)
+    return changed
+  } catch {
+    return 0
+  }
+}
+
+/**
  * Platform health rollup for the Error log home view.
  * @param {AppErrorEntry[]} [entries]
  */
@@ -1213,11 +1265,13 @@ export function buildPlatformErrorHealth(entries) {
     const backlog = seen.filter((c) => c.health === 'pipeline_gap' || c.health === 'recurring' || c.open > 0)
     const covered = causes.filter((c) => c.health === 'auto_covered' || c.health === 'healthy')
     const manualGaps = seen.filter((c) => c.health === 'manual_gap' || (c.open > 0 && !c.autoRepairable))
+    const nextFocus = backlog[0] || manualGaps[0] || null
     return {
       causes,
       backlog: backlog.slice(0, 12),
       covered: covered.slice(0, 16),
       manualGaps: manualGaps.slice(0, 12),
+      nextFocus,
       stats: {
         causeTypesSeen: seen.length,
         openCauseTypes: seen.filter((c) => c.open > 0).length,
@@ -1226,6 +1280,15 @@ export function buildPlatformErrorHealth(entries) {
         autoCovered: covered.length,
         openEntries: seen.reduce((s, c) => s + c.open, 0),
         papersHit: seen.reduce((s, c) => s + (c.papersHit || 0), 0),
+        score:
+          100 -
+          Math.min(
+            90,
+            (seen.filter((c) => c.open > 0).length * 12 +
+              seen.filter((c) => c.health === 'recurring').length * 8 +
+              seen.filter((c) => c.health === 'pipeline_gap').length * 10) |
+              0,
+          ),
       },
     }
   } catch {
@@ -1234,6 +1297,7 @@ export function buildPlatformErrorHealth(entries) {
       backlog: [],
       covered: [],
       manualGaps: [],
+      nextFocus: null,
       stats: {
         causeTypesSeen: 0,
         openCauseTypes: 0,
@@ -1242,6 +1306,7 @@ export function buildPlatformErrorHealth(entries) {
         autoCovered: 0,
         openEntries: 0,
         papersHit: 0,
+        score: 100,
       },
     }
   }

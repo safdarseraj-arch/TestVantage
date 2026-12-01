@@ -1847,6 +1847,27 @@ h4.compose-entry-title .draft-conf-inline {
   font-size: 0.92rem;
 }
 
+.platform-error-health-page {
+  padding: 1rem 1.1rem 1.25rem;
+}
+
+.app-error-next-focus {
+  margin: 0.35rem 0 0.85rem;
+  padding: 0.75rem 0.85rem;
+  border-radius: 8px;
+  border: 1px solid color-mix(in srgb, #c45c4a 35%, var(--border-light));
+  background: color-mix(in srgb, #c45c4a 9%, transparent);
+}
+
+.app-error-cause-search input {
+  min-width: min(16rem, 100%);
+  margin-left: 0.35rem;
+  padding: 0.35rem 0.5rem;
+  border: 1px solid var(--border-light);
+  border-radius: 6px;
+  font: inherit;
+}
+
 .app-error-cause-board {
   margin: 0.35rem 0 0.75rem;
   padding: 0.65rem 0.75rem;

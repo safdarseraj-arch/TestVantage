@@ -1,13 +1,12 @@
 /**
- * Staff page for the durable Error log (quality, Compare, upload, reports, crashes).
+ * Full-page platform error health — cause backlog for product perfection.
  */
 import { useEffect, useState } from 'react'
 import { Link } from 'react-router-dom'
-import AppErrorLogPanel from '../components/AppErrorLogPanel.jsx'
-import { countOpenAppErrors } from '../utils/appErrorLog.js'
+import PlatformErrorHealthView from '../components/PlatformErrorHealthView.jsx'
+import { APP_ERROR_LOG_EVENT, countOpenAppErrors } from '../utils/appErrorLog.js'
 
 export default function AdminErrorLog() {
-  const [open, setOpen] = useState(true)
   const [openCount, setOpenCount] = useState(() => {
     try {
       return countOpenAppErrors()
@@ -17,39 +16,29 @@ export default function AdminErrorLog() {
   })
 
   useEffect(() => {
-    try {
-      setOpenCount(countOpenAppErrors())
-    } catch {
-      /* ignore */
+    const sync = () => {
+      try {
+        setOpenCount(countOpenAppErrors())
+      } catch {
+        /* ignore */
+      }
     }
-  }, [open])
+    sync()
+    window.addEventListener(APP_ERROR_LOG_EVENT, sync)
+    return () => window.removeEventListener(APP_ERROR_LOG_EVENT, sync)
+  }, [])
 
   return (
     <div className="page" data-testid="admin-error-log-page">
       <header className="page-header">
         <h1>Platform error health</h1>
         <p className="form-hint">
-          Ranked causes from quality check, Compare, upload, Hybrid AI, reports, and crashes — so you can harden
-          the pipeline (OCR → repair → Compare), not chase one question. Auto-fixed causes mean the platform already
-          handles them.
+          Ranked causes from quality check, Compare, upload, Hybrid AI, reports, and crashes. Use{' '}
+          <strong>Do this next</strong> and <strong>Mark cause pipeline-fixed</strong> so the product stops
+          repeating the same class of error — not so you can patch one Q by hand.
           {openCount > 0 ? ` ${openCount} open samples.` : ' No open samples.'}
         </p>
         <p>
-          <button
-            type="button"
-            className="btn btn-primary"
-            data-testid="admin-error-log-open"
-            onClick={() => {
-              try {
-                setOpenCount(countOpenAppErrors())
-              } catch {
-                /* ignore */
-              }
-              setOpen(true)
-            }}
-          >
-            Open cause backlog{openCount > 0 ? ` (${openCount} samples)` : ''}
-          </button>{' '}
           <Link to="/upload" className="btn btn-ghost">
             Upload PDF
           </Link>{' '}
@@ -58,24 +47,9 @@ export default function AdminErrorLog() {
           </Link>
         </p>
       </header>
-      <AppErrorLogPanel
-        open={open}
-        onClose={() => {
-          setOpen(false)
-          try {
-            setOpenCount(countOpenAppErrors())
-          } catch {
-            /* ignore */
-          }
-        }}
-      />
-      {!open ? (
-        <section className="card">
-          <p className="form-hint">
-            The panel is closed. Open the <strong>cause backlog</strong> to see which error types need a platform fix.
-          </p>
-        </section>
-      ) : null}
+      <section className="card platform-error-health-page" data-testid="admin-error-log-open">
+        <PlatformErrorHealthView />
+      </section>
     </div>
   )
 }

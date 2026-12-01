@@ -551,7 +551,7 @@ export const SITE_MAP_TEACHER_FLOW = [
       {
         to: '/admin/error-log',
         label: 'Error log',
-        desc: 'Platform cause backlog (glued words, figures, …) ranked for pipeline fixes — not one-question firefighting.',
+        desc: 'Full-page platform cause health: Do this next, pipeline-fixed actions, search, sample evidence.',
         where: 'Admin → Error log · also on Upload PDF (top of page)',
       },
     ],

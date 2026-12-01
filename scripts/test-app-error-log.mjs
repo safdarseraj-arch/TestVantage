@@ -31,6 +31,7 @@ const {
   summarizeAppErrorCauses,
   buildPlatformErrorHealth,
   platformActionForCause,
+  resolveAppErrorsByCause,
 } = await import('../src/utils/appErrorLog.js')
 
 __resetAppErrorLogForTests()
@@ -165,8 +166,37 @@ assert.match(platformActionForCause('glued-words'), /spacing|quality|OCR/i)
 
 const health = buildPlatformErrorHealth(listAppErrorsSync({ limit: 100 }))
 assert.ok(health.stats)
+assert.ok(typeof health.stats.score === 'number')
 assert.ok(Array.isArray(health.backlog))
 assert.ok(Array.isArray(health.covered))
 assert.ok(health.covered.some((c) => c.knownErrorId === 'glued-options' || c.autoRepairable))
+
+__resetAppErrorLogForTests()
+recordQualityCheckFailures({
+  paperId: 'paper-pipe',
+  quality: {
+    passed: false,
+    failedGoTo: [2, 4],
+    lines: [
+      'Go to Q 2. The stem mentions a figure, and the card has no picture.',
+      'Go to Q 4. The stem mentions a figure, and the card has no picture.',
+    ],
+  },
+  source: 'test',
+})
+assert.ok(countOpenAppErrors() >= 2)
+const healthOpen = buildPlatformErrorHealth(listAppErrorsSync({ limit: 100 }))
+assert.ok(healthOpen.nextFocus)
+assert.ok(healthOpen.nextFocus.platformAction)
+const closedCause = resolveAppErrorsByCause(healthOpen.nextFocus.knownErrorId, {
+  status: 'fixed',
+  fixNote: 'Pipeline fix shipped in test',
+})
+assert.ok(closedCause >= 1)
+assert.equal(
+  listAppErrorsSync({ status: 'open' }).filter((e) => e.knownErrorId === healthOpen.nextFocus.knownErrorId)
+    .length,
+  0,
+)
 
 console.log('test-app-error-log: ok')

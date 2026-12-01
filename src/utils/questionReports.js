@@ -255,6 +255,23 @@ export function markQuestionReportReviewed(id) {
   }
   list[idx] = next
   saveReportsRaw(list)
+  try {
+    const questionId = next.questionId ? String(next.questionId) : ''
+    if (questionId) {
+      void import('./appErrorLog.js')
+        .then((m) =>
+          m.resolveAppErrorsMatching({
+            questionId,
+            sources: ['user_report'],
+            status: 'fixed',
+            fixNote: 'User report marked reviewed',
+          }),
+        )
+        .catch(() => {})
+    }
+  } catch {
+    /* never block report review */
+  }
   return next
 }
 

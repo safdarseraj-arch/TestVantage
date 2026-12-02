@@ -20,6 +20,12 @@ const {
   officialPyqPaperDefaults,
   coercePyqExtractPayload,
   runPyqGeminiPageJobs,
+  countLikelyPyqQuestionsInText,
+  mathpixOcrNeedsGeminiPageRescue,
+  inferOcrQuestionCount,
+  isPyqGeminiPageTransientError,
+  PYQ_GEMINI_PDF_MAX_PAGES,
+  PYQ_GEMINI_PAGE_RETRY_WAITS_MS,
 } = await import('../src/utils/pyqGeminiExtract.js')
 
 const { pyqPaperKey } = await import('../src/utils/pyqSlotMeta.js')
@@ -1034,5 +1040,144 @@ assert.ok(reports.length >= 24, 'progress callback must fire for every page')
 assert.ok(reports.some((r) => /1\/24/.test(r.label)))
 assert.ok(reports.some((r) => /24\/24/.test(r.label) || /finished 23\/24/.test(r.label)))
 assert.ok(reports.every((r) => Number.isFinite(r.pct)))
+
+assert.ok(
+  PYQ_GEMINI_PDF_MAX_PAGES >= 40,
+  `Advanced papers are 36–42 pages; max pages must cover them, got ${PYQ_GEMINI_PDF_MAX_PAGES}`,
+)
+
+const concurrentPages = []
+const concurrentJob = await runPyqGeminiPageJobs(
+  8,
+  async (i) => {
+    concurrentPages.push(i)
+    return {
+      engine: 'cloud-vision',
+      text: `Q.${i}`,
+      questions: [{ stem: `Q.${i} Let x=${i}`, options: ['1', '2', '3', '4'] }],
+    }
+  },
+  { concurrency: 4, pageTimeoutMs: 50 },
+)
+assert.equal(concurrentJob.pages.length, 8)
+assert.deepEqual([...concurrentPages].sort((a, b) => a - b), [1, 2, 3, 4, 5, 6, 7, 8])
+
+assert.equal(isPyqGeminiPageTransientError('AI extract failed (HTTP 502): fetch failed'), true)
+assert.equal(isPyqGeminiPageTransientError(Object.assign(new Error('AI extract failed (HTTP 502): fetch failed'), { status: 502 })), true)
+assert.equal(isPyqGeminiPageTransientError('simulated fail at 17'), false)
+assert.ok(Array.isArray(PYQ_GEMINI_PAGE_RETRY_WAITS_MS) && PYQ_GEMINI_PAGE_RETRY_WAITS_MS.length >= 1)
+
+// Page 17 returns HTTP 502 / fetch failed twice, then succeeds — must not strand the paper.
+const rescueAttempts = []
+const rescueReports = []
+const rescueJob = await runPyqGeminiPageJobs(
+  4,
+  async (i) => {
+    if (i !== 2) {
+      return {
+        engine: 'cloud-vision',
+        text: `Q.${i}`,
+        questions: [{ stem: `Q.${i} ok`, options: ['1', '2', '3', '4'] }],
+      }
+    }
+    rescueAttempts.push(i)
+    if (rescueAttempts.length < 3) {
+      throw Object.assign(new Error('AI extract failed (HTTP 502): fetch failed'), { status: 502 })
+    }
+    return {
+      engine: 'cloud-vision',
+      text: 'Q.2 recovered',
+      questions: [{ stem: 'Q.2 recovered', options: ['1', '2', '3', '4'] }],
+    }
+  },
+  {
+    concurrency: 4,
+    pageTimeoutMs: 50,
+    retryWaitsMs: [1, 1],
+    finalRetryWaitMs: 1,
+    report: (_pct, label) => rescueReports.push(String(label ?? '')),
+  },
+)
+assert.equal(rescueJob.failures.length, 0, '502 pages must recover via backoff retry')
+assert.equal(rescueJob.pages.length, 4)
+assert.ok(rescueAttempts.length >= 3, `expected retries before success, got ${rescueAttempts.length}`)
+assert.ok(rescueReports.some((l) => /Retrying page 2\/4/i.test(l)))
+assert.ok(rescueReports.some((l) => /Recovered page 2\/4/i.test(l)))
+
+// Persistent 502: mid-run retries + final low-concurrency sweep, then record failure and continue.
+const stuckAttempts = []
+const stuckJob = await runPyqGeminiPageJobs(
+  3,
+  async (i) => {
+    if (i !== 2) {
+      return {
+        engine: 'cloud-vision',
+        text: `Q.${i}`,
+        questions: [{ stem: `Q.${i}`, options: ['1', '2', '3', '4'] }],
+      }
+    }
+    stuckAttempts.push(Date.now())
+    throw Object.assign(new Error('AI extract failed (HTTP 502): fetch failed'), { status: 502 })
+  },
+  {
+    concurrency: 2,
+    pageTimeoutMs: 50,
+    retryWaitsMs: [1],
+    finalRetryWaitMs: 1,
+  },
+)
+assert.equal(stuckJob.pages.length, 2)
+assert.equal(stuckJob.failures.length, 1)
+assert.equal(stuckJob.failures[0].page, 2)
+assert.ok(stuckAttempts.length >= 3, `expected mid-run + final retry, got ${stuckAttempts.length}`)
+
+// FIITJEE-style booklet: Sol. after each Q also prints (A)–(D). Do not report ~55 when markers are ~31.
+const solBooklet = Array.from({ length: 31 }, (_, i) => {
+  const n = (i % 17) + 1
+  return `\\item[Q.] ${n} Let $x_{${i}}$ be a real. Then
+(A) $0$
+(B) $1$
+(C) $2$
+(D) $3$
+\\item[] Sol. A
+(A) works because
+(B) fails
+(C) fails
+(D) fails`
+}).join('\n\n')
+const likely = countLikelyPyqQuestionsInText(solBooklet)
+const inferred = inferOcrQuestionCount(solBooklet)
+assert.ok(likely <= 40, `Sol. booklet must not inflate likely count, got ${likely}`)
+assert.ok(inferred <= 40, `Sol. booklet must not inflate inferOcr, got ${inferred}`)
+assert.equal(
+  mathpixOcrNeedsGeminiPageRescue('jee-advanced', solBooklet, 31),
+  true,
+  '31 of ~51 Advanced questions must trigger Gemini page rescue',
+)
+assert.equal(
+  mathpixOcrNeedsGeminiPageRescue('jee-advanced', solBooklet, 51),
+  false,
+  'a full Advanced split must not re-run Gemini pages',
+)
+
+const pageRescueExtract = questionsFromOfficialPyqExtract(
+  {
+    engine: 'mathpix+gemini-pages',
+    geminiPageRescue: true,
+    text: solBooklet,
+    questions: Array.from({ length: 51 }, (_, i) => ({
+      stem: `Let $x_{${i + 1}}$ be a real. Then $x$ equals`,
+      options: ['0', '1', '2', '3'],
+      number: i + 1,
+    })),
+  },
+  { exam: 'jee-advanced', year: 2023, session: 'Paper 1', paperLabel: 'JEE Advanced 2023 Paper 1' },
+)
+assert.ok(
+  pageRescueExtract.questions.length >= 48,
+  `Gemini page rescue must keep ~51 cards over thin Mathpix OCR, got ${pageRescueExtract.questions.length}`,
+)
+assert.equal(pageRescueExtract.source, 'gemini-page-rescue')
+assert.equal(pageRescueExtract.summary?.lowCountWarning, false)
 
 console.log('test-pyq-gemini-extract: ok')

@@ -1837,6 +1837,22 @@ h4.compose-entry-title .draft-conf-inline {
 
 .app-error-log-panel {
   width: min(780px, 100%);
+  max-height: min(90vh, 900px);
+}
+
+.app-error-log-panel .upload-history-head,
+.app-error-log-panel .upload-history-actions {
+  flex-shrink: 0;
+}
+
+/* Middle body scrolls; header + Close stay visible (panel uses overflow:hidden). */
+.app-error-log-panel .platform-error-health {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  -webkit-overflow-scrolling: touch;
+  padding-right: 0.15rem;
 }
 
 .app-error-health-stats {

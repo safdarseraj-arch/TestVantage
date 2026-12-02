@@ -89,8 +89,11 @@ export const PYQ_GEMINI_JSON_SCHEMA_HINT = `Return ONLY this JSON (no markdown f
 Each question MUST have a non-empty COMPLETE stem (every line, including displayed math after Then / is equal to / therefore — never stop at the first \\frac), exactly 4 distinct non-empty options, a real solution, and toughness 1-10. LaTeX in $...$ or $$...$$. Double-escape backslashes in JSON (\\\\frac).
 Never leave C or D blank. Never use placeholders like "Option A". Never truncate JSON.`
 
-/** Max PDF pages sent to Gemini per official PYQ upload (cost + timeout). */
-export const PYQ_GEMINI_PDF_MAX_PAGES = 24
+/**
+ * Max PDF pages sent to Gemini per official PYQ upload (cost + timeout).
+ * JEE Advanced sittings are often 36–42 page PDFs (JA2023P1 is 40); 24 truncated Math/Physics.
+ */
+export const PYQ_GEMINI_PDF_MAX_PAGES = 48
 
 /** Fast path when the PDF text layer is already a clean full paper. */
 export const PYQ_EXTRACT_TIMEOUT_MS = 90_000
@@ -101,8 +104,23 @@ export const PYQ_VISION_TIMEOUT_MS = 270_000
 /** Per-page Gemini budget. A slow page is skipped; later pages still run. */
 export const PYQ_GEMINI_PAGE_TIMEOUT_MS = 35_000
 
+/** Parallel page jobs when Mathpix under-counted a full sitting (keeps rescue under the upload timer). */
+export const PYQ_GEMINI_PAGE_CONCURRENCY = 4
+
+/**
+ * Backoff waits between per-page Gemini attempts on HTTP 502 / network / timeout.
+ * Length = extra attempts after the first try (so 2 waits ⇒ up to 3 tries per page).
+ */
+export const PYQ_GEMINI_PAGE_RETRY_WAITS_MS = [1_500, 3_500]
+
+/** Pause before the final single-file sweep of pages that still failed. */
+export const PYQ_GEMINI_PAGE_FINAL_RETRY_WAIT_MS = 2_500
+
 /** Thin-but-readable text: a few Gemini pages only. Garbled scans use PYQ_GEMINI_PDF_MAX_PAGES. */
 export const PYQ_GEMINI_GAP_MAX_PAGES = 4
+
+/** Extra wall time when Gemini must read every page after a thin Mathpix split. */
+export const PYQ_GEMINI_PAGE_RESCUE_TIMEOUT_MS = 720_000
 
 /** Quick PDF text peek only — never block Gemini. */
 export const PYQ_TEXT_LAYER_TIMEOUT_MS = 5_000
@@ -426,7 +444,12 @@ export function coercePyqExtractPayload(raw) {
       : []
   const engine = String(obj.engine ?? (questions.length ? 'cloud-vision' : 'builtin'))
   const text = String(obj.text ?? obj.raw ?? '').trim()
-  return { text, questions, engine }
+  return {
+    text,
+    questions,
+    engine,
+    ...(obj.geminiPageRescue === true ? { geminiPageRescue: true } : {}),
+  }
 }
 
 function polishEngineForPyq(engine) {
@@ -557,9 +580,34 @@ export function formatOfficialPyqExtractSummary(summary) {
 export function countLikelyPyqQuestionsInText(text) {
   const t = String(text ?? '')
   if (!t.trim()) return 0
+  const markers = countMathpixQuestionMarkers(t)
   const numbered = (t.match(/(?:^|\n)\s*(?:Q\s*\.?\s*)?\d{1,2}[\.\)]\s+\S/g) || []).length
   const mcq = (t.match(/\(\s*A\s*\)/g) || []).length
-  return Math.max(numbered, mcq, countMathpixQuestionMarkers(t))
+  // FIITJEE-style booklets print Sol. after each item; worked solutions also use (A)–(D),
+  // so a raw (A) count can read ~55 while Mathpix only labelled ~31 real questions.
+  const sols = (t.match(/(?:^|\n)\s*(?:\\item\s*\[\s*\])?\s*Sol(?:ution)?\s*[.:=]/gi) || []).length
+  if (sols >= 8 && markers >= 8 && mcq > markers + 5) {
+    return Math.max(numbered, markers)
+  }
+  return Math.max(numbered, mcq, markers)
+}
+
+/**
+ * Mathpix OCR / local split is too thin for this exam sitting — Gemini must read the PDF pages.
+ * Typical case: solutions booklet where Mathpix kept ~32 of 51 Advanced questions.
+ * @param {string} exam
+ * @param {unknown} ocrText
+ * @param {number} [questionCount]
+ */
+export function mathpixOcrNeedsGeminiPageRescue(exam, ocrText, questionCount = 0) {
+  const minKeep = pyqExtractLowCountThreshold(exam)
+  if (minKeep < 20) return false
+  const raw = String(ocrText ?? '')
+  const markers = countMathpixQuestionMarkers(raw)
+  const n = Math.max(Number(questionCount) || 0, markers)
+  if (n >= minKeep) return false
+  if (raw.length < 2500 && n >= Math.max(8, Math.floor(minKeep * 0.55))) return false
+  return true
 }
 
 /**
@@ -683,7 +731,7 @@ function mergeUniquePyqQuestions(lists) {
   const indexByKey = new Map()
   for (const list of lists) {
     for (const q of list ?? []) {
-      const stem = String(q?.text ?? '').trim()
+      const stem = String(q?.text ?? q?.stem ?? '').trim()
       if (!stem || looksLikePyqSectionInstructionStem(stem) || looksLikeAnswerKeyMappingBlob(stem)) continue
       if (/^(?:is equal to|then)\s*[:.]?\s*$/i.test(stem)) continue
       const folded = stem
@@ -691,12 +739,15 @@ function mergeUniquePyqQuestions(lists) {
         .replace(/\s+/g, ' ')
       const key = folded.slice(0, 64).toLowerCase()
       const existingAt = indexByKey.get(key)
+      const row = q?.text ? q : { ...q, text: stem }
       if (existingAt != null) {
-        if (stem.length > String(out[existingAt].text ?? '').length) out[existingAt] = q
+        if (stem.length > String(out[existingAt].text ?? out[existingAt].stem ?? '').length) {
+          out[existingAt] = row
+        }
         continue
       }
       indexByKey.set(key, out.length)
-      out.push(q)
+      out.push(row)
     }
   }
   return out
@@ -959,6 +1010,40 @@ function questionsFromOfficialPyqExtractText(extracted, paperMeta, opts = {}) {
   })
 
   const markerCount = countMathpixQuestionMarkers(text)
+  // Mathpix markers incomplete (e.g. 32 of 51) but Gemini already read every PDF page —
+  // keep that set before shouldRebuild refuses to "shrink" 51 down to 31 markers.
+  if (
+    structured.length >= trustThreshold &&
+    structured.length > markerCount + 2 &&
+    (markerCount < trustThreshold || payload.geminiPageRescue === true)
+  ) {
+    let fromPages = healPaperItemCards(buildStructuredPyqRows(structured, payload, defaults, slotMap))
+    const pageFiltered = filterInstructionQuestionsFromRows(fromPages, rejected)
+    fromPages = pageFiltered.questions
+    if (fromPages.length >= trustThreshold) {
+      const summary = {
+        expected: Math.max(expected, fromPages.length),
+        found: fromPages.length,
+        structuredCount: structured.length,
+        textParseCount: markerCount,
+        rejectedCount: rejected.length,
+        instructionFiltered: pageFiltered.instructionFiltered,
+        source: 'gemini-page-rescue',
+        lowCountWarning: fromPages.length < trustThreshold,
+        minApprove: trustThreshold,
+        preparedTextLength: text.length,
+      }
+      return {
+        questions: fromPages,
+        rejected,
+        source: 'gemini-page-rescue',
+        engine: payload.engine || 'cloud-vision',
+        preparedText: text,
+        instructionText: '',
+        summary,
+      }
+    }
+  }
   const rebuildExisting =
     Number.isFinite(existingFromCaller) && existingFromCaller >= 0
       ? existingFromCaller
@@ -1171,7 +1256,7 @@ function dataUrlToPngFile(dataUrl, name) {
 function pyqExtractTimeoutError(timeoutMs) {
   const sec = Math.round(Number(timeoutMs) / 1000)
   const err = new Error(
-    `Official PYQ extract timed out after ${sec} seconds. Nothing was saved. Try again, or copy the PDF to the Desktop if it is on OneDrive.`,
+    `PYQ extract timed out after ${sec} seconds. Nothing was saved. Try again, or copy the PDF to the Desktop if it is on OneDrive.`,
   )
   err.code = 'PYQ_EXTRACT_TIMEOUT'
   return err
@@ -1223,7 +1308,7 @@ export function formatOfficialPyqUploadError(err, extra = {}) {
     return raw
   }
   if (aborted && !/timed out/i.test(raw)) {
-    return `Official PYQ extract timed out after ${Math.round(timeoutMs / 1000)} seconds. Nothing was saved.`
+    return `PYQ extract timed out after ${Math.round(timeoutMs / 1000)} seconds. Nothing was saved.`
   }
   if (/failed to fetch|networkerror|econnrefused|err_connection/i.test(raw)) {
     return 'Could not reach the API on port 3001. Keep the bottom panel open (Ctrl+J then Ctrl+`), press F5, then try the upload again.'
@@ -1235,42 +1320,166 @@ export function formatOfficialPyqUploadError(err, extra = {}) {
 }
 
 /**
- * Sequential Gemini page jobs. A failed / timed-out page does not stop later pages.
+ * True when a per-page Gemini extract failure is worth retrying (502 / network / timeout).
+ * @param {unknown} errOrMsg
+ */
+export function isPyqGeminiPageTransientError(errOrMsg) {
+  if (!errOrMsg) return false
+  if (typeof errOrMsg === 'object') {
+    const code = /** @type {{ code?: string, name?: string, status?: number }} */ (errOrMsg).code
+    const name = /** @type {{ name?: string }} */ (errOrMsg).name
+    const status = Number(/** @type {{ status?: number }} */ (errOrMsg).status)
+    if (code === 'VISION_NETWORK' || code === 'VISION_EMPTY') return true
+    if (name === 'AbortError') return true
+    if (Number.isFinite(status) && status >= 500 && status < 600) return true
+    if (status === 429) return true
+  }
+  const raw = errOrMsg instanceof Error ? errOrMsg.message : String(errOrMsg)
+  return /HTTP\s*50[0234]|fetch failed|Failed to fetch|NetworkError|ECONNRESET|ETIMEDOUT|ENOTFOUND|EAI_AGAIN|socket hang up|other side closed|VISION_NETWORK|empty response|overloaded|unavailable|RESOURCE_EXHAUSTED|\b429\b|rate.?limit|timed?\s*out|aborted/i.test(
+    raw,
+  )
+}
+
+function sleepPyqGeminiMs(ms) {
+  const wait = Math.max(0, Number(ms) || 0)
+  if (!wait) return Promise.resolve()
+  return new Promise((resolve) => setTimeout(resolve, wait))
+}
+
+/**
+ * Parallel Gemini page jobs with backoff retry. A failed / timed-out page does not stop later pages.
+ * Transient HTTP 502 / "fetch failed" errors retry with backoff; concurrency drops when the gateway
+ * looks overloaded; failed pages get one final single-file pass before giving up.
  * Whole-job abort is ignored here — only the per-page timer applies.
  * @param {number} pageCount
  * @param {(page: number, signal: AbortSignal) => Promise<unknown>} extractPage
  * @param {{
  *   report?: (pct: number, label?: string) => void
  *   pageTimeoutMs?: number
+ *   concurrency?: number
+ *   retryWaitsMs?: number[]
+ *   finalRetryWaitMs?: number
  *   garbled?: boolean
  * }} [opts]
  */
 export async function runPyqGeminiPageJobs(pageCount, extractPage, opts = {}) {
   const n = Math.max(0, Math.min(PYQ_GEMINI_PDF_MAX_PAGES, Number(pageCount) || 0))
   const pageTimeoutMs = Number(opts.pageTimeoutMs) > 0 ? Number(opts.pageTimeoutMs) : PYQ_GEMINI_PAGE_TIMEOUT_MS
-  /** @type {unknown[]} */
-  const pages = []
-  /** @type {{ page: number, error: string }[]} */
+  const initialConcurrency = Math.max(1, Math.min(8, Number(opts.concurrency) || 1))
+  const retryWaits = Array.isArray(opts.retryWaitsMs)
+    ? opts.retryWaitsMs.map((ms) => Math.max(0, Number(ms) || 0)).filter((ms) => Number.isFinite(ms))
+    : PYQ_GEMINI_PAGE_RETRY_WAITS_MS
+  const finalRetryWaitMs =
+    Number(opts.finalRetryWaitMs) > 0
+      ? Number(opts.finalRetryWaitMs)
+      : PYQ_GEMINI_PAGE_FINAL_RETRY_WAIT_MS
+  /** @type {(unknown | null)[]} */
+  const pagesByIndex = Array.from({ length: n }, () => null)
+  /** @type {{ page: number, error: string, transient?: boolean }[]} */
   const failures = []
-  for (let i = 1; i <= n; i += 1) {
-    const label = `Gemini page ${i}/${n}`
-    opts.report?.(20 + Math.round(((i - 1) / Math.max(1, n)) * 72), label)
+  let finished = 0
+  let activeConcurrency = initialConcurrency
+  let gatewayPressure = 0
+
+  async function attemptOnce(i) {
     const pageCtl = new AbortController()
     const pageTimer = setTimeout(() => pageCtl.abort(), pageTimeoutMs)
     try {
-      const cloud = await extractPage(i, pageCtl.signal)
-      if (cloud) pages.push(cloud)
-    } catch (e) {
-      const errMsg = e instanceof Error ? e.message : String(e ?? 'page failed')
-      failures.push({ page: i, error: errMsg })
-      opts.report?.(
-        20 + Math.round((i / Math.max(1, n)) * 72),
-        `Failed at page ${i}/${n}: ${errMsg.slice(0, 80)}. Continuing remaining pages…`,
-      )
+      return await extractPage(i, pageCtl.signal)
     } finally {
       clearTimeout(pageTimer)
     }
   }
+
+  /**
+   * @param {number} i
+   * @param {{ quietStart?: boolean, maxExtraAttempts?: number }} [runOpts]
+   */
+  async function runOne(i, runOpts = {}) {
+    if (!runOpts.quietStart) {
+      opts.report?.(20 + Math.round((finished / Math.max(1, n)) * 72), `Gemini page ${i}/${n}`)
+    }
+    const maxExtra = Number.isFinite(runOpts.maxExtraAttempts)
+      ? Math.max(0, Number(runOpts.maxExtraAttempts))
+      : retryWaits.length
+    let lastErrMsg = 'page failed'
+    let lastTransient = false
+    for (let attempt = 0; attempt <= maxExtra; attempt += 1) {
+      try {
+        const cloud = await attemptOnce(i)
+        if (cloud) pagesByIndex[i - 1] = cloud
+        const failIdx = failures.findIndex((f) => f.page === i)
+        if (failIdx >= 0) failures.splice(failIdx, 1)
+        if (attempt > 0) {
+          opts.report?.(
+            20 + Math.round(((finished + 1) / Math.max(1, n)) * 72),
+            `Recovered page ${i}/${n} after retry. Continuing…`,
+          )
+        }
+        return { page: i, ok: true, retried: attempt > 0, transientFail: false }
+      } catch (e) {
+        lastErrMsg = e instanceof Error ? e.message : String(e ?? 'page failed')
+        lastTransient = isPyqGeminiPageTransientError(e) || isPyqGeminiPageTransientError(lastErrMsg)
+        if (!lastTransient || attempt >= maxExtra) break
+        const waitMs = retryWaits[Math.min(attempt, Math.max(0, retryWaits.length - 1))] || 1_500
+        opts.report?.(
+          20 + Math.round((finished / Math.max(1, n)) * 72),
+          `Retrying page ${i}/${n} after gateway error…`,
+        )
+        await sleepPyqGeminiMs(waitMs)
+      }
+    }
+    const existing = failures.find((f) => f.page === i)
+    if (existing) {
+      existing.error = lastErrMsg
+      existing.transient = lastTransient
+    } else {
+      failures.push({ page: i, error: lastErrMsg, transient: lastTransient })
+    }
+    opts.report?.(
+      20 + Math.round(((finished + 1) / Math.max(1, n)) * 72),
+      `Failed at page ${i}/${n}: ${lastErrMsg.slice(0, 80)}. Continuing remaining pages…`,
+    )
+    return { page: i, ok: false, retried: maxExtra > 0, transientFail: lastTransient }
+  }
+
+  let next = 1
+  while (next <= n) {
+    const batchSize = Math.max(1, Math.min(activeConcurrency, n - next + 1))
+    const batchPages = []
+    for (let k = 0; k < batchSize; k += 1) batchPages.push(next + k)
+    next += batchSize
+    const batchResults = await Promise.all(batchPages.map((i) => runOne(i)))
+    finished += batchResults.length
+    const pressureHit = batchResults.some((r) => !r.ok && r.transientFail) || batchResults.some((r) => r.retried && r.ok)
+    if (pressureHit) {
+      gatewayPressure += 1
+      activeConcurrency = Math.max(1, Math.ceil(activeConcurrency / 2))
+    } else if (gatewayPressure > 0 && batchResults.every((r) => r.ok) && activeConcurrency < initialConcurrency) {
+      activeConcurrency = Math.min(initialConcurrency, activeConcurrency + 1)
+      gatewayPressure = Math.max(0, gatewayPressure - 1)
+    }
+  }
+
+  const retryList = failures
+    .filter((f) => f.transient !== false && pagesByIndex[f.page - 1] == null)
+    .map((f) => f.page)
+    .sort((a, b) => a - b)
+  if (retryList.length) {
+    opts.report?.(
+      20 + Math.round((finished / Math.max(1, n)) * 72),
+      `Retrying ${retryList.length} failed page(s) at low concurrency…`,
+    )
+    await sleepPyqGeminiMs(finalRetryWaitMs)
+    for (const i of retryList) {
+      await runOne(i, { quietStart: true, maxExtraAttempts: 1 })
+    }
+  }
+
+  const pages = pagesByIndex.filter(Boolean)
+  const leftover = failures.filter((f) => pagesByIndex[f.page - 1] == null)
+  failures.length = 0
+  failures.push(...leftover)
   opts.report?.(92, `Gemini finished ${pages.length}/${n} page(s). Parsing questions…`)
   return { pages, failures, pageCount: n }
 }
@@ -1298,7 +1507,7 @@ async function extractPyqPagesWithGemini(file, args) {
   }
   const { openPdfFromFileOrThrow } = await import('./pdfDocumentCache.js')
   const { renderPdfPageToDataUrl } = await import('./pdfPageRender.js')
-  args.report?.(8, 'Gemini page 1/24')
+  args.report?.(8, 'Gemini reading PDF pages…')
   const { pdf, numPages } = await openPdfFromFileOrThrow(file)
   const pagesToTry = Math.min(numPages, args.maxPages, PYQ_GEMINI_PDF_MAX_PAGES)
   const ran = await runPyqGeminiPageJobs(
@@ -1313,7 +1522,7 @@ async function extractPyqPagesWithGemini(file, args) {
         skipRetry: true,
       })
     },
-    { report: args.report, garbled: args.garbled, pageTimeoutMs: PYQ_GEMINI_PAGE_TIMEOUT_MS },
+    { report: args.report, garbled: args.garbled, pageTimeoutMs: args.pageTimeoutMs || PYQ_GEMINI_PAGE_TIMEOUT_MS, concurrency: args.concurrency || 1 },
   )
   const merged = mergeGeminiPyqPageExtracts(ran.pages)
   return {
@@ -1410,14 +1619,83 @@ export async function extractPyqFileWithGemini(file, onProgress, opts = {}) {
     if (extracted?.mathpixMissing) {
       throw pyqMathpixRequiredError()
     }
-    const parseText = String(extracted?.text ?? '').trim()
-    const questions = Array.isArray(extracted?.questions) ? extracted.questions : []
+    let parseText = String(extracted?.text ?? '').trim()
+    let questions = Array.isArray(extracted?.questions) ? extracted.questions : []
     if (!parseText && !questions.length) {
       throw pyqMathpixRequiredError()
     }
+    let cloudNote = String(extracted?.cloudNote || '')
+    let engine = 'mathpix'
+    let geminiPageRescue = false
+    const exam = String(opts.exam || '')
+    if (
+      isPdfFile(file) &&
+      exam &&
+      mathpixOcrNeedsGeminiPageRescue(exam, parseText, questions.length)
+    ) {
+      report(72, 'Mathpix found too few questions — Gemini reading every page…')
+      // Extend the wall clock for a full-paper page rescue (40+ page Advanced PDFs).
+      clearTimeout(ownTimer)
+      const rescueMs = Math.max(
+        timeoutMs,
+        Number(opts.rescueTimeoutMs) || PYQ_GEMINI_PAGE_RESCUE_TIMEOUT_MS,
+      )
+      const rescueTimer = setTimeout(() => ownCtl.abort(), rescueMs)
+      try {
+        const gemini = await extractPyqPagesWithGemini(file, {
+          maxPages: PYQ_GEMINI_PDF_MAX_PAGES,
+          report: (pct, label) => report(72 + Math.round((Number(pct) || 0) * 0.26), label),
+          signal,
+          concurrency: PYQ_GEMINI_PAGE_CONCURRENCY,
+          pageTimeoutMs: 22_000,
+        })
+        if (gemini.configured) {
+          const geminiQs = Array.isArray(gemini.questions) ? gemini.questions : []
+          const geminiText = String(gemini.text || '').trim()
+          const minKeep = pyqExtractLowCountThreshold(exam)
+          if (
+            geminiQs.length > questions.length + 2 ||
+            (geminiQs.length >= minKeep && geminiQs.length > questions.length)
+          ) {
+            questions = mergeUniquePyqQuestions([
+              questions,
+              geminiQs.map((q) => ({ ...q, text: q.text || q.stem })),
+            ])
+            parseText = combinePyqPreparedOcrText(parseText, geminiText)
+            geminiPageRescue = true
+            engine = 'mathpix+gemini-pages'
+            cloudNote = [
+              cloudNote,
+              `Mathpix had too few questions; Gemini page reading raised the set to ${questions.length}.`,
+            ]
+              .filter(Boolean)
+              .join(' ')
+          } else if (
+            geminiText.length > 400 &&
+            countMathpixQuestionMarkers(geminiText) > countMathpixQuestionMarkers(parseText)
+          ) {
+            parseText = combinePyqPreparedOcrText(parseText, geminiText)
+            geminiPageRescue = true
+            engine = 'mathpix+gemini-pages'
+            cloudNote = [cloudNote, 'Gemini page reading added OCR text Mathpix missed.']
+              .filter(Boolean)
+              .join(' ')
+          }
+        } else {
+          cloudNote = [
+            cloudNote,
+            'Mathpix under-counted this paper; add GEMINI_API_KEY so every page can be read.',
+          ]
+            .filter(Boolean)
+            .join(' ')
+        }
+      } finally {
+        clearTimeout(rescueTimer)
+      }
+    }
     report(100, 'Done')
     return {
-      engine: 'mathpix',
+      engine,
       text: parseText,
       questions,
       ...(extracted?.printedAnswerKey ? { printedAnswerKey: extracted.printedAnswerKey } : {}),
@@ -1427,7 +1705,8 @@ export async function extractPyqFileWithGemini(file, onProgress, opts = {}) {
       textLayerGarbled: false,
       structuredQuestionCount: questions.length,
       instructionText: extracted?.instructionText || '',
-      cloudNote: extracted?.cloudNote || '',
+      cloudNote,
+      ...(geminiPageRescue ? { geminiPageRescue: true } : {}),
     }
   } catch (e) {
     if (e?.code === 'PYQ_VISION_REQUIRED' || e?.code === 'PYQ_API_DOWN' || e?.code === 'PYQ_PDF_OPEN_TIMEOUT' || e?.code === 'PYQ_MATHPIX_REQUIRED' || e?.code === 'MATHPIX_NOT_CONFIGURED') throw e

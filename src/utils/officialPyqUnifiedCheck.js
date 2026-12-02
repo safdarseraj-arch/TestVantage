@@ -320,7 +320,14 @@ export function reviewOfficialPyqCards(questions, ocr = '', facts = null, checkO
       return
     }
     const solution = String(q.solution ?? '')
-    for (const part of [text, passage, ...opts, solution]) {
+    // Stub solutions truncate mid-$…$ on purpose (deepSolutionGenerator / old fixtures
+    // mis-tagged from_paper). Only real worked solutions must draw.
+    const stubSolution =
+      String(q.solutionSource || '') === 'draft' ||
+      /replace with full working before publish/i.test(solution) ||
+      (/\bQuick eliminations\b/i.test(solution) && /…/.test(solution))
+    const drawParts = stubSolution ? [text, passage, ...opts] : [text, passage, ...opts, solution]
+    for (const part of drawParts) {
       const draw = mathDrawFailure(part)
       if (draw) {
         reasons.push(draw === 'draw failure' ? 'The math did not draw' : draw === 'leftover TeX' ? 'TeX is still showing after drawing' : draw)

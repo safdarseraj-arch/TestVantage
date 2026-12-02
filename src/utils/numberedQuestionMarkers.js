@@ -11,7 +11,9 @@ import { stripEndAnswerSection } from './printedEndSolutions.js'
 const Q_MARKER_RE = /\\item\s*\[\s*Q\s*\.?\s*(?:\d{1,3}\s*\]|\][ \t]*\d{1,3}\b)|(?:^|\n)[ \t]*(?:\\section\*?\{\s*)?Q\s*\.?\s*\d{1,3}\b/g
 /** "58." alone on its line (a matching-list question whose lists start below) counts too. */
 const NUMBERED_RE = /(^|\n)([ \t]*)(?:(\d{1,3})\.(?:[ \t]+(?=\S)|[ \t]*(?=\r?\n))|\\item\s*\[\s*(\d{1,3})\s*\.\s*\][ \t]*)/g
-const BOUNDARY_RE = /\\section\*?\{[^}]*\b(?:SECTION|PART)\b|(?:^|\n)[ \t]*(?:SECTION|PART)\b/i
+/** Subject / SECTION / PART lines — a new "1." after Physics→Chemistry is a restart, not Q.18. */
+const BOUNDARY_RE =
+  /\\section\*?\{[^}]*\b(?:SECTION|PART|PHYSICS|CHEMISTRY|MATHEMATICS|MATHS?|BIOLOGY)\b|(?:^|\n)[ \t]*(?:SECTION|PART|PHYSICS|CHEMISTRY|MATHEMATICS|MATHS?|BIOLOGY)\b/i
 /** A real paper has many questions; a short run of "1. 2. 3." is a list inside one question. */
 const MIN_RUN = 8
 

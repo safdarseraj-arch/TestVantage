@@ -13,6 +13,24 @@ import {
  */
 
 /**
+ * Short wrong-option line for a draft: never cut inside an open `$…$` (that left
+ * KaTeX failing on "Quick eliminations" stubs).
+ * @param {string} body
+ * @param {number} [max]
+ */
+export function shortDraftOptionBody(body, max = 40) {
+  const s = String(body ?? '')
+  if (s.length <= max) return s
+  let cut = s.slice(0, max)
+  const dollars = cut.match(/\$/g)
+  if (dollars && dollars.length % 2 === 1) {
+    const last = cut.lastIndexOf('$')
+    cut = cut.slice(0, last).trimEnd()
+  }
+  return `${cut || s.slice(0, Math.min(12, s.length))}…`
+}
+
+/**
  * Badge label for solution provenance.
  * @param {SolutionSource | string | undefined} source
  */
@@ -190,8 +208,7 @@ export function generateDeepSolutionLocal(q) {
     .filter(({ body, i }) => !correctIdxs.includes(i) && body && !/\(Graph\/diagram/i.test(body))
     .map(({ body, i }) => {
       const L = String.fromCharCode(65 + i)
-      const short = body.length > 40 ? `${body.slice(0, 40)}…` : body
-      return `- **(${L})** ${short}`
+      return `- **(${L})** ${shortDraftOptionBody(body)}`
     })
 
   const steps = [

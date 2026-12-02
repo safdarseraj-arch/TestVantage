@@ -111,9 +111,17 @@ const RE_PARSE_LOCAL_MS = 45_000
  * Upload past Mathpix with no new progress step for this long is stuck. The split, the
  * 12 s Gemini try, saving and storing the original together can take minutes.
  */
+/** Mathpix / split phase — real hangs should stop quickly. */
 const UPLOAD_STALL_MS = 120_000
+/**
+ * Gemini page rescue for Advanced (36–42 pages) can sit on one page for minutes
+ * during gateway retries; a 2-minute stall abort left JA2023P1 at ~31 Q.
+ */
+const UPLOAD_STALL_GEMINI_MS = 720_000
 const UPLOAD_STALLED_MESSAGE =
   'The upload made no progress for 2 minutes and was stopped. Nothing new was saved. Upload the same PDF again: the earlier Mathpix reading is reused, so there is no second OCR bill. Do not Approve.'
+const UPLOAD_STALLED_GEMINI_MESSAGE =
+  'Gemini page reading made no progress for 12 minutes and was stopped. Upload the same PDF again (Mathpix is reused — no second OCR bill). Keep the bottom panel open and leave this tab in the foreground so the browser does not freeze timers.'
 
 /** @param {string} label */
 function isReParseProgressLabel(label) {
@@ -306,6 +314,8 @@ export default function OfficialPyqPending({ kind = 'official', embedded = false
   })
   const [progressPct, setProgressPct] = useState(0)
   const [progressLabel, setProgressLabel] = useState('')
+  /** Bumps on every onProgress so identical Gemini page labels still reset the stall timer. */
+  const [progressBeat, setProgressBeat] = useState(0)
   const [rejectReason, setRejectReason] = useState('')
   const [extractSummary, setExtractSummary] = useState('')
   const [listError, setListError] = useState('')
@@ -408,7 +418,7 @@ export default function OfficialPyqPending({ kind = 'official', embedded = false
         if (cancelled) return
         if (recovered?.recovered && recovered.count > 0) {
           setMessage(
-            `Restored ${recovered.count} Official PYQ paper${recovered.count === 1 ? '' : 's'} from durable browser storage.`,
+            `Restored ${recovered.count} PYQ paper${recovered.count === 1 ? '' : 's'} from durable browser storage.`,
           )
           bump()
         }
@@ -494,16 +504,18 @@ export default function OfficialPyqPending({ kind = 'official', embedded = false
 
   useEffect(() => {
     if (!busy || !uploadAbortRef.current || progressPct < 60) return undefined
+    const geminiPhase = /gemini|page\s+\d|rescue|retrying|gateway/i.test(String(progressLabel || ''))
+    const stallMs = geminiPhase ? UPLOAD_STALL_GEMINI_MS : UPLOAD_STALL_MS
     const timer = setTimeout(() => {
       uploadStalledRef.current = true
       uploadAbortRef.current?.abort()
-      setError(UPLOAD_STALLED_MESSAGE)
+      setError(geminiPhase ? UPLOAD_STALLED_GEMINI_MESSAGE : UPLOAD_STALLED_MESSAGE)
       setBusy(false)
       setProgressPct(0)
       setProgressLabel('')
-    }, UPLOAD_STALL_MS)
+    }, stallMs)
     return () => clearTimeout(timer)
-  }, [busy, progressPct, progressLabel])
+  }, [busy, progressPct, progressLabel, progressBeat])
 
   useEffect(() => {
     if (!reParseBusy) {
@@ -1042,6 +1054,7 @@ export default function OfficialPyqPending({ kind = 'official', embedded = false
           const formatted = formatOfficialPyqProgress(pct, label)
           if (formatted.pct >= 0) setProgressPct(formatted.pct)
           if (formatted.label) setProgressLabel(formatted.label)
+          setProgressBeat((n) => n + 1)
         },
       })
       if (paper?.id && /\.(pdf|png|jpe?g|webp)$/i.test(String(file.name || ''))) {
@@ -1723,30 +1736,30 @@ export default function OfficialPyqPending({ kind = 'official', embedded = false
     <div className="page official-pyq-page">
       <header className="page-header">
         {embedded ? null : (
-          <h1>{bookMode ? 'Book / question bank PDF' : otherMode ? 'Upload any paper' : 'Approve official papers'}</h1>
+          <h1>{bookMode ? 'Book / question bank PDF' : otherMode ? 'Upload any paper' : 'Approve PYQ papers'}</h1>
         )}
         {bookMode ? (
           <p className="form-hint">
             Upload a whole book or question bank PDF. It is kept on this computer and read{' '}
             <strong>one page range at a time</strong>. Each exercise (and the solved examples) becomes a paper below
-            that goes through the same steps as official papers: Quality check, Auto-fix, Compare with the pages,{' '}
+            that goes through the same steps as PYQ papers: Quality check, Auto-fix, Compare with the pages,{' '}
             <strong>Reviewed — Approve</strong>, <strong>Hybrid AI</strong> fill, then <strong>Publish</strong> to
             the <Link to="/question-bank">Question Bank</Link> only, tagged with the book, chapter and exercise.
           </p>
         ) : otherMode ? (
           <p className="form-hint">
-            Upload any question paper (yours or another institute&apos;s). It follows the same steps as official
-            papers: <strong>Reviewed — Approve</strong>, then <strong>Hybrid AI</strong> fills answers, solutions and
-            tags, then <strong>Publish</strong>. At Publish you choose: <strong>another institute&apos;s paper</strong>{' '}
+            Upload any question paper that is not a previous-year (PYQ) paper. It follows the same steps as PYQ:{' '}
+            <strong>Reviewed — Approve</strong>, then <strong>Hybrid AI</strong> fills answers, solutions and tags,
+            then <strong>Publish</strong>. At Publish you choose: <strong>another institute&apos;s paper</strong>{' '}
             (students get its questions, never the whole paper) or <strong>our own paper</strong> (students also see
             the whole paper under <Link to="/tests">Tests</Link>).
           </p>
         ) : (
           <p className="form-hint">
-            Pull or upload <strong>official</strong> previous-year papers (NTA / JEE Advanced archive). They stay in
-            this separate bank. <strong>Reviewed — Approve</strong> checks a paper; then fill tags, answers, and
-            solutions; then <strong>Publish</strong> gives final Question IDs and sends it to student{' '}
-            <Link to="/pyq">PYQ Bank</Link> and Question Bank. Coaching-site scrapes are not allowed.
+            Upload a <strong>PYQ</strong> — previous-year paper from NTA / JEE Advanced, or an institute PYQ booklet
+            with solutions. <strong>Reviewed — Approve</strong> checks a paper; then fill tags, answers, and
+            solutions; then <strong>Publish</strong> sends it to student <Link to="/pyq">PYQ Bank</Link> and Question
+            Bank. When an official NTA PDF is available, you may attach it for record / Compare (optional).
           </p>
         )}
         <p className="form-hint">

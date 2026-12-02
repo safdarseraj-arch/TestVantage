@@ -138,7 +138,7 @@ const PAGE_TITLES = {
   '/pyq': 'PYQ Bank',
   '/practice/pyq': 'PYQ Bank',
   '/practice/similar-pyq': 'Similar PYQ',
-  '/official-pyq': 'Approve Official Papers',
+  '/official-pyq': 'Approve PYQ papers',
   '/any-paper': 'Upload Any Paper',
   '/upload': 'Upload PDF',
   '/doubts': 'Ask a Doubt',

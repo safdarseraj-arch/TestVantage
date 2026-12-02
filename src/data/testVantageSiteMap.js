@@ -437,14 +437,14 @@ export const SITE_MAP_TEACHER_FLOW = [
       {
         to: '/upload',
         label: 'Upload PDF',
-        desc: 'One upload page with a document type: Official PYQ (admin), any test paper, or a book / question bank PDF read in page ranges. All three use the same checks, review and Approve & Publish.',
+        desc: 'One upload page: PYQ (official or institute previous-year), any test paper, or a book / question bank PDF. Same checks, review and Approve & Publish.',
         where: 'Admin → Upload PDF · path /upload',
       },
       {
         to: '/upload?type=official',
-        label: 'Approve official papers',
-        desc: 'Admin step: approve pending official PYQ so they appear in the student PYQ Bank.',
-        where: 'Upload PDF → Official PYQ · path /upload?type=official (old path /official-pyq still works)',
+        label: 'Approve PYQ papers',
+        desc: 'Admin step: approve pending PYQ (NTA or institute previous-year) for the student PYQ Bank. Attach an official PDF later for record/Compare when available.',
+        where: 'Upload PDF → PYQ · path /upload?type=official (old path /official-pyq still works)',
       },
       {
         to: '/upload?type=book',

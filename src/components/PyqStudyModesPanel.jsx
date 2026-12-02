@@ -271,7 +271,7 @@ export default function PyqStudyModesPanel({
         <p className="form-hint" role="status">
           No {bankLabel} questions for {examLabel} yet.
           {subBankType === SUB_BANK_TYPE_PYQ
-            ? ' Ask a teacher to import NTA / Advanced / NEET PDFs under Approve official papers.'
+            ? ' Ask a teacher to import NTA / Advanced / NEET PDFs under Approve PYQ papers.'
             : ' Publish Hybrid AI similar / replica items from Question Bank.'}
         </p>
       )}
@@ -342,7 +342,7 @@ export default function PyqStudyModesPanel({
               <p className="form-hint">
                 {subBankType === SUB_BANK_TYPE_SIMILAR_PYQ
                   ? `No similar papers for ${examLabel} yet. They show here after an admin approves a similar paper.`
-                  : `No official papers for ${examLabel} yet. Import via Approve official papers — we do not show a fake NTA date catalog.`}
+                  : `No PYQ papers for ${examLabel} yet. Import via Approve PYQ papers — we do not show a fake NTA date catalog.`}
               </p>
             ) : (
               <div className="pyq-calendar">

@@ -95,7 +95,8 @@ export async function importFilesToPending(files, meta, io = {}) {
     }
     const extracted = await extractPyqFileWithGemini(file, io.onProgress, {
       signal: io.signal,
-      timeoutMs: io.timeoutMs ?? 400_000,
+      // Advanced PDFs are often 36–42 pages; Mathpix under-count triggers Gemini page rescue.
+      timeoutMs: io.timeoutMs ?? (meta.exam === 'jee-advanced' ? 720_000 : 400_000),
       exam: meta.exam,
       year: meta.year,
       session: meta.session,
@@ -127,7 +128,7 @@ export async function importFilesToPending(files, meta, io = {}) {
       },
       {
         signal: io.signal,
-        timeoutMs: io.timeoutMs ?? 400_000,
+        timeoutMs: io.timeoutMs ?? (meta.exam === 'jee-advanced' ? 720_000 : 400_000),
         exam: meta.exam,
         year: meta.year,
         session: meta.session,

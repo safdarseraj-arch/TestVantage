@@ -240,7 +240,7 @@ export function applyInstituteSolutionsToOfficialPyqPaper(paperId, text, opts) {
   if (!institute) return { ok: false, error: 'Type the institute name first (for example Allen or Resonance).' }
   const paper = getOfficialPyqPendingPaper(paperId)
   if (!paper) return { ok: false, error: 'Paper not found.' }
-  if (isOtherPaper(paper)) return { ok: false, error: 'Institute solutions are for Official PYQ papers.' }
+  if (isOtherPaper(paper)) return { ok: false, error: 'Institute solutions are for PYQ papers.' }
   if (paper.status === 'published') {
     return { ok: false, error: 'This paper is published. Press Unpublish first, then add the institute solutions.' }
   }

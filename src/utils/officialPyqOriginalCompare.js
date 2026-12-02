@@ -27,12 +27,19 @@ import {
   officialPyqSuggestedFigures,
 } from './officialPyqCardEdit.js'
 
-export const ORIGINAL_MISSING_MESSAGE = 'Original paper not available for this paper'
+export const ORIGINAL_MISSING_MESSAGE =
+  'No original PDF attached yet (optional). Attach the official / source PDF when you have it for record and Compare'
 export const GEMINI_KEY_MISSING_MESSAGE = 'Gemini key missing'
 const MAX_RETRIES = 1
 /** Above the server's own Gemini limits (2 × 50 s per compare call, 150 s for the one-time page map). */
 const COMPARE_TIMEOUT_MS = 170_000
+/** Status / attach must not sit silent for minutes — Hybrid AI down should fail fast. */
+const STATUS_TIMEOUT_MS = 12_000
+const UPLOAD_TIMEOUT_MS = 90_000
 const NO_ANSWER_MESSAGE = 'Gemini did not answer in time. Click Compare this question again.'
+const UPLOAD_TIMEOUT_MESSAGE =
+  'Attach timed out. Press F5 so Hybrid AI (port 8000) is running, keep the bottom panel open, then try again.'
+const API_DOWN_MESSAGE = 'Hybrid AI (port 8000) is not running. Press F5, then try again.'
 /** The server already retried these; another round only keeps the card on "Comparing" for minutes. */
 const SERVER_ALREADY_RETRIED = new Set(['gemini_timeout', 'gemini_connection'])
 
@@ -65,27 +72,35 @@ async function readError(res) {
     )
   }
   if (res.status === 503 && !code) {
-    return new CompareStopError('api_down', 'Hybrid AI (port 8000) is not running. Press F5, then try again.')
+    return new CompareStopError('api_down', API_DOWN_MESSAGE)
   }
   const err = new Error(message || `Compare failed (${res.status}).`)
   if (SERVER_ALREADY_RETRIED.has(code)) err.noRetry = true
   return err
 }
 
-/** @param {string} url @param {RequestInit} init @param {AbortSignal | undefined} signal */
-async function fetchWithTimeout(url, init, signal) {
+/**
+ * @param {string} url
+ * @param {RequestInit} init
+ * @param {AbortSignal | undefined} signal
+ * @param {{ timeoutMs?: number, timeoutMessage?: string }} [opts]
+ */
+async function fetchWithTimeout(url, init, signal, opts = {}) {
+  const timeoutMs = opts.timeoutMs ?? COMPARE_TIMEOUT_MS
+  const timeoutMessage = opts.timeoutMessage ?? NO_ANSWER_MESSAGE
   const ctl = new AbortController()
   let timedOut = false
   const timer = setTimeout(() => {
     timedOut = true
     ctl.abort()
-  }, COMPARE_TIMEOUT_MS)
+  }, timeoutMs)
   const onAbort = () => ctl.abort()
   signal?.addEventListener('abort', onAbort)
   try {
     return await fetch(url, { ...init, signal: ctl.signal })
   } catch (err) {
-    if (timedOut && !signal?.aborted) throw new Error(NO_ANSWER_MESSAGE)
+    if (timedOut && !signal?.aborted) throw new Error(timeoutMessage)
+    if (err instanceof TypeError) throw new Error(API_DOWN_MESSAGE)
     throw err
   } finally {
     clearTimeout(timer)
@@ -99,6 +114,7 @@ export async function getOfficialPyqOriginalStatus(paperId) {
     `/api/official-pyq/original/${encodeURIComponent(paperId)}`,
     { method: 'GET' },
     undefined,
+    { timeoutMs: STATUS_TIMEOUT_MS, timeoutMessage: API_DOWN_MESSAGE },
   )
   if (!res.ok) throw await readError(res)
   return res.json()
@@ -112,6 +128,7 @@ export async function uploadOfficialPyqOriginal(paperId, file, fileName) {
     `/api/official-pyq/original/${encodeURIComponent(paperId)}`,
     { method: 'POST', body: form },
     undefined,
+    { timeoutMs: UPLOAD_TIMEOUT_MS, timeoutMessage: UPLOAD_TIMEOUT_MESSAGE },
   )
   if (!res.ok) throw await readError(res)
   const stored = await res.json()

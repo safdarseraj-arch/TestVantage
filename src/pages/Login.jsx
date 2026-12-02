@@ -348,7 +348,7 @@ export default function Login() {
           ? `School invite for ${schoolInviteHit.campusName}. Register free, then finish Path A onboarding for this campus.`
           : `School invite for ${schoolInviteHit.campusName}. Sign in to continue Path A onboarding, or register free if you are new.`
         : isRegister
-          ? 'Register free, then finish a short profile. Your bank, lecture plan, and papers turn on. Official PYQ approve stays with admin.'
+          ? 'Register free, then finish a short profile. Your bank, lecture plan, and papers turn on. PYQ approve stays with admin.'
           : fromQuestionBank
             ? 'Use your teacher email and password. After sign-in you open Question Bank.'
             : 'Use your teacher email and password, or register free. After sign-in you land on Teacher home.'

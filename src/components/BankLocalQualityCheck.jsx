@@ -56,7 +56,7 @@ export default function BankLocalQualityCheck({ drafts, onChanged }) {
   return (
     <div className="bank-local-quality" data-testid="bank-local-quality">
       <p className="form-hint">
-        Same as Official PYQ: <strong>Run quality check and fix</strong> is local only. It cleans common OCR
+        Same as PYQ upload: <strong>Run quality check and fix</strong> is local only. It cleans common OCR
         problems on questions and solutions before you Publish. OCR / Word / image Drafts must pass this check.
       </p>
       <button

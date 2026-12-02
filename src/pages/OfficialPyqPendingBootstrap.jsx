@@ -141,12 +141,13 @@ export default function OfficialPyqPendingBootstrap({
   return (
     <div className="page official-pyq-page">
       <header className="page-header">
-        <h1>Approve official papers</h1>
+        <h1>Approve PYQ papers</h1>
         <p className="form-hint">
-          Pull or upload <strong>official</strong> previous-year papers (NTA / JEE Advanced archive). They stay in
-          this separate bank. <strong>Reviewed — Approve</strong> checks a paper; then fill tags, answers, and
-          solutions; then <strong>Publish</strong> gives final Question IDs and sends it to student{' '}
-          <Link to="/pyq">PYQ Bank</Link> and Question Bank. Coaching-site scrapes are not allowed.
+          Pull or upload previous-year papers (NTA / JEE Advanced archive, or an institute PYQ booklet). They stay in
+          this separate bank. Attach an official PDF later for record / Compare when you have it.{' '}
+          <strong>Reviewed — Approve</strong> checks a paper; then fill tags, answers, and solutions; then{' '}
+          <strong>Publish</strong> gives final Question IDs and sends it to student <Link to="/pyq">PYQ Bank</Link> and
+          Question Bank. Coaching-site scrapes are not allowed.
         </p>
         <p className="form-hint">
           <Link to="/pyq">PYQ Bank</Link>

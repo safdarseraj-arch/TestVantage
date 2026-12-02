@@ -229,7 +229,7 @@ export default function PlatformErrorHealthView({
           Upload PDF
         </Link>
         <Link to="/official-pyq" className="btn btn-ghost btn-sm">
-          Official PYQ
+          PYQ papers
         </Link>
       </div>
       {exportMsg ? <p className="form-hint">{exportMsg}</p> : null}

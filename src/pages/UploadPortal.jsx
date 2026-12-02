@@ -1,7 +1,7 @@
 /**
  * /upload — one place to upload a PDF. Pick what the document is:
- *   PYQ            — a previous-year paper from NTA / JEE Advanced (admin only)
- *   Any paper      — class test, mock, another institute's paper
+ *   PYQ            — previous-year paper (NTA official or institute PYQ booklet with solutions)
+ *   Any paper      — class test, mock, school / other non-PYQ paper
  *   Book / Q-bank  — a whole book or question bank, read one page range at a time
  * All three use the same pipeline and review screen (upload → Quality check → Auto-fix →
  * Compare → Approve → Hybrid AI → Publish), so an improvement to one reaches all three.
@@ -19,14 +19,14 @@ export const UPLOAD_PORTAL_TYPES = [
     id: 'official',
     kind: 'official',
     label: 'PYQ',
-    hint: 'JEE Main / JEE Advanced / NEET previous-year paper from the official archive. Goes to the PYQ Bank and the Question Bank.',
+    hint: 'Previous-year paper — NTA / JEE Advanced official, or an institute PYQ booklet with solutions. Goes to the PYQ Bank and Question Bank. You can attach an official PDF later for record / Compare when you have it.',
     adminOnly: true,
   },
   {
     id: 'paper',
     kind: 'other',
     label: 'Any test paper',
-    hint: 'Class test, mock, school paper or another institute’s paper. At Publish you choose whether students see the whole paper.',
+    hint: 'Class test, mock, or school paper that is not a previous-year (PYQ) paper. At Publish you choose whether students see the whole paper.',
   },
   {
     id: 'book',

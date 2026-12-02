@@ -189,7 +189,7 @@ export function pendingQuestionToPyqItem(paper, q, index) {
     pyqSlot: q.pyqSlot != null ? Number(q.pyqSlot) : index + 1,
     imported: true,
     officialPyq: true,
-    source: `Official PYQ · ${officialPyqPaperSourceName(paper) || `${getOfficialPyqExamLabel(examPatternId)} ${year}`}`,
+    source: `PYQ · ${officialPyqPaperSourceName(paper) || `${getOfficialPyqExamLabel(examPatternId)} ${year}`}`,
     sourceUrl: paper.sourceUrl,
     sourceLabel: paper.sourceLabel,
     answerSource,

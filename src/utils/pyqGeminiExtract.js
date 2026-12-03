@@ -19,6 +19,7 @@ import {
   healOfficialPyqPaperQuestions,
   looksLikeMatchInstructionOnly,
   mergeOrphanStemContinuations,
+  ocrQuestionBodyForCard,
 } from './extendTruncatedStem.js'
 import { findOptionsBlockStart } from './mcqOptionMarkers.js'
 import { looksLikeVerbalGraphOptionDescription } from './graphOptionOcr.js'
@@ -53,6 +54,7 @@ import {
   healPaperItemCards,
   looksLikeMathpixLatexPaper,
   paperItemsFromMathpixOcr,
+  recoverOptionsFromStem,
   sanitizeMathpixOcrText,
   shouldRebuildFromMathpixOcr,
   splitMathpixQuestionBlocks,
@@ -349,6 +351,8 @@ export function validateGeminiPyqExtractItem(item) {
     return { ok: false, error: 'Section instruction block' }
   }
   const regionTypes = Array.isArray(item.regionTypes) ? item.regionTypes.map(String) : []
+  // Empty options are only OK when Gemini marked optionGraph (client crops).
+  // Treating filled===0 as figureLike shipped blank A–D on ordinary text MCQs.
   const graphOpts = regionTypes.includes('optionGraph')
   let options = recovered.options
   while (options.length < 4) options.push('')
@@ -370,7 +374,7 @@ export function validateGeminiPyqExtractItem(item) {
     /integer|numerical/i.test(String(item.questionType ?? ''))
   const matchListLike =
     looksLikeMatchingListStem(stem) || /matrix_match|matching.?list/i.test(String(item.questionType ?? ''))
-  const figureLike = graphOpts || filled === 0
+  const figureLike = graphOpts
   if (!figureLike && !integerLike && !matchListLike) {
     if (filled !== 4) {
       return { ok: false, error: `Need exactly 4 options, got ${filled}` }
@@ -459,11 +463,18 @@ function polishEngineForPyq(engine) {
 }
 
 /** @param {string} exam @param {string} [session] @param {string} [ocrText] */
+/** Fixed full-sitting size for an exam (used when OCR markers are thin or Gemini over-counts). */
+export function pyqExamCatalogQuestionTarget(exam) {
+  if (exam === 'jee-advanced') return 51
+  if (exam === 'jee-main') return 90
+  if (exam === 'neet') return 180
+  return 0
+}
+
 export function expectedPyqPaperQuestionTarget(exam, session, ocrText) {
   void session
   // JEE Main sittings are 90 questions (30×3). Old catalog 30 under-counted FIITJEE booklets.
-  const catalog =
-    exam === 'jee-advanced' ? 51 : exam === 'jee-main' ? 90 : exam === 'neet' ? 180 : 10
+  const catalog = pyqExamCatalogQuestionTarget(exam) || 10
   const fromOcr = inferOcrQuestionCount(ocrText)
   const raw = String(ocrText ?? '')
   if (fromOcr >= 8) {
@@ -472,10 +483,67 @@ export function expectedPyqPaperQuestionTarget(exam, session, ocrText) {
     if (catalog >= 40 && fromOcr < Math.floor(catalog * 0.35) && raw.length > 20000) {
       return catalog
     }
+    // FIITJEE-style Advanced booklet: Mathpix often keeps ~31 of 51 — still a full sitting.
+    // Sol. lines after each Q are a stronger signal than raw.length (short fixtures / cropped OCR).
+    const sols = (raw.match(/(?:^|\n)\s*(?:\\item\s*\[\s*\])?\s*Sol(?:ution)?\s*[.:=]/gi) || []).length
+    if (exam === 'jee-advanced' && fromOcr < 40 && (raw.length > 8000 || sols >= 8)) {
+      return catalog
+    }
+    // Gemini / OCR sometimes over-counts Sol. (A)–(D) blocks past the real sitting size.
+    if (exam === 'jee-advanced' && catalog >= 40 && fromOcr > catalog + 2 && sols >= 8) {
+      return catalog
+    }
     return fromOcr
   }
   if (fromOcr >= 4 && !exam) return fromOcr
   return catalog
+}
+
+/**
+ * Gemini often turns Sol. / “Hence …” worked text into extra “questions”.
+ * @param {unknown} stem
+ */
+export function looksLikeWorkedSolutionStem(stem) {
+  const t = String(stem ?? '').trim()
+  if (!t) return false
+  if (/^(?:\\item\s*\[\s*\])?\s*Sol(?:ution)?\s*[.:=]/i.test(t)) return true
+  if (/^Ans(?:wer)?\s*[.:=]\s*/i.test(t) && t.length < 220) return true
+  if (
+    /^(?:Hence|Therefore|Thus|So,?\s+the\s+correct|Option\s*\([A-D]\)\s+is\s+correct)/i.test(t) &&
+    !/\?/.test(t) &&
+    !/\b(?:which of the following|consider the|let\s+[A-Z]\b|match (?:the|each)|paragraph)/i.test(t)
+  ) {
+    return true
+  }
+  return false
+}
+
+/**
+ * When Gemini page rescue over-counts (71 vs Advanced 51), keep the strongest real cards.
+ * @param {any[]} questions
+ * @param {number} expected
+ */
+export function trimOverCountPyqQuestions(questions, expected) {
+  const list = Array.isArray(questions) ? questions : []
+  const target = Math.max(0, Math.floor(Number(expected) || 0))
+  if (!target || list.length <= target + 2) return list
+
+  const scored = list.map((q, i) => {
+    const stem = String(q?.text ?? q?.stem ?? '').trim()
+    const opts = Array.isArray(q?.options) ? q.options.map((o) => String(o ?? '').trim()).filter(Boolean) : []
+    let score = Math.min(stem.length, 400)
+    if (opts.length >= 3) score += 100
+    else if (opts.length === 0) score -= 50
+    if (looksLikeWorkedSolutionStem(stem)) score -= 600
+    if (/\?|which of the following|consider the|let\s+|match (?:the|each)|paragraph/i.test(stem)) {
+      score += 50
+    }
+    if (opts.length >= 2 && new Set(opts.map((o) => o.toLowerCase())).size < opts.length) score -= 80
+    return { q, i, score }
+  })
+  scored.sort((a, b) => b.score - a.score || a.i - b.i)
+  const keep = new Set(scored.slice(0, target).map((s) => s.i))
+  return list.filter((_, i) => keep.has(i))
 }
 
 /** Count real question markers in OCR (not fixed catalog 51). Marker/regex only — never full split on UI thread. */
@@ -694,6 +762,11 @@ function filterInstructionQuestionsFromRows(questions, rejected) {
       rejected.push(`Filtered answer-key blob: ${stem.slice(0, 72)}`)
       continue
     }
+    if (looksLikeWorkedSolutionStem(stem) || looksLikeWorkedSolutionStem(cleaned)) {
+      instructionFiltered += 1
+      rejected.push(`Filtered worked solution as question: ${stem.slice(0, 72)}`)
+      continue
+    }
     if (looksLikePyqSectionInstructionStem(stem) || looksLikePyqSectionInstructionStem(cleaned)) {
       instructionFiltered += 1
       rejected.push(`Filtered instruction: ${stem.slice(0, 72)}`)
@@ -733,11 +806,14 @@ function mergeUniquePyqQuestions(lists) {
     for (const q of list ?? []) {
       const stem = String(q?.text ?? q?.stem ?? '').trim()
       if (!stem || looksLikePyqSectionInstructionStem(stem) || looksLikeAnswerKeyMappingBlob(stem)) continue
+      if (looksLikeWorkedSolutionStem(stem)) continue
       if (/^(?:is equal to|then)\s*[:.]?\s*$/i.test(stem)) continue
       const folded = stem
         .replace(/^(?:Q(?:uestion)?\s*\.?\s*\d{1,2}|\d{1,2})[\.\):\s]\s*/i, '')
+        .replace(/\$[^$]*\$/g, ' ')
         .replace(/\s+/g, ' ')
-      const key = folded.slice(0, 64).toLowerCase()
+      // Slightly longer key + latex stripped → fewer near-duplicate Gemini stems kept.
+      const key = folded.slice(0, 96).toLowerCase()
       const existingAt = indexByKey.get(key)
       const row = q?.text ? q : { ...q, text: stem }
       if (existingAt != null) {
@@ -1020,14 +1096,27 @@ function questionsFromOfficialPyqExtractText(extracted, paperMeta, opts = {}) {
     let fromPages = healPaperItemCards(buildStructuredPyqRows(structured, payload, defaults, slotMap))
     const pageFiltered = filterInstructionQuestionsFromRows(fromPages, rejected)
     fromPages = pageFiltered.questions
+    // Rescue over-count (e.g. 71 vs Advanced 51): drop Sol. leftovers / weak duplicates.
+    const catalog = pyqExamCatalogQuestionTarget(exam)
+    const trimTo = Math.max(expected, catalog || 0, trustThreshold)
+    if (trimTo >= trustThreshold && fromPages.length > trimTo + 2) {
+      const before = fromPages.length
+      fromPages = trimOverCountPyqQuestions(fromPages, trimTo)
+      if (fromPages.length < before) {
+        rejected.push(`Trimmed Gemini page rescue ${before} → ${fromPages.length} (target ~${trimTo})`)
+      }
+    }
     if (fromPages.length >= trustThreshold) {
+      fromPages = finalizeExtractedPyqQuestions(fromPages, text, paperMeta, exam)
+      const afterHeal = filterInstructionQuestionsFromRows(fromPages, rejected)
+      fromPages = afterHeal.questions
       const summary = {
-        expected: Math.max(expected, fromPages.length),
+        expected: trimTo >= trustThreshold ? trimTo : Math.max(expected, fromPages.length),
         found: fromPages.length,
         structuredCount: structured.length,
         textParseCount: markerCount,
         rejectedCount: rejected.length,
-        instructionFiltered: pageFiltered.instructionFiltered,
+        instructionFiltered: pageFiltered.instructionFiltered + afterHeal.instructionFiltered,
         source: 'gemini-page-rescue',
         lowCountWarning: fromPages.length < trustThreshold,
         minApprove: trustThreshold,
@@ -1051,6 +1140,7 @@ function questionsFromOfficialPyqExtractText(extracted, paperMeta, opts = {}) {
   if (shouldRebuildFromMathpixOcr(text, rebuildExisting, expected)) {
     const canonical = paperItemsFromMathpixOcr(text, { paperMeta: defaults, sectionMap })
     let questions = parsedBulkToPyqItems(canonical, defaults, 0, slotMap).map(repairGeminiPyqBankItem)
+    questions = finalizeExtractedPyqQuestions(questions, text, paperMeta, exam)
     const filtered = filterInstructionQuestionsFromRows(questions, rejected)
     questions = filtered.questions
     const summary = {
@@ -1141,14 +1231,7 @@ function questionsFromOfficialPyqExtractText(extracted, paperMeta, opts = {}) {
     )
   }
 
-  questions = healOfficialPyqPaperQuestions({
-    notes: text,
-    preparedText: text,
-    questions,
-    exam,
-    examPatternId: exam,
-    session: paperMeta?.session,
-  })
+  questions = finalizeExtractedPyqQuestions(questions, text, paperMeta, exam)
   const filtered = filterInstructionQuestionsFromRows(questions, rejected)
   questions = filtered.questions
 
@@ -1242,6 +1325,139 @@ export function repairGeminiPyqBankItem(q) {
         ? clampToughnessLevel(q.toughnessLevel, q.toughnessLevel)
         : q.toughnessLevel,
   }
+}
+
+function optionBodyKey(text) {
+  return String(text ?? '')
+    .replace(/\$+/g, '')
+    .replace(/\\[a-zA-Z]+/g, '')
+    .replace(/\s+/g, '')
+    .toLowerCase()
+}
+
+/**
+ * Fill blank / duplicate MCQ slots from the stem or OCR body when Gemini left them empty.
+ * Numerical / integer / match-list / graph-option cards are left alone.
+ * @param {any} q
+ * @param {string} [sourceText]
+ */
+export function fillMissingPyqMcqOptions(q, sourceText = '') {
+  if (!q || typeof q !== 'object') return q
+  const type = String(q.questionType ?? '').toLowerCase()
+  if (/^(?:numerical|integer|passage_integer)$/.test(type)) return q
+  if (looksLikeMatchingListStem(q.text ?? q.stem) || /matrix_match|matching.?list/.test(type)) return q
+  const regionTypes = Array.isArray(q.regionTypes) ? q.regionTypes.map(String) : []
+  if (regionTypes.includes('optionGraph')) return q
+
+  let stem = String(q.text ?? q.stem ?? '')
+  let options = Array.isArray(q.options) ? q.options.map((o) => String(o ?? '')) : ['', '', '', '']
+  while (options.length < 4) options.push('')
+  options = options.slice(0, 4)
+
+  const filled = () => options.filter((o) => String(o).trim()).length
+  const hasDup = () => {
+    const keys = options.map(optionBodyKey).filter(Boolean)
+    return keys.length >= 2 && new Set(keys).size < keys.length
+  }
+  if (filled() >= 4 && !hasDup()) return q
+
+  const applyRecovered = (recStem, recOpts, { peelStem = false } = {}) => {
+    if (!Array.isArray(recOpts)) return false
+    const cleaned = recOpts.map((o) => repairGeminiPyqLatex(String(o ?? '').trim()))
+    const recFilled = cleaned.filter(Boolean).length
+    if (recFilled < 2) return false
+    const next = options.slice()
+    let changed = false
+    for (let i = 0; i < 4; i += 1) {
+      if (!String(next[i] ?? '').trim() && cleaned[i]) {
+        next[i] = cleaned[i]
+        changed = true
+      }
+    }
+    const nextKeys = next.map(optionBodyKey).filter(Boolean)
+    const nextHasDup = nextKeys.length >= 2 && new Set(nextKeys).size < nextKeys.length
+    const recKeys = cleaned.map(optionBodyKey).filter(Boolean)
+    const recDistinct = recFilled >= 4 && new Set(recKeys).size >= 4
+    if (recDistinct && (next.filter((o) => String(o).trim()).length < 4 || nextHasDup)) {
+      for (let i = 0; i < 4; i += 1) {
+        if (cleaned[i] && cleaned[i] !== next[i]) {
+          next[i] = cleaned[i]
+          changed = true
+        }
+      }
+    }
+    if (!changed) return false
+    options = next
+    if (
+      peelStem &&
+      recStem &&
+      String(recStem).trim().length >= 12 &&
+      /\(\s*A\s*\)/i.test(stem) &&
+      !/\(\s*A\s*\)/i.test(String(recStem))
+    ) {
+      stem = String(recStem).trim()
+    }
+    return true
+  }
+
+  const labeled = recoverLabeledOptionsFromStem(stem)
+  if (labeled) applyRecovered(labeled.stem, labeled.options, { peelStem: true })
+
+  if (filled() < 4 || hasDup()) {
+    try {
+      const rec = recoverOptionsFromStem(stem, options)
+      if (rec?.options?.filter((o) => String(o ?? '').trim()).length >= 2) {
+        applyRecovered(rec.stem, rec.options, { peelStem: true })
+      }
+    } catch {
+      /* keep current */
+    }
+  }
+
+  if ((filled() < 4 || hasDup()) && String(sourceText ?? '').trim().length >= 40) {
+    try {
+      const src = String(sourceText)
+      const body = ocrQuestionBodyForCard(stem, src) || ''
+      const pools = [body, src].filter((t) => t && t.length >= 24)
+      for (const pool of pools) {
+        if (filled() >= 4 && !hasDup()) break
+        const labeledBody = recoverLabeledOptionsFromStem(pool)
+        if (labeledBody) applyRecovered(stem, labeledBody.options)
+        if (filled() >= 4 && !hasDup()) break
+        const pq = parseQuestionText(pool)
+        if (Array.isArray(pq?.options) && pq.options.filter((o) => String(o ?? '').trim()).length >= 2) {
+          applyRecovered(pq.text || stem, pq.options)
+        }
+      }
+    } catch {
+      /* keep current */
+    }
+  }
+
+  if (stem === String(q.text ?? q.stem ?? '') && options.every((o, i) => o === String(q.options?.[i] ?? ''))) {
+    return q
+  }
+  return { ...q, text: stem, options: options.slice(0, 4) }
+}
+
+/**
+ * Heal + fill empty/duplicate MCQ options for every extract path (incl. page rescue).
+ * @param {any[]} questions
+ * @param {string} text
+ * @param {object} paperMeta
+ * @param {string} exam
+ */
+function finalizeExtractedPyqQuestions(questions, text, paperMeta, exam) {
+  let next = healOfficialPyqPaperQuestions({
+    notes: text,
+    preparedText: text,
+    questions,
+    exam,
+    examPatternId: exam,
+    session: paperMeta?.session,
+  })
+  next = next.map((q) => fillMissingPyqMcqOptions(repairGeminiPyqBankItem(q), text))
+  return next
 }
 
 function dataUrlToPngFile(dataUrl, name) {
@@ -1661,6 +1877,11 @@ export async function extractPyqFileWithGemini(file, onProgress, opts = {}) {
               questions,
               geminiQs.map((q) => ({ ...q, text: q.text || q.stem })),
             ])
+            const catalog = pyqExamCatalogQuestionTarget(exam)
+            const trimTo = Math.max(minKeep, catalog || 0)
+            if (trimTo >= minKeep && questions.length > trimTo + 2) {
+              questions = trimOverCountPyqQuestions(questions, trimTo)
+            }
             parseText = combinePyqPreparedOcrText(parseText, geminiText)
             geminiPageRescue = true
             engine = 'mathpix+gemini-pages'

@@ -24,6 +24,10 @@ const {
   mathpixOcrNeedsGeminiPageRescue,
   inferOcrQuestionCount,
   isPyqGeminiPageTransientError,
+  looksLikeWorkedSolutionStem,
+  trimOverCountPyqQuestions,
+  fillMissingPyqMcqOptions,
+  expectedPyqPaperQuestionTarget,
   PYQ_GEMINI_PDF_MAX_PAGES,
   PYQ_GEMINI_PAGE_RETRY_WAITS_MS,
 } = await import('../src/utils/pyqGeminiExtract.js')
@@ -307,6 +311,38 @@ assert.equal(pulled.options.filter(Boolean).length, 4)
 const gluedOk = validateGeminiPyqExtractItem({ text: glued, options: [] })
 assert.equal(gluedOk.ok, true, gluedOk.error)
 assert.equal(gluedOk.item.options.filter(Boolean).length, 4)
+
+const blankNoGraph = validateGeminiPyqExtractItem({
+  text: goodStem,
+  options: ['', '', '', ''],
+})
+assert.equal(blankNoGraph.ok, false, 'blank options without optionGraph must reject')
+assert.match(String(blankNoGraph.error || ''), /Need exactly 4 options/)
+
+const blankGraphOk = validateGeminiPyqExtractItem({
+  text: 'Which of the following graphs is correct?',
+  options: ['', '', '', ''],
+  regionTypes: ['stemText', 'optionGraph'],
+})
+assert.equal(blankGraphOk.ok, true, blankGraphOk.error)
+
+const filledFromStem = fillMissingPyqMcqOptions({
+  text: 'Let $f(x)=x^2$ then : (A) $0$ (B) $1$ (C) $2$ (D) $4$',
+  options: ['', '', '', ''],
+  questionType: 'single_correct',
+})
+assert.equal(filledFromStem.options.filter((o) => String(o).trim()).length, 4)
+assert.doesNotMatch(String(filledFromStem.text), /\(\s*A\s*\)/)
+
+const filledDup = fillMissingPyqMcqOptions(
+  {
+    text: 'The value of $x$ is',
+    options: ['1', '1', '1', '1'],
+    questionType: 'single_correct',
+  },
+  'The value of $x$ is\n(A) 0\n(B) 1\n(C) 2\n(D) 3\n',
+)
+assert.equal(new Set(filledDup.options.map((o) => String(o).trim())).size, 4)
 
 const merged = mergeGeminiPyqPageExtracts([
   {
@@ -1179,5 +1215,56 @@ assert.ok(
 )
 assert.equal(pageRescueExtract.source, 'gemini-page-rescue')
 assert.equal(pageRescueExtract.summary?.lowCountWarning, false)
+assert.ok(
+  expectedPyqPaperQuestionTarget('jee-advanced', 'Paper 1', solBooklet) === 51,
+  'thin Advanced OCR must still target the full 51-question sitting',
+)
+
+assert.equal(looksLikeWorkedSolutionStem('Sol. A works because (A) is correct'), true)
+assert.equal(looksLikeWorkedSolutionStem('Let $S=(0,1)$. Which of the following is true?'), false)
+
+// Over-count rescue (JA2023P1 lived at 71): keep ~51 real stems, drop Sol. / thin junk.
+const bloated = [
+  ...Array.from({ length: 51 }, (_, i) => ({
+    stem: `Let $x_{${i + 1}}$ be a real. Which of the following is true?`,
+    options: ['0', '1', '2', '3'],
+    number: i + 1,
+  })),
+  ...Array.from({ length: 12 }, (_, i) => ({
+    stem: `Sol. Hence option (A) is correct for case ${i + 1}`,
+    options: ['A', 'B', 'C', 'D'],
+    number: 100 + i,
+  })),
+  ...Array.from({ length: 8 }, (_, i) => ({
+    stem: `Therefore the correct choice is (B) in part ${i + 1}`,
+    options: ['1', '2'],
+    number: 200 + i,
+  })),
+]
+const trimmed = trimOverCountPyqQuestions(bloated, 51)
+assert.equal(trimmed.length, 51, `trimOverCount must keep 51, got ${trimmed.length}`)
+assert.ok(
+  trimmed.every((q) => !looksLikeWorkedSolutionStem(q.stem)),
+  'trimOverCount must drop Sol./Hence worked-solution stems',
+)
+
+const pageRescueOver = questionsFromOfficialPyqExtract(
+  {
+    engine: 'mathpix+gemini-pages',
+    geminiPageRescue: true,
+    text: solBooklet,
+    questions: bloated,
+  },
+  { exam: 'jee-advanced', year: 2023, session: 'Paper 1', paperLabel: 'JEE Advanced 2023 Paper 1' },
+)
+assert.ok(
+  pageRescueOver.questions.length >= 48 && pageRescueOver.questions.length <= 53,
+  `Gemini over-count must converge near 51, got ${pageRescueOver.questions.length}`,
+)
+assert.equal(pageRescueOver.source, 'gemini-page-rescue')
+assert.ok(
+  pageRescueOver.summary?.expected === 51,
+  `summary.expected must stay 51, got ${pageRescueOver.summary?.expected}`,
+)
 
 console.log('test-pyq-gemini-extract: ok')

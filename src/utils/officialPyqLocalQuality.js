@@ -33,8 +33,10 @@ import {
 } from './labelledFigureOptions.js'
 import { isMatrixGridCard } from './matrixGridPyq.js'
 import { solutionIsOnlyPrintedKeyLine, stripAnswerBoxTables } from './printedAnswerKey.js'
-import { prepareTextForMathTextDisplay } from './prepareMathForRender.js'
+import { prepareTextForMathTextDisplay, wrapBareLatexOutsideDollars } from './prepareMathForRender.js'
+import { mathDrawFailure } from './mathDrawCheck.js'
 import { reExtractOfficialPyqPendingPaperLocal } from './officialPyqLocalReparse.js'
+import { fillMissingPyqMcqOptions, trimOverCountPyqQuestions } from './pyqGeminiExtract.js'
 import { numericalAlternativesOf } from './answerAlternatives.js'
 import { buildPaperFacts } from './officialPyqPaperFacts.js'
 import { ocrIsHindiOnly, stripHindiOcr } from './stripHindiOcr.js'
@@ -1489,11 +1491,50 @@ function withInstituteBookletStemTidy(q) {
   return next
 }
 
+/** Persist a KaTeX-safe wrap when the stored card still fails mathDrawFailure. */
+function withMathDrawRepaired(q) {
+  if (!q || typeof q !== 'object') return q
+  const fixPart = (raw) => {
+    const s = String(raw ?? '')
+    if (!s.trim() || !mathDrawFailure(s)) return s
+    let next = s
+    try {
+      next = wrapBareLatexOutsideDollars(wrapBareLatexRuns(s))
+    } catch {
+      try {
+        next = wrapBareLatexRuns(s)
+      } catch {
+        return s
+      }
+    }
+    // Never persist prepareTextForMathTextDisplay — it can swap whole stems for fixtures.
+    return mathDrawFailure(next) ? s : next
+  }
+  let changed = false
+  const text = fixPart(q.text)
+  const passageText = q.passageText != null ? fixPart(q.passageText) : q.passageText
+  const solution = q.solution != null ? fixPart(q.solution) : q.solution
+  const options = Array.isArray(q.options) ? q.options.map((o) => fixPart(o)) : q.options
+  if (text !== q.text) changed = true
+  if (passageText !== q.passageText) changed = true
+  if (solution !== q.solution) changed = true
+  if (
+    Array.isArray(options) &&
+    Array.isArray(q.options) &&
+    options.some((o, i) => o !== q.options[i])
+  ) {
+    changed = true
+  }
+  return changed ? { ...q, text, passageText, solution, options } : q
+}
+
 function repairFailingCard(q, ocr) {
   if (q?.adminEdited === true || isMatrixGridCard(q)) return q
   // Institute OCR cards: only tidy booklet bleed / numerical options — never re-split from scan OCR.
   if (isInstituteOcrCard(q)) return withInstituteBookletStemTidy(q)
   let next = { ...applyStoredOcrCardFixes(q, ocr) }
+  next = fillMissingPyqMcqOptions(next, ocr)
+  next = withMathDrawRepaired(next)
   next = withInstituteSolutionRepaired(next)
   const peeled = peelPrintedAnswerFromStem(stripCheckerSentences(String(q?.text ?? '')))
   if (peeled !== String(q?.text ?? '')) next.text = peeled
@@ -1872,7 +1913,26 @@ export function persistOfficialPyqQualityRun(paper) {
   if (requireCount && !countRepairTried.has(attempt)) {
     let rebuilt = false
     try {
-      if (reExtractOfficialPyqPendingPaperLocal(full, { requireCount })?.ok) {
+      const storedNow = (Array.isArray(full?.questions) ? full.questions : []).filter(
+        (q) => q && !isOfficialPyqPlaceholder(q),
+      )
+      // Gemini page rescue over-count (e.g. 71 vs facts 51): trim Sol./weak cards first —
+      // OCR re-split cannot invent the missing markers and often keeps the bloated set.
+      if (status === 'pending_review' && storedNow.length > requireCount + 2) {
+        const trimmed = trimOverCountPyqQuestions(storedNow, requireCount)
+        if (trimmed.length === requireCount || (trimmed.length >= requireCount - 2 && trimmed.length < storedNow.length)) {
+          const savedTrim = updateOfficialPyqPendingPaper(full.id, {
+            questions: trimmed,
+            expectedQuestionCount: requireCount,
+          })
+          if (savedTrim) {
+            rebuilt = true
+            full = getOfficialPyqPendingPaper(paper.id) || savedTrim
+            ocr = getOfficialPyqPendingOcrText(paper.id) || String(full?.preparedText ?? '') || ocr
+          }
+        }
+      }
+      if (!rebuilt && reExtractOfficialPyqPendingPaperLocal(full, { requireCount })?.ok) {
         rebuilt = true
         full = getOfficialPyqPendingPaper(paper.id) || full
         ocr = getOfficialPyqPendingOcrText(paper.id) || String(full?.preparedText ?? '') || ocr

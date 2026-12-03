@@ -1096,7 +1096,7 @@ const PLATFORM_ACTIONS = {
   'option-repeats-stem-figure': 'Keep auto-dedupe of option figures; tighten stem/option figure matching.',
   'solution-missing-figure': 'Institute/solution figure attach pipeline (not card-by-card crops).',
   'broken-includegraphics': 'Sanitize/rebuild includegraphics paths during OCR tidy.',
-  'empty-mcq-option': 'Improve option split / re-parse when OCR drops a letter.',
+  'empty-mcq-option': 'Recover A–D from stem/OCR when Gemini leaves blanks; reject blank text MCQs without optionGraph.',
   'duplicate-options': 'Detect duplicate options in parse; prefer OCR re-split over hand edits.',
   'glued-options': 'Strengthen glued-option splitter in local quality (OCR spacing).',
   'list-layout': 'Harden List-I/II layout repair in quality + Compare.',

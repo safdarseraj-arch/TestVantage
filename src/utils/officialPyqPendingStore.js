@@ -473,6 +473,9 @@ function paperToLightRecord(paper) {
     ...(paper.keptPublishedIds ? { keptPublishedIds: paper.keptPublishedIds } : {}),
     rejectReason: paper.rejectReason,
     expectedQuestionCount: paper.expectedQuestionCount,
+    ...(Number(paper.uploadConfirmedExpected) >= 8
+      ? { uploadConfirmedExpected: Number(paper.uploadConfirmedExpected) }
+      : {}),
     hasOcr: paper.hasOcr === true || String(paper.preparedText ?? '').trim().length >= 80,
     questionCount: officialPyqPaperQuestionCount(paper),
     questions: Array.isArray(paper.questions) ? paper.questions : [],
@@ -609,6 +612,9 @@ function paperToSummary(paper) {
     sourceSlotId: paper.sourceSlotId,
     questionCount: officialPyqPaperQuestionCount(paper),
     expectedQuestionCount: paper.expectedQuestionCount,
+    ...(Number(paper.uploadConfirmedExpected) >= 8
+      ? { uploadConfirmedExpected: Number(paper.uploadConfirmedExpected) }
+      : {}),
     hasOcr: paper.hasOcr === true || String(paper.preparedText ?? '').trim().length >= 80,
     importedAt: paper.importedAt,
     localQuality: paper.localQuality,
@@ -1349,6 +1355,9 @@ export function addOfficialPyqPendingPaper(input) {
     preparedText: input.preparedText ? String(input.preparedText) : undefined,
     expectedQuestionCount:
       Number(input.expectedQuestionCount) > 0 ? Number(input.expectedQuestionCount) : undefined,
+    ...(Number(input.uploadConfirmedExpected) >= 8
+      ? { uploadConfirmedExpected: Number(input.uploadConfirmedExpected) }
+      : {}),
     questions,
   }
 

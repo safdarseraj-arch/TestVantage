@@ -22,9 +22,20 @@ export function isOfficialPyqPlaceholder(q) {
 
 /** @param {unknown} paper */
 export function officialPyqExpectedTotal(paper) {
+  // Confirmed admin Paper facts win (handled via paperFacts after confirm).
   const storedFacts = paper?.paperFacts
+  if (storedFacts?.known && storedFacts?.source === 'admin' && Number(storedFacts.expectedQuestionCount) >= 8) {
+    return Number(storedFacts.expectedQuestionCount)
+  }
+  // Upload-time confirmation (before full section facts) beats OCR-inflated counts.
+  const uploadConfirmed = Number(paper?.uploadConfirmedExpected)
+  if (Number.isFinite(uploadConfirmed) && uploadConfirmed >= 8) return uploadConfirmed
   if (storedFacts?.known && Number(storedFacts.expectedQuestionCount) >= 8) {
     return Number(storedFacts.expectedQuestionCount)
+  }
+  const storedExpected = Number(paper?.expectedQuestionCount)
+  if (Number.isFinite(storedExpected) && storedExpected >= 8 && paper?.uploadConfirmedExpected) {
+    return storedExpected
   }
   const ocr = String(paper?.preparedText ?? '').trim()
   if (ocr.length >= 80) {

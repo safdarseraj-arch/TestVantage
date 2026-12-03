@@ -1246,12 +1246,17 @@ export function importQuestionsToOfficialPyqPending(input) {
     throw new Error('No questions found to import. Check the file or paste again.')
   }
   const ocr = String(input.preparedText || '')
+  const uploadConfirmed = Math.floor(
+    Number(input.uploadConfirmedExpected ?? input.expectedQuestionCount) || 0,
+  )
+  const confirmed = uploadConfirmed >= 8 ? uploadConfirmed : 0
   const expected =
-    ocr.length >= 80
-      ? expectedPyqPaperQuestionTarget(input.exam, input.session, ocr)
+    confirmed ||
+    (ocr.length >= 80
+      ? expectedPyqPaperQuestionTarget(input.exam, input.session, ocr, confirmed)
       : questions.length >= 40
-        ? expectedPyqPaperQuestionTarget(input.exam, input.session, '')
-        : undefined
+        ? expectedPyqPaperQuestionTarget(input.exam, input.session, '', confirmed)
+        : undefined)
   const saved = addOfficialPyqPendingPaper({
     ...(isOtherPaper(input)
       ? { paperKind: isBookPaper(input) ? 'book' : 'other', paperName: input.paperName, ...bookPaperFields(input) }
@@ -1269,6 +1274,7 @@ export function importQuestionsToOfficialPyqPending(input) {
     notes: input.notes,
     preparedText: input.preparedText,
     expectedQuestionCount: expected,
+    ...(confirmed ? { uploadConfirmedExpected: confirmed } : {}),
     questions: questions.map((q, i) => ({
       ...q,
       provenance:

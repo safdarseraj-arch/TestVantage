@@ -333,10 +333,26 @@ function wordRun(text) {
  * as a card. Same facts the count line uses: confirmed admin facts, else the scan's own.
  * 0 when the count is right or no facts are known.
  */
+/**
+ * Preferred paper size for quality rebuild / trim: confirmed Paper facts, else
+ * upload-confirmed count, else OCR instruction facts. 0 when unknown.
+ * @param {object | null | undefined} paper
+ * @param {string} ocr
+ */
+function qualityExpectedCount(paper, ocr) {
+  const admin = factsForPaper(paper)
+  if (admin?.known && admin?.source === 'admin' && Number(admin.expectedQuestionCount) >= 8) {
+    return Number(admin.expectedQuestionCount)
+  }
+  const upload = Math.floor(Number(paper?.uploadConfirmedExpected) || 0)
+  if (upload >= 8) return upload
+  const facts = admin?.known ? admin : buildPaperFacts(ocr)
+  return facts?.known ? Number(facts.expectedQuestionCount) || 0 : 0
+}
+
 function countOffFacts(paper, ocr) {
   if (!ocr) return 0
-  const facts = factsForPaper(paper) || buildPaperFacts(ocr)
-  const expected = facts?.known ? Number(facts.expectedQuestionCount) || 0 : 0
+  const expected = qualityExpectedCount(paper, ocr)
   const stored = (Array.isArray(paper?.questions) ? paper.questions : []).filter((q) => q && !isOfficialPyqPlaceholder(q))
   return expected && stored.length !== expected ? expected : 0
 }
@@ -349,8 +365,7 @@ function countOffFacts(paper, ocr) {
 function rebuildTarget(paper, ocr) {
   const off = countOffFacts(paper, ocr)
   if (off || !ocr) return off
-  const facts = factsForPaper(paper) || buildPaperFacts(ocr)
-  const expected = facts?.known ? Number(facts.expectedQuestionCount) || 0 : 0
+  const expected = qualityExpectedCount(paper, ocr)
   if (!expected) return 0
   return officialPyqStructureDamage(paper?.questions, ocr).size ? expected : 0
 }

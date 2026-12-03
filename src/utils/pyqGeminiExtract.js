@@ -106,23 +106,30 @@ export const PYQ_VISION_TIMEOUT_MS = 270_000
 /** Per-page Gemini budget. A slow page is skipped; later pages still run. */
 export const PYQ_GEMINI_PAGE_TIMEOUT_MS = 35_000
 
-/** Parallel page jobs when Mathpix under-counted a full sitting (keeps rescue under the upload timer). */
-export const PYQ_GEMINI_PAGE_CONCURRENCY = 4
+/**
+ * Parallel page jobs when Mathpix under-counted a full sitting.
+ * Keep this low — 4 concurrent Gemini calls often trip HTTP 502 and stretch a 40-page
+ * Advanced paper past 15 minutes.
+ */
+export const PYQ_GEMINI_PAGE_CONCURRENCY = 2
 
 /**
  * Backoff waits between per-page Gemini attempts on HTTP 502 / network / timeout.
  * Length = extra attempts after the first try (so 2 waits ⇒ up to 3 tries per page).
  */
-export const PYQ_GEMINI_PAGE_RETRY_WAITS_MS = [1_500, 3_500]
+export const PYQ_GEMINI_PAGE_RETRY_WAITS_MS = [2_000, 5_000]
 
 /** Pause before the final single-file sweep of pages that still failed. */
-export const PYQ_GEMINI_PAGE_FINAL_RETRY_WAIT_MS = 2_500
+export const PYQ_GEMINI_PAGE_FINAL_RETRY_WAIT_MS = 3_000
+
+/** Cap how many failed pages get a last serial retry (rest stay skipped). */
+export const PYQ_GEMINI_PAGE_FINAL_RETRY_MAX = 8
 
 /** Thin-but-readable text: a few Gemini pages only. Garbled scans use PYQ_GEMINI_PDF_MAX_PAGES. */
 export const PYQ_GEMINI_GAP_MAX_PAGES = 4
 
 /** Extra wall time when Gemini must read every page after a thin Mathpix split. */
-export const PYQ_GEMINI_PAGE_RESCUE_TIMEOUT_MS = 720_000
+export const PYQ_GEMINI_PAGE_RESCUE_TIMEOUT_MS = 900_000
 
 /** Quick PDF text peek only — never block Gemini. */
 export const PYQ_TEXT_LAYER_TIMEOUT_MS = 5_000
@@ -471,8 +478,36 @@ export function pyqExamCatalogQuestionTarget(exam) {
   return 0
 }
 
-export function expectedPyqPaperQuestionTarget(exam, session, ocrText) {
+/**
+ * Default paper size shown on the upload “confirm count” step (exam + session).
+ * Advanced Paper 1/2 → 51; Main sitting → 90; NEET → 180.
+ * @param {string} exam
+ * @param {string} [session]
+ */
+export function defaultUploadExpectedQuestionCount(exam, session) {
   void session
+  return pyqExamCatalogQuestionTarget(exam) || 0
+}
+
+/** Short hint under the upload confirm field. */
+export function uploadExpectedCountHint(exam) {
+  if (exam === 'jee-advanced') return 'Usual for JEE Advanced Paper 1 or Paper 2: 51 questions.'
+  if (exam === 'jee-main') return 'Usual for one JEE Main sitting: 90 questions.'
+  if (exam === 'neet') return 'Usual for NEET: 180 questions.'
+  return 'Enter how many questions the printed paper has.'
+}
+
+/**
+ * @param {string} exam
+ * @param {string} [session]
+ * @param {string} [ocrText]
+ * @param {number|string|null|undefined} [confirmedExpected] admin-confirmed / upload-confirmed count
+ */
+export function expectedPyqPaperQuestionTarget(exam, session, ocrText, confirmedExpected) {
+  void session
+  const confirmed = Math.floor(Number(confirmedExpected) || 0)
+  // Upload / Paper facts confirmation always wins over OCR-inflated marker counts.
+  if (confirmed >= 8) return confirmed
   // JEE Main sittings are 90 questions (30×3). Old catalog 30 under-counted FIITJEE booklets.
   const catalog = pyqExamCatalogQuestionTarget(exam) || 10
   const fromOcr = inferOcrQuestionCount(ocrText)
@@ -489,14 +524,29 @@ export function expectedPyqPaperQuestionTarget(exam, session, ocrText) {
     if (exam === 'jee-advanced' && fromOcr < 40 && (raw.length > 8000 || sols >= 8)) {
       return catalog
     }
-    // Gemini / OCR sometimes over-counts Sol. (A)–(D) blocks past the real sitting size.
-    if (exam === 'jee-advanced' && catalog >= 40 && fromOcr > catalog + 2 && sols >= 8) {
+    // Over-count (JA2023P1 lived at 70–72): Sol. blocks, paragraph splits, or Gemini fragments
+    // must not raise the target above the real Advanced sitting (51). Do not require Sol.
+    // markers — official papers often have none and still over-split.
+    if (exam === 'jee-advanced' && catalog >= 40 && fromOcr > catalog + 2) {
       return catalog
     }
     return fromOcr
   }
   if (fromOcr >= 4 && !exam) return fromOcr
   return catalog
+}
+
+/** Read a confirmed expected count from upload meta / paper / extract opts. */
+export function confirmedExpectedFromMeta(meta) {
+  const n = Math.floor(
+    Number(
+      meta?.uploadConfirmedExpected ??
+        meta?.expectedQuestionCount ??
+        meta?.confirmedExpected ??
+        0,
+    ) || 0,
+  )
+  return n >= 8 ? n : 0
 }
 
 /**
@@ -603,9 +653,11 @@ export function localMathpixSplitGoodEnough(questions, rawText, paperMeta = {}) 
   if (!looksLikeMathpixLatexPaper(raw) && countMathpixQuestionMarkers(raw) < 8) return false
 
   const exam = String(paperMeta.exam ?? paperMeta.examPatternId ?? '')
-  const expected = expectedPyqPaperQuestionTarget(exam, paperMeta.session, raw)
+  const confirmed = confirmedExpectedFromMeta(paperMeta)
+  const expected = expectedPyqPaperQuestionTarget(exam, paperMeta.session, raw, confirmed)
   const ocrCount = inferOcrQuestionCount(raw)
-  const target = ocrCount >= 8 ? ocrCount : expected
+  // Confirmed upload / Paper facts count beats inflated OCR marker counts for “good enough”.
+  const target = confirmed >= 8 ? confirmed : ocrCount >= 8 ? ocrCount : expected
   const minKeep = pyqExtractLowCountThreshold(exam)
   const count = list.length
 
@@ -1047,7 +1099,9 @@ function questionsFromOfficialPyqExtractText(extracted, paperMeta, opts = {}) {
   const sectionMap = parsePaperSectionMap(rawForMap)
   const text = sanitizeMathpixOcrText(payload.text)
   payload.text = text
-  const expected = expectedPyqPaperQuestionTarget(exam, paperMeta?.session, text)
+  const confirmed =
+    confirmedExpectedFromMeta(paperMeta) || confirmedExpectedFromMeta(opts) || 0
+  const expected = expectedPyqPaperQuestionTarget(exam, paperMeta?.session, text, confirmed)
   const trustThreshold = pyqExtractLowCountThreshold(exam)
   const existingFromCaller = Number(opts.existingQuestionCount)
 
@@ -1097,8 +1151,9 @@ function questionsFromOfficialPyqExtractText(extracted, paperMeta, opts = {}) {
     const pageFiltered = filterInstructionQuestionsFromRows(fromPages, rejected)
     fromPages = pageFiltered.questions
     // Rescue over-count (e.g. 71 vs Advanced 51): drop Sol. leftovers / weak duplicates.
+    // Prefer upload-confirmed count, then catalog / OCR target.
     const catalog = pyqExamCatalogQuestionTarget(exam)
-    const trimTo = Math.max(expected, catalog || 0, trustThreshold)
+    const trimTo = Math.max(confirmed || 0, expected, catalog || 0, trustThreshold)
     if (trimTo >= trustThreshold && fromPages.length > trimTo + 2) {
       const before = fromPages.length
       fromPages = trimOverCountPyqQuestions(fromPages, trimTo)
@@ -1143,6 +1198,13 @@ function questionsFromOfficialPyqExtractText(extracted, paperMeta, opts = {}) {
     questions = finalizeExtractedPyqQuestions(questions, text, paperMeta, exam)
     const filtered = filterInstructionQuestionsFromRows(questions, rejected)
     questions = filtered.questions
+    if (expected >= trustThreshold && questions.length > expected + 2) {
+      const before = questions.length
+      questions = trimOverCountPyqQuestions(questions, expected)
+      if (questions.length < before) {
+        rejected.push(`Trimmed Mathpix canonical ${before} → ${questions.length} (target ~${expected})`)
+      }
+    }
     const summary = {
       expected,
       found: questions.length,
@@ -1556,17 +1618,28 @@ export function isPyqGeminiPageTransientError(errOrMsg) {
   )
 }
 
-function sleepPyqGeminiMs(ms) {
+function sleepPyqGeminiMs(ms, signal) {
   const wait = Math.max(0, Number(ms) || 0)
   if (!wait) return Promise.resolve()
-  return new Promise((resolve) => setTimeout(resolve, wait))
+  if (signal?.aborted) return Promise.resolve()
+  return new Promise((resolve) => {
+    const timer = setTimeout(resolve, wait)
+    signal?.addEventListener?.(
+      'abort',
+      () => {
+        clearTimeout(timer)
+        resolve()
+      },
+      { once: true },
+    )
+  })
 }
 
 /**
  * Parallel Gemini page jobs with backoff retry. A failed / timed-out page does not stop later pages.
  * Transient HTTP 502 / "fetch failed" errors retry with backoff; concurrency drops when the gateway
- * looks overloaded; failed pages get one final single-file pass before giving up.
- * Whole-job abort is ignored here — only the per-page timer applies.
+ * looks overloaded; failed pages get one capped final single-file pass before giving up.
+ * Parent `signal` stops scheduling new pages and aborts in-flight work; partial pages are kept.
  * @param {number} pageCount
  * @param {(page: number, signal: AbortSignal) => Promise<unknown>} extractPage
  * @param {{
@@ -1575,6 +1648,8 @@ function sleepPyqGeminiMs(ms) {
  *   concurrency?: number
  *   retryWaitsMs?: number[]
  *   finalRetryWaitMs?: number
+ *   finalRetryMax?: number
+ *   signal?: AbortSignal
  *   garbled?: boolean
  * }} [opts]
  */
@@ -1589,6 +1664,14 @@ export async function runPyqGeminiPageJobs(pageCount, extractPage, opts = {}) {
     Number(opts.finalRetryWaitMs) > 0
       ? Number(opts.finalRetryWaitMs)
       : PYQ_GEMINI_PAGE_FINAL_RETRY_WAIT_MS
+  const finalRetryMax = Math.max(
+    0,
+    Number.isFinite(Number(opts.finalRetryMax))
+      ? Math.floor(Number(opts.finalRetryMax))
+      : PYQ_GEMINI_PAGE_FINAL_RETRY_MAX,
+  )
+  const parentSignal = opts.signal
+  const aborted = () => Boolean(parentSignal?.aborted)
   /** @type {(unknown | null)[]} */
   const pagesByIndex = Array.from({ length: n }, () => null)
   /** @type {{ page: number, error: string, transient?: boolean }[]} */
@@ -1599,11 +1682,42 @@ export async function runPyqGeminiPageJobs(pageCount, extractPage, opts = {}) {
 
   async function attemptOnce(i) {
     const pageCtl = new AbortController()
+    const onParentAbort = () => pageCtl.abort()
+    if (parentSignal) {
+      if (parentSignal.aborted) pageCtl.abort()
+      else parentSignal.addEventListener('abort', onParentAbort, { once: true })
+    }
     const pageTimer = setTimeout(() => pageCtl.abort(), pageTimeoutMs)
+    const hardMs = pageTimeoutMs + 2_000
     try {
-      return await extractPage(i, pageCtl.signal)
+      // Single promise so a failed page never becomes an unhandled rejection
+      // (Promise.race leaves the loser unhandled in Node).
+      return await new Promise((resolve, reject) => {
+        const hardTimer = setTimeout(() => {
+          pageCtl.abort()
+          reject(
+            Object.assign(
+              new Error(`Gemini page ${i} timed out after ${Math.round(pageTimeoutMs / 1000)}s`),
+              { name: 'AbortError', code: 'PYQ_PAGE_TIMEOUT' },
+            ),
+          )
+        }, hardMs)
+        Promise.resolve()
+          .then(() => extractPage(i, pageCtl.signal))
+          .then(
+            (value) => {
+              clearTimeout(hardTimer)
+              resolve(value)
+            },
+            (err) => {
+              clearTimeout(hardTimer)
+              reject(err)
+            },
+          )
+      })
     } finally {
       clearTimeout(pageTimer)
+      parentSignal?.removeEventListener?.('abort', onParentAbort)
     }
   }
 
@@ -1612,6 +1726,9 @@ export async function runPyqGeminiPageJobs(pageCount, extractPage, opts = {}) {
    * @param {{ quietStart?: boolean, maxExtraAttempts?: number }} [runOpts]
    */
   async function runOne(i, runOpts = {}) {
+    if (aborted()) {
+      return { page: i, ok: false, retried: false, transientFail: true, skipped: true }
+    }
     if (!runOpts.quietStart) {
       opts.report?.(20 + Math.round((finished / Math.max(1, n)) * 72), `Gemini page ${i}/${n}`)
     }
@@ -1621,6 +1738,7 @@ export async function runPyqGeminiPageJobs(pageCount, extractPage, opts = {}) {
     let lastErrMsg = 'page failed'
     let lastTransient = false
     for (let attempt = 0; attempt <= maxExtra; attempt += 1) {
+      if (aborted()) break
       try {
         const cloud = await attemptOnce(i)
         if (cloud) pagesByIndex[i - 1] = cloud
@@ -1636,13 +1754,13 @@ export async function runPyqGeminiPageJobs(pageCount, extractPage, opts = {}) {
       } catch (e) {
         lastErrMsg = e instanceof Error ? e.message : String(e ?? 'page failed')
         lastTransient = isPyqGeminiPageTransientError(e) || isPyqGeminiPageTransientError(lastErrMsg)
-        if (!lastTransient || attempt >= maxExtra) break
-        const waitMs = retryWaits[Math.min(attempt, Math.max(0, retryWaits.length - 1))] || 1_500
+        if (!lastTransient || attempt >= maxExtra || aborted()) break
+        const waitMs = retryWaits[Math.min(attempt, Math.max(0, retryWaits.length - 1))] || 2_000
         opts.report?.(
           20 + Math.round((finished / Math.max(1, n)) * 72),
           `Retrying page ${i}/${n} after gateway error…`,
         )
-        await sleepPyqGeminiMs(waitMs)
+        await sleepPyqGeminiMs(waitMs, parentSignal)
       }
     }
     const existing = failures.find((f) => f.page === i)
@@ -1660,18 +1778,23 @@ export async function runPyqGeminiPageJobs(pageCount, extractPage, opts = {}) {
   }
 
   let next = 1
-  while (next <= n) {
+  while (next <= n && !aborted()) {
     const batchSize = Math.max(1, Math.min(activeConcurrency, n - next + 1))
     const batchPages = []
     for (let k = 0; k < batchSize; k += 1) batchPages.push(next + k)
     next += batchSize
     const batchResults = await Promise.all(batchPages.map((i) => runOne(i)))
     finished += batchResults.length
-    const pressureHit = batchResults.some((r) => !r.ok && r.transientFail) || batchResults.some((r) => r.retried && r.ok)
+    const pressureHit =
+      batchResults.some((r) => !r.ok && r.transientFail) || batchResults.some((r) => r.retried && r.ok)
     if (pressureHit) {
       gatewayPressure += 1
       activeConcurrency = Math.max(1, Math.ceil(activeConcurrency / 2))
-    } else if (gatewayPressure > 0 && batchResults.every((r) => r.ok) && activeConcurrency < initialConcurrency) {
+    } else if (
+      gatewayPressure > 0 &&
+      batchResults.every((r) => r.ok) &&
+      activeConcurrency < initialConcurrency
+    ) {
       activeConcurrency = Math.min(initialConcurrency, activeConcurrency + 1)
       gatewayPressure = Math.max(0, gatewayPressure - 1)
     }
@@ -1681,23 +1804,30 @@ export async function runPyqGeminiPageJobs(pageCount, extractPage, opts = {}) {
     .filter((f) => f.transient !== false && pagesByIndex[f.page - 1] == null)
     .map((f) => f.page)
     .sort((a, b) => a - b)
-  if (retryList.length) {
+    .slice(0, finalRetryMax)
+  if (retryList.length && !aborted()) {
     opts.report?.(
       20 + Math.round((finished / Math.max(1, n)) * 72),
       `Retrying ${retryList.length} failed page(s) at low concurrency…`,
     )
-    await sleepPyqGeminiMs(finalRetryWaitMs)
-    for (const i of retryList) {
-      await runOne(i, { quietStart: true, maxExtraAttempts: 1 })
-    }
+    await sleepPyqGeminiMs(finalRetryWaitMs, parentSignal)
+  }
+  for (const i of retryList) {
+    if (aborted()) break
+    await runOne(i, { quietStart: true, maxExtraAttempts: 1 })
   }
 
   const pages = pagesByIndex.filter(Boolean)
   const leftover = failures.filter((f) => pagesByIndex[f.page - 1] == null)
   failures.length = 0
   failures.push(...leftover)
-  opts.report?.(92, `Gemini finished ${pages.length}/${n} page(s). Parsing questions…`)
-  return { pages, failures, pageCount: n }
+  opts.report?.(
+    92,
+    aborted()
+      ? `Gemini stopped early with ${pages.length}/${n} page(s). Parsing what we have…`
+      : `Gemini finished ${pages.length}/${n} page(s). Parsing questions…`,
+  )
+  return { pages, failures, pageCount: n, aborted: aborted() }
 }
 
 /**
@@ -1738,7 +1868,13 @@ async function extractPyqPagesWithGemini(file, args) {
         skipRetry: true,
       })
     },
-    { report: args.report, garbled: args.garbled, pageTimeoutMs: args.pageTimeoutMs || PYQ_GEMINI_PAGE_TIMEOUT_MS, concurrency: args.concurrency || 1 },
+    {
+      report: args.report,
+      garbled: args.garbled,
+      pageTimeoutMs: args.pageTimeoutMs || PYQ_GEMINI_PAGE_TIMEOUT_MS,
+      concurrency: args.concurrency || PYQ_GEMINI_PAGE_CONCURRENCY,
+      signal: args.signal,
+    },
   )
   const merged = mergeGeminiPyqPageExtracts(ran.pages)
   return {
@@ -1748,6 +1884,7 @@ async function extractPyqPagesWithGemini(file, args) {
     pageCount: pagesToTry,
     engine: merged.engine,
     failures: ran.failures,
+    aborted: ran.aborted === true,
   }
 }
 
@@ -1878,7 +2015,8 @@ export async function extractPyqFileWithGemini(file, onProgress, opts = {}) {
               geminiQs.map((q) => ({ ...q, text: q.text || q.stem })),
             ])
             const catalog = pyqExamCatalogQuestionTarget(exam)
-            const trimTo = Math.max(minKeep, catalog || 0)
+            const confirmed = confirmedExpectedFromMeta(opts)
+            const trimTo = Math.max(minKeep, confirmed || 0, catalog || 0)
             if (trimTo >= minKeep && questions.length > trimTo + 2) {
               questions = trimOverCountPyqQuestions(questions, trimTo)
             }
@@ -2028,7 +2166,8 @@ export function buildExtractionSummaryReport(input = {}) {
   const ocrText = String(input.ocrText ?? '')
   const questions = Array.isArray(input.questions) ? input.questions : []
   const exam = String(input.exam ?? '')
-  const expected = expectedPyqPaperQuestionTarget(exam, input.session, ocrText)
+  const confirmed = confirmedExpectedFromMeta(input)
+  const expected = expectedPyqPaperQuestionTarget(exam, input.session, ocrText, confirmed)
   const ocrCount = inferOcrQuestionCount(ocrText)
   const markers = countMathpixQuestionMarkers(ocrText)
   const ocrFigures = (ocrText.match(/\\includegraphics|cdn\.mathpix\.com/gi) || []).length

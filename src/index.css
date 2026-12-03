@@ -8353,6 +8353,37 @@ th.teacher-batch-subject-head.teacher-batch-sub--maths {
   pointer-events: auto;
 }
 
+.official-pyq-upload-facts {
+  margin: 0.75rem 0;
+  padding: 0.85rem 1rem;
+  border: 1px solid rgba(30, 58, 138, 0.28);
+  border-radius: 8px;
+  background: linear-gradient(180deg, #f8fbff 0%, #eef4ff 100%);
+  position: relative;
+  z-index: 8;
+}
+
+.official-pyq-upload-facts-title {
+  margin: 0 0 0.35rem;
+  font-weight: 700;
+  color: #1e3a8a;
+}
+
+.official-pyq-upload-facts label {
+  display: flex;
+  flex-direction: column;
+  gap: 0.25rem;
+  max-width: 16rem;
+  font-weight: 600;
+}
+
+.official-pyq-upload-facts input[type='number'] {
+  font: inherit;
+  padding: 0.35rem 0.5rem;
+  border: 1px solid rgba(30, 58, 138, 0.35);
+  border-radius: 6px;
+}
+
 .official-pyq-paper-actions .metadata-field {
   min-width: 7.5rem;
   margin: 0;

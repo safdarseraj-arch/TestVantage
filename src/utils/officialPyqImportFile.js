@@ -54,7 +54,10 @@ function isSupportedOfficialPyqUpload(file) {
  *   paperLabel: string
  *   paperKind?: 'other' | 'book'
  *   paperName?: string
- * }} meta paperKind 'other': a named paper from "Upload any paper"; 'book': one exercise of a book range
+ *   expectedQuestionCount?: number
+ *   uploadConfirmedExpected?: number
+ * }} meta paperKind 'other': a named paper from "Upload any paper"; 'book': one exercise of a book range.
+ * Confirm expectedQuestionCount / uploadConfirmedExpected before OCR so trim uses that target.
  * @param {{
  *   onProgress?: (pct: number, label?: string) => void
  *   signal?: AbortSignal
@@ -101,6 +104,8 @@ export async function importFilesToPending(files, meta, io = {}) {
       year: meta.year,
       session: meta.session,
       paperLabel: other ? label : meta.paperLabel,
+      expectedQuestionCount: meta.expectedQuestionCount,
+      uploadConfirmedExpected: meta.uploadConfirmedExpected,
     })
     return finalizePendingImport(pendingPaperFromExtract(extracted, meta, file.name), meta)
   }
@@ -133,6 +138,8 @@ export async function importFilesToPending(files, meta, io = {}) {
         year: meta.year,
         session: meta.session,
         paperLabel: other ? label : meta.paperLabel,
+        expectedQuestionCount: meta.expectedQuestionCount,
+        uploadConfirmedExpected: meta.uploadConfirmedExpected,
       },
     )
     extracts.push(extracted)
@@ -238,6 +245,8 @@ export function pendingPaperFromExtract(extracted, meta, fileName) {
     pyqShift: meta.pyqShift,
     paperLabel: label,
     sourceLabel: meta.sourceLabel || (other ? label : undefined),
+    expectedQuestionCount: meta.expectedQuestionCount,
+    uploadConfirmedExpected: meta.uploadConfirmedExpected,
   })
   const visionText = String(extracted?.visionText ?? '')
   const pdfText = String(extracted?.pdfText ?? extracted?.localOcrText ?? '')
@@ -299,6 +308,7 @@ export function pendingPaperFromExtract(extracted, meta, fileName) {
 function savePendingPaper(meta, { questions, preparedText, notes }) {
   const { other, label } = pendingPaperLabel(meta)
   const book = meta.paperKind === 'book'
+  const uploadConfirmed = Math.floor(Number(meta.uploadConfirmedExpected ?? meta.expectedQuestionCount) || 0)
   return importQuestionsToOfficialPyqPending({
     ...(other ? { paperKind: book ? 'book' : 'other', paperName: label } : {}),
     ...(book
@@ -323,6 +333,9 @@ function savePendingPaper(meta, { questions, preparedText, notes }) {
     sourceLabel: meta.sourceLabel || (other ? label : 'Official source (uploaded)'),
     preparedText,
     notes,
+    ...(uploadConfirmed >= 8
+      ? { expectedQuestionCount: uploadConfirmed, uploadConfirmedExpected: uploadConfirmed }
+      : {}),
     questions: questions.map((q) => ({
       ...(book && meta.bookNoOptions ? openAnswerCard(q) : q),
       answerSource: q.answerSource || (q.correctIndex != null ? 'from_paper' : 'unknown'),

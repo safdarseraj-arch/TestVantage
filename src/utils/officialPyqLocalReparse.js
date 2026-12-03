@@ -143,10 +143,25 @@ function pyqExtractLowCountThreshold(exam) {
   return 8
 }
 
-/** @param {string} exam @param {string} [session] @param {string} [ocrText] */
-function expectedPyqPaperQuestionTarget(exam, session, ocrText) {
+/**
+ * @param {string} exam
+ * @param {string} [session]
+ * @param {string} [ocrText]
+ * @param {number|string|null|undefined} [confirmedExpected]
+ */
+function expectedPyqPaperQuestionTarget(exam, session, ocrText, confirmedExpected) {
   void session
+  const confirmed = Math.floor(Number(confirmedExpected) || 0)
+  if (confirmed >= 8) return confirmed
   return expectedPyqTargetFromOcrLite(exam, ocrText)
+}
+
+/** Prefer admin Paper facts, else upload-confirmed count. */
+function confirmedExpectedForPaper(paper) {
+  const admin = adminFactsToPaperFacts(paper?.adminFacts?.confirmedAt ? paper.adminFacts : null)
+  if (admin?.known && Number(admin.expectedQuestionCount) >= 8) return Number(admin.expectedQuestionCount)
+  const upload = Math.floor(Number(paper?.uploadConfirmedExpected) || 0)
+  return upload >= 8 ? upload : 0
 }
 
 /** Fast gate — marker count only; skips inferOcr / full split. */
@@ -158,9 +173,16 @@ export function officialPyqNeedsAutoResplit(paper) {
   const existing = Array.isArray(paper.questions) ? paper.questions.length : 0
   const confirmed = adminFactsToPaperFacts(paper.adminFacts?.confirmedAt ? paper.adminFacts : null)
   if (confirmed && confirmed.expectedQuestionCount === existing) return false
+  const uploadConfirmed = Math.floor(Number(paper.uploadConfirmedExpected) || 0)
+  if (uploadConfirmed >= 8 && uploadConfirmed === existing) return false
   const markers = countMathpixQuestionMarkers(ocr)
   const minKeep = pyqExtractLowCountThreshold(paper.exam)
-  const expected = expectedPyqTargetFromOcrLite(paper.exam, ocr)
+  const expected =
+    (confirmed && Number(confirmed.expectedQuestionCount) >= 8
+      ? Number(confirmed.expectedQuestionCount)
+      : 0) ||
+    (uploadConfirmed >= 8 ? uploadConfirmed : 0) ||
+    expectedPyqTargetFromOcrLite(paper.exam, ocr)
   if (officialPyqQuestionsHaveMistakenPassages(paper.questions, ocr)) return true
   if (shouldRebuildFromMathpixOcr(ocr, existing, expected)) return true
   if (existing >= minKeep && markers > existing && markers - existing <= 2) return true
@@ -235,7 +257,12 @@ export function healAndPersistOfficialPyqPaper(paper, opts = {}) {
     }
   }
   const preparedText = officialPyqStoredOcrTextLocal(paper)
-  const expected = expectedPyqPaperQuestionTarget(paper.exam, paper.session, preparedText)
+  const expected = expectedPyqPaperQuestionTarget(
+    paper.exam,
+    paper.session,
+    preparedText,
+    confirmedExpectedForPaper(paper),
+  )
   const prevFilled = (paper.questions ?? []).filter((q) => q?.placeholder !== true).length
   const healFilled = healed.filter((q) => q?.placeholder !== true).length
   // Keep a near-complete sitting (51→50) but allow dropping junk on tiny
@@ -684,7 +711,12 @@ export function reExtractOfficialPyqPendingPaperLocal(paper, opts = {}) {
     }
   }
   const existingQuestionCount = Array.isArray(paper.questions) ? paper.questions.length : 0
-  const expected = expectedPyqPaperQuestionTarget(paper.exam, paper.session, preparedText)
+  const expected = expectedPyqPaperQuestionTarget(
+    paper.exam,
+    paper.session,
+    preparedText,
+    confirmedExpectedForPaper(paper),
+  )
   const minKeep = pyqExtractLowCountThreshold(paper.exam)
 
   /** @type {unknown[]} */
@@ -903,7 +935,12 @@ export async function reExtractOfficialPyqPendingPaperLocalAsync(paper, { yieldF
   }
 
   const existingQuestionCount = Array.isArray(paper.questions) ? paper.questions.length : 0
-  const expected = expectedPyqPaperQuestionTarget(paper.exam, paper.session, preparedText)
+  const expected = expectedPyqPaperQuestionTarget(
+    paper.exam,
+    paper.session,
+    preparedText,
+    confirmedExpectedForPaper(paper),
+  )
   const minKeep = pyqExtractLowCountThreshold(paper.exam)
   const markerCount = countMathpixQuestionMarkers(preparedText)
   const ocrTarget = quickOcrQuestionCount(preparedText)

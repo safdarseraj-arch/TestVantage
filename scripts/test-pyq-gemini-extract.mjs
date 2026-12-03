@@ -28,6 +28,8 @@ const {
   trimOverCountPyqQuestions,
   fillMissingPyqMcqOptions,
   expectedPyqPaperQuestionTarget,
+  defaultUploadExpectedQuestionCount,
+  confirmedExpectedFromMeta,
   PYQ_GEMINI_PDF_MAX_PAGES,
   PYQ_GEMINI_PAGE_RETRY_WAITS_MS,
 } = await import('../src/utils/pyqGeminiExtract.js')
@@ -1265,6 +1267,42 @@ assert.equal(pageRescueOver.source, 'gemini-page-rescue')
 assert.ok(
   pageRescueOver.summary?.expected === 51,
   `summary.expected must stay 51, got ${pageRescueOver.summary?.expected}`,
+)
+
+// Upload-time Paper facts: confirmed count wins over OCR-inflated markers (~70).
+assert.equal(defaultUploadExpectedQuestionCount('jee-advanced', 'Paper 1'), 51)
+assert.equal(defaultUploadExpectedQuestionCount('jee-main', 'January Session'), 90)
+assert.equal(confirmedExpectedFromMeta({ uploadConfirmedExpected: 51 }), 51)
+assert.equal(confirmedExpectedFromMeta({ expectedQuestionCount: 7 }), 0)
+const inflatedOcr = `${'Sol. option (A)\n'.repeat(40)}${'\\item[Q.] 1\n'.repeat(72)}`
+assert.equal(
+  expectedPyqPaperQuestionTarget('jee-advanced', 'Paper 1', inflatedOcr, 51),
+  51,
+  'upload-confirmed 51 must beat inflated OCR',
+)
+const pageRescueConfirmed = questionsFromOfficialPyqExtract(
+  {
+    engine: 'mathpix+gemini-pages',
+    geminiPageRescue: true,
+    text: solBooklet,
+    questions: bloated,
+  },
+  {
+    exam: 'jee-advanced',
+    year: 2023,
+    session: 'Paper 1',
+    paperLabel: 'JEE Advanced 2023 Paper 1',
+    uploadConfirmedExpected: 51,
+  },
+)
+assert.ok(
+  pageRescueConfirmed.questions.length >= 48 && pageRescueConfirmed.questions.length <= 53,
+  `upload-confirmed extract must land near 51, got ${pageRescueConfirmed.questions.length}`,
+)
+assert.equal(
+  pageRescueConfirmed.summary?.expected,
+  51,
+  `confirmed extract summary.expected must be 51, got ${pageRescueConfirmed.summary?.expected}`,
 )
 
 console.log('test-pyq-gemini-extract: ok')

@@ -50,6 +50,10 @@ export function expectedPyqTargetFromOcrLite(exam, ocrText) {
     if (catalog >= 40 && markers < Math.floor(catalog * 0.35) && raw.length > 20000) {
       return catalog
     }
+    // Over-count (JA2023P1 lived at 70–72): do not raise Advanced above catalog 51.
+    if (exam === 'jee-advanced' && catalog >= 40 && markers > catalog + 2) {
+      return catalog
+    }
     return markers
   }
   return catalog
@@ -84,7 +88,12 @@ export function buildLiteExtractionSummary(input = {}) {
   const filled = questions.filter((q) => String(q?.text ?? q?.stem ?? '').trim()).length
   // Prefer a coherent expected size: sparse markers on a long OCR / full split must not
   // report "~8" when the sitting catalog (or filled cards) is ~90 / 51 / 180.
-  let expected = expectedPyqTargetFromOcrLite(exam, ocrText)
+  // Upload / Paper-facts confirmation beats OCR marker inflation.
+  const confirmed = Math.floor(
+    Number(input.uploadConfirmedExpected ?? input.expectedQuestionCount ?? 0) || 0,
+  )
+  let expected =
+    confirmed >= 8 ? confirmed : expectedPyqTargetFromOcrLite(exam, ocrText)
   if (expected < 8 && filled >= 8 && ocrText.trim().length < 80) expected = filled
   const catalog = pyqCatalogQuestionTarget(exam)
   if (

@@ -51,6 +51,10 @@ import {
 import { buildLiteExtractionSummary } from '../utils/pyqOcrCountLite.js'
 import { applyOfficialPyqPublicSnapshotOnce } from '../utils/applyOfficialPyqPublicSnapshot.js'
 import { officialPyqPublishGaps } from '../utils/officialPyqPublishFlow.js'
+import {
+  defaultUploadExpectedQuestionCount,
+  uploadExpectedCountHint,
+} from '../utils/pyqGeminiExtract.js'
 
 const ExtractionSummaryTable = lazy(() => import('../components/ExtractionSummaryTable.jsx'))
 const OfficialPyqOriginalComparePanel = lazy(() => import('../components/OfficialPyqOriginalComparePanel.jsx'))
@@ -322,6 +326,10 @@ export default function OfficialPyqPending({ kind = 'official', embedded = false
   const [previewMeta, setPreviewMeta] = useState({ count: 0, filled: 0 })
   const [previewReload, setPreviewReload] = useState(0)
   const [cardEditTick, setCardEditTick] = useState(0)
+  /** Files chosen, waiting for “how many questions?” before OCR starts. */
+  const [pendingUpload, setPendingUpload] = useState(
+    /** @type {{ files: File[], expectedCount: number | '', named: string } | null} */ (null),
+  )
   const onPreviewMeta = useCallback((meta) => {
     setPreviewMeta({
       count: Number(meta?.count) || 0,
@@ -1001,19 +1009,50 @@ export default function OfficialPyqPending({ kind = 'official', embedded = false
     bump()
   }
 
-  async function onUploadFile(ev) {
+  function onUploadFile(ev) {
     const picked = [...(ev.target.files || [])].filter(Boolean).slice(0, 3)
     ev.target.value = ''
     if (!picked.length) return
     const file = picked[0]
     const named =
       otherPaperName.replace(/\s+/g, ' ').trim() ||
-      String(file.name || '').replace(/\.[^.]+$/, '').replace(/_+/g, ' ').replace(/\s+/g, ' ').trim()
+      String(file.name || '')
+        .replace(/\.[^.]+$/, '')
+        .replace(/_+/g, ' ')
+        .replace(/\s+/g, ' ')
+        .trim()
     if (otherMode && !named) {
       setError('Type the name of this paper first.')
       return
     }
     if (otherMode && named !== otherPaperName) setOtherPaperName(named)
+    // Confirm paper size before the long OCR / Gemini step so landing count matches facts.
+    const def = defaultUploadExpectedQuestionCount(exam, session)
+    setError('')
+    setMessage('')
+    setPendingUpload({
+      files: picked,
+      expectedCount: def > 0 ? def : '',
+      named,
+    })
+  }
+
+  function cancelPendingUpload() {
+    setPendingUpload(null)
+  }
+
+  async function confirmPendingUpload() {
+    const pending = pendingUpload
+    if (!pending?.files?.length || busy) return
+    const confirmed = Math.floor(Number(pending.expectedCount) || 0)
+    if (!(confirmed >= 1)) {
+      setError('Enter how many questions this paper has (for example 51 for Advanced).')
+      return
+    }
+    const picked = pending.files
+    const named = pending.named
+    const file = picked[0]
+    setPendingUpload(null)
     const uploadCtl = new AbortController()
     uploadAbortRef.current = uploadCtl
     uploadStalledRef.current = false
@@ -1035,8 +1074,22 @@ export default function OfficialPyqPending({ kind = 'official', embedded = false
         exam === 'jee-main' && !String(paperLabel || '').trim()
           ? jeeMainPaperLabel(year, pyqDate, pyqShift, formatPyqDate)
           : paperLabel
+      const countMeta =
+        confirmed >= 8
+          ? { expectedQuestionCount: confirmed, uploadConfirmedExpected: confirmed }
+          : { expectedQuestionCount: confirmed }
       const uploadMeta = otherMode
-        ? { paperKind: 'other', paperName: named, exam, year, session: '', sourceUrl: '', sourceLabel: '', paperLabel: named }
+        ? {
+            paperKind: 'other',
+            paperName: named,
+            exam,
+            year,
+            session: '',
+            sourceUrl: '',
+            sourceLabel: '',
+            paperLabel: named,
+            ...countMeta,
+          }
         : {
             exam,
             year,
@@ -1046,6 +1099,7 @@ export default function OfficialPyqPending({ kind = 'official', embedded = false
             sourceUrl,
             sourceLabel,
             paperLabel: mainLabel,
+            ...countMeta,
           }
       const { paper, summary, cloudNote } = await importFilesToPending(picked, uploadMeta, {
         signal: uploadCtl.signal,
@@ -1068,18 +1122,33 @@ export default function OfficialPyqPending({ kind = 'official', embedded = false
       }
       openOfficialPaper(paper)
       setExtractSummary(extractSummaryFromNotes(paper.notes) || (summary ? formatOfficialPyqExtractSummary(summary) : ''))
-      const expected = Number(paper.expectedQuestionCount) || paper.questions.length
+      const expected =
+        Number(paper.uploadConfirmedExpected) ||
+        Number(paper.expectedQuestionCount) ||
+        paper.questions.length
       const min = expectedMinOfficialPyqCount(exam, otherMode)
       const partsNote = picked.length > 1 ? ` Merged ${picked.length} files.` : ''
+      const countNote =
+        confirmed >= 8
+          ? ` (you confirmed ${confirmed} for this paper)`
+          : ''
       if (paper.questions.length < min) {
         setError(
-          `Found only ${paper.questions.length} question(s) (this paper’s OCR count is ${expected}). Do not approve if under ${min}. Use Re-parse stored OCR if the PDF text was saved, or upload again. If this was an institute solutions booklet, try “Add institute solutions” on a paper upload instead.`,
+          `Found only ${paper.questions.length} question(s)${countNote}; target is ${expected}. Do not approve if under ${min}. Use Re-parse stored OCR if the PDF text was saved, or upload again. If this was an institute solutions booklet, try “Add institute solutions” on a paper upload instead.`,
+        )
+        setMessage((cloudNote || '') + partsNote)
+      } else if (confirmed >= 8 && paper.questions.length !== confirmed) {
+        const under = paper.questions.length < confirmed
+        setError(
+          under
+            ? `Landed ${paper.questions.length} question(s); you confirmed ${confirmed}. Under-count — check the PDF or Re-parse. Do not approve until the count matches.`
+            : `Landed ${paper.questions.length} question(s); you confirmed ${confirmed}. Extra cards should have been trimmed — open the paper and run Quality check.`,
         )
         setMessage((cloudNote || '') + partsNote)
       } else {
         setError('')
         setMessage(
-          `Imported ${paper.questions.length} question(s) into Pending approval — not published yet.${cloudNote ? ` ${cloudNote}` : ''}${partsNote}`,
+          `Imported ${paper.questions.length} question(s) into Pending approval — not published yet.${countNote}.${cloudNote ? ` ${cloudNote}` : ''}${partsNote}`,
         )
       }
       bump()
@@ -1942,52 +2011,90 @@ export default function OfficialPyqPending({ kind = 'official', embedded = false
           </p>
         ) : (
         <p className="form-hint">
-          <strong>1. Paper PDF</strong> — download from{' '}
+          <strong>1. Exam + year + paper</strong> — set these first (Advanced Paper 1/2, or Main date + shift).
+          {' '}
+          <strong>2. Paper PDF</strong> — download from{' '}
           <a href="https://jeemain.nta.ac.in/" target="_blank" rel="noreferrer">
             jeemain.nta.ac.in
           </a>{' '}
-          (JEE Main) or the Advanced archive, then upload here. NTA does not keep one permanent PDF link per
-          shift — open the portal, find the notice for your date, download, then upload.
-          {' '}
-          <strong>2. Date + Shift</strong> — for JEE Main, set the exam date and shift before upload (or edit
-          them later on the open paper). This keeps each sitting as its own row so papers do not overwrite
-          each other.
+          (JEE Main) or the Advanced archive, then choose the file here. We ask you to confirm how many
+          questions the paper has <em>before</em> reading starts (Advanced is usually 51).
           {' '}
           <strong>3. Solutions</strong> — if answers/solutions are in a separate institute PDF, upload the
           paper first, then use “Add institute solutions”. If solutions are split into Physics / Chemistry /
-          Maths PDFs, select all three at once (max 3). If you upload a solutions booklet as the paper by
-          mistake, we try to rebuild from Ans./Sol. automatically.
+          Maths PDFs, select all three at once (max 3).
           {' '}
           <strong>4. Hybrid AI</strong> — fills only leftover empty tags/answers/solutions after Approve.
           {' '}
           Do not approve a JEE Advanced paper under 40 questions (full paper ~51).
           {' '}
-          <strong>Keep safe:</strong> papers now also save in durable browser storage (IndexedDB), not only
-          the small localStorage box that used to drop later uploads. Still use Cursor’s browser at
-          127.0.0.1 — clearing site data will wipe them.
+          <strong>Keep safe:</strong> papers also save in durable browser storage (IndexedDB). Still use
+          Cursor’s browser at 127.0.0.1 — clearing site data will wipe them.
         </p>
         )}
         <Suspense fallback={<p className="form-hint">Loading OCR options…</p>}>
           <OcrOutputFormatPicker id="official-pyq-ocr-format" />
         </Suspense>
 
-        <div className="official-pyq-actions">
-          <label className="btn btn-primary btn-sm">
-            {busy
-              ? (progressLabel || 'Working…')
-              : otherMode
-                ? 'Upload paper PDF / Word / JSON / CSV'
-                : 'Upload official PDF / Word / JSON / CSV (1–3 files)'}
-            <input
-              type="file"
-              accept=".pdf,.doc,.docx,.json,.csv,application/pdf,application/json,text/csv,image/*"
-              hidden
-              multiple
-              disabled={busy}
-              onChange={onUploadFile}
-            />
-          </label>
-        </div>
+        {pendingUpload && !busy ? (
+          <div className="official-pyq-upload-facts" data-testid="official-pyq-upload-facts">
+            <p className="official-pyq-upload-facts-title">
+              Before we read the PDF — confirm how many questions this paper has
+            </p>
+            <p className="form-hint">
+              File{pendingUpload.files.length > 1 ? 's' : ''}:{' '}
+              {pendingUpload.files.map((f) => f.name).join(' + ')}
+            </p>
+            <label>
+              Total questions on the paper
+              <input
+                type="number"
+                min={1}
+                max={400}
+                value={pendingUpload.expectedCount}
+                onChange={(e) => {
+                  const t = e.target.value.trim()
+                  setPendingUpload((p) =>
+                    p
+                      ? {
+                          ...p,
+                          expectedCount: t === '' ? '' : Number(t) || '',
+                        }
+                      : p,
+                  )
+                }}
+                data-testid="official-pyq-upload-expected-count"
+              />
+            </label>
+            <p className="form-hint">{uploadExpectedCountHint(exam)}</p>
+            <div className="official-pyq-actions">
+              <button type="button" className="btn btn-primary btn-sm" onClick={confirmPendingUpload}>
+                Confirm and upload
+              </button>
+              <button type="button" className="btn btn-ghost btn-sm" onClick={cancelPendingUpload}>
+                Cancel
+              </button>
+            </div>
+          </div>
+        ) : (
+          <div className="official-pyq-actions">
+            <label className="btn btn-primary btn-sm">
+              {busy
+                ? progressLabel || 'Working…'
+                : otherMode
+                  ? 'Upload paper PDF / Word / JSON / CSV'
+                  : 'Upload official PDF / Word / JSON / CSV (1–3 files)'}
+              <input
+                type="file"
+                accept=".pdf,.doc,.docx,.json,.csv,application/pdf,application/json,text/csv,image/*"
+                hidden
+                multiple
+                disabled={busy}
+                onChange={onUploadFile}
+              />
+            </label>
+          </div>
+        )}
         {busy || reParseBusy ? (
           <p className="official-pyq-progress" role="status">
             {progressLabel || (reParseBusy ? 'Re-parsing stored OCR…' : 'Working…')}{' '}

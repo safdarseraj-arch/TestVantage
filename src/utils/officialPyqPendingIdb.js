@@ -47,20 +47,70 @@ export async function writeOfficialPyqPapersToIdb(papers, updatedAt = Date.now()
       tx.oncomplete = () => resolve()
       tx.onerror = () => reject(tx.error ?? new Error('IndexedDB write failed'))
       const paperStore = tx.objectStore(PAPER_STORE)
-      for (const paper of list) {
-        paperStore.put({
-          id: String(paper.id),
-          paper,
-          updatedAt: Number(paper.importedAt) || updatedAt,
-          bytes: 0,
-        })
+      let pending = list.length
+      const finishOne = () => {
+        pending -= 1
+        if (pending <= 0) {
+          tx.objectStore(META_STORE).put({
+            id: META_ID,
+            paperIds: list.map((p) => String(p.id)),
+            updatedAt,
+            count: list.length,
+          })
+        }
       }
-      tx.objectStore(META_STORE).put({
-        id: META_ID,
-        paperIds: list.map((p) => String(p.id)),
-        updatedAt,
-        count: list.length,
-      })
+      if (!list.length) {
+        tx.objectStore(META_STORE).put({
+          id: META_ID,
+          paperIds: [],
+          updatedAt,
+          count: 0,
+        })
+        return
+      }
+      for (const paper of list) {
+        const id = String(paper.id)
+        const getReq = paperStore.get(id)
+        getReq.onsuccess = () => {
+          const prev = getReq.result?.paper
+          const prevNotes = String(prev?.notes ?? '')
+          const nextNotes = String(paper?.notes ?? '')
+          const prevOcr = String(prev?.preparedText ?? '')
+          const nextOcr = String(paper?.preparedText ?? '')
+          // Never let a summary-only / lean memory copy wipe OCR kept in IDB notes.
+          const merged = {
+            ...prev,
+            ...paper,
+            notes: prevNotes.length > nextNotes.length ? prevNotes : nextNotes,
+            preparedText:
+              prevOcr.length >= 80 && nextOcr.length < 80
+                ? prevOcr
+                : nextOcr || prevOcr || undefined,
+            hasOcr:
+              paper?.hasOcr === true ||
+              prev?.hasOcr === true ||
+              prevOcr.length >= 80 ||
+              nextOcr.length >= 80 ||
+              Math.max(prevNotes.length, nextNotes.length) >= 400,
+          }
+          paperStore.put({
+            id,
+            paper: merged,
+            updatedAt: Number(paper.importedAt) || updatedAt,
+            bytes: 0,
+          })
+          finishOne()
+        }
+        getReq.onerror = () => {
+          paperStore.put({
+            id,
+            paper,
+            updatedAt: Number(paper.importedAt) || updatedAt,
+            bytes: 0,
+          })
+          finishOne()
+        }
+      }
     })
     db.close()
     return true

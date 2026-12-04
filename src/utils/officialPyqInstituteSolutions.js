@@ -39,6 +39,10 @@ import {
   saveOfficialPyqPaperSource,
 } from './officialPyqPendingFill.js'
 import {
+  looksLikeWorkedSolutionStem,
+  officialPyqQuestionsHaveCrossSubjectReprints,
+} from './pyqGeminiExtract.js'
+import {
   getOfficialPyqPendingOcrText,
   getOfficialPyqPendingPaper,
   isOtherPaper,
@@ -768,7 +772,45 @@ export function ocrLooksLikeInstituteSolutionsBooklet(ocr) {
   if (s.length < 400) return false
   const ans = (s.match(/\bAns\.?\b/gi) || []).length
   const sol = (s.match(/\bSol(?:ution)?\.?\b/gi) || []).length
-  return ans >= 20 && sol >= 15
+  // Full FIITJEE / Allen booklets usually exceed these; thin Mathpix samples still count.
+  if (ans >= 20 && sol >= 15) return true
+  if (ans >= 10 && sol >= 12 && ans + sol >= 28) return true
+  if (
+    /\bFIITJEE\b|\bALLEN\b|\bRESONANCE\b/i.test(s) &&
+    ans >= 8 &&
+    sol >= 10 &&
+    ans + sol >= 22
+  ) {
+    return true
+  }
+  return false
+}
+
+/**
+ * Normal Mathpix/Gemini split on a FIITJEE booklet often hits 51 with cross-subject reprints
+ * and almost no institute Sol. on cards — prefer {@link rebuildOfficialPyqFromInstituteSolutionsOcr}.
+ * @param {any} paper
+ * @param {unknown} bookletOcr
+ */
+export function shouldPreferInstituteRebuildOverPaperSplit(paper, bookletOcr) {
+  if (paper?.instituteSolutions?.rebuiltFromOcr) return false
+  const ocr = String(bookletOcr ?? '')
+  if (!ocrLooksLikeInstituteSolutionsBooklet(ocr)) return false
+  const questions = Array.isArray(paper?.questions) ? paper.questions : []
+  if (questions.length < 8) return true
+  if (officialPyqQuestionsHaveCrossSubjectReprints(questions)) return true
+  const solJunk = questions.filter((q) => looksLikeWorkedSolutionStem(q?.text)).length
+  if (solJunk >= 2) return true
+  const withInstSol = questions.filter(
+    (q) => String(q?.solutionSource ?? '') === 'institute' && String(q?.solution ?? '').trim(),
+  ).length
+  const read = readInstituteSolutions(ocr, {
+    institute: cleanInstituteName(paper.instituteSolutions?.institute || 'Institute'),
+  })
+  const entries = read?.entries?.size ?? 0
+  const ansMarkers = (ocr.match(/\bAns\.?\b/gi) || []).length
+  if (entries >= 35 && withInstSol < Math.min(entries, ansMarkers) * 0.35) return true
+  return false
 }
 
 /**
@@ -818,11 +860,12 @@ export function maybeRebuildPendingFromSolutionsOcr(paperId, opts = {}) {
         : paper.exam === 'jee-advanced'
           ? 40
           : 40
-  if (count >= min) return { ok: true, rebuilt: false, paper }
   const bookletOcr = officialPyqStoredOcrTextLocal(paper) || String(paper.preparedText || '')
   if (!ocrLooksLikeInstituteSolutionsBooklet(bookletOcr)) {
     return { ok: true, rebuilt: false, paper }
   }
+  const preferRebuild = shouldPreferInstituteRebuildOverPaperSplit(paper, bookletOcr)
+  if (count >= min && !preferRebuild) return { ok: true, rebuilt: false, paper }
   const result = rebuildOfficialPyqFromInstituteSolutionsOcr(paperId, {
     institute: opts.institute || paper.instituteSolutions?.institute || 'Institute',
     ocrText: bookletOcr,

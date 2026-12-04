@@ -50,8 +50,9 @@ export function expectedPyqTargetFromOcrLite(exam, ocrText) {
     if (catalog >= 40 && markers < Math.floor(catalog * 0.35) && raw.length > 20000) {
       return catalog
     }
-    // Over-count (JA2023P1 lived at 70–72): do not raise Advanced above catalog 51.
-    if (exam === 'jee-advanced' && catalog >= 40 && markers > catalog + 2) {
+    // Over-count (JA2023P1 lived at 70–72): only clamp severe inflation.
+    // Historical Advanced sittings were often 54 — do not force those to 51.
+    if (exam === 'jee-advanced' && catalog >= 40 && markers > 60) {
       return catalog
     }
     return markers

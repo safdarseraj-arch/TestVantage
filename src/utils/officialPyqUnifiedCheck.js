@@ -13,6 +13,7 @@ import {
   factTypeOfCard,
   isMatrixGridCard,
 } from './matrixGridPyq.js'
+import { solutionIsOnlyPrintedKeyLine } from './printedAnswerKey.js'
 
 const OPENING = /^Then\b/
 
@@ -365,7 +366,12 @@ export function reviewOfficialPyqCards(questions, ocr = '', facts = null, checkO
     if (/shown in the figure/i.test(text) && !cardHasFigure(q)) {
       reasons.push('The question says shown in the figure, and there is no figure')
     }
-    if (solutionMentionsFigure(solution) && !solutionHasFigure(solution)) {
+    // Key-only Ans. lines often keep OCR bleed like "as shown in the figure" with no drawing.
+    if (
+      solutionMentionsFigure(solution) &&
+      !solutionHasFigure(solution) &&
+      !solutionIsOnlyPrintedKeyLine(solution)
+    ) {
       reasons.push('The solution needs a figure — crop from the page and place on Solution')
     }
     const answer = answerNotInOptions(q)

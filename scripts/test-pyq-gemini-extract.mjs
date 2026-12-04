@@ -1169,6 +1169,65 @@ assert.equal(stuckJob.failures.length, 1)
 assert.equal(stuckJob.failures[0].page, 2)
 assert.ok(stuckAttempts.length >= 3, `expected mid-run + final retry, got ${stuckAttempts.length}`)
 
+// Early-stop: once merged questions reach confirmed target (+ buffer), skip remaining pages.
+const earlyStopPages = []
+const earlyStopJob = await runPyqGeminiPageJobs(
+  40,
+  async (i) => {
+    earlyStopPages.push(i)
+    return {
+      engine: 'cloud-vision',
+      text: `Q.${i}`,
+      questions: [
+        { stem: `Q.${i}a Let x`, options: ['1', '2', '3', '4'] },
+        { stem: `Q.${i}b Let y`, options: ['1', '2', '3', '4'] },
+      ],
+    }
+  },
+  { concurrency: 2, pageTimeoutMs: 50, earlyStopTarget: 51 },
+)
+assert.ok(earlyStopJob.earlyStopped === true, 'must set earlyStopped when target reached')
+assert.ok(
+  earlyStopPages.length < 40,
+  `early-stop must skip remaining pages, ran ${earlyStopPages.length}/40`,
+)
+assert.ok(
+  earlyStopJob.pages.length * 2 >= 51,
+  `early-stop must keep enough questions, pages=${earlyStopJob.pages.length}`,
+)
+
+// Empty VISION: one retry then stop (do not burn full retry budget on blank pages).
+const emptyAttempts = []
+const emptyJob = await runPyqGeminiPageJobs(
+  2,
+  async (i) => {
+    if (i === 1) {
+      return {
+        engine: 'cloud-vision',
+        text: 'Q.1',
+        questions: [{ stem: 'Q.1 ok', options: ['1', '2', '3', '4'] }],
+      }
+    }
+    emptyAttempts.push(i)
+    throw Object.assign(new Error('AI extract failed: empty response from model'), {
+      code: 'VISION_EMPTY',
+    })
+  },
+  {
+    concurrency: 1,
+    pageTimeoutMs: 50,
+    retryWaitsMs: [1, 1, 1],
+    finalRetryWaitMs: 1,
+    finalRetryMax: 8,
+  },
+)
+assert.equal(emptyJob.pages.length, 1)
+assert.equal(emptyJob.failures.length, 1)
+assert.ok(
+  emptyAttempts.length <= 2,
+  `empty VISION must stop after ~1 retry, got ${emptyAttempts.length} attempts`,
+)
+
 // FIITJEE-style booklet: Sol. after each Q also prints (A)–(D). Do not report ~55 when markers are ~31.
 const solBooklet = Array.from({ length: 31 }, (_, i) => {
   const n = (i % 17) + 1
@@ -1279,6 +1338,17 @@ assert.equal(
   expectedPyqPaperQuestionTarget('jee-advanced', 'Paper 1', inflatedOcr, 51),
   51,
   'upload-confirmed 51 must beat inflated OCR',
+)
+const historical54Ocr = Array.from({ length: 54 }, (_, i) => `\\item[Q.] ${i + 1}\nStem ${i + 1}`).join('\n')
+assert.equal(
+  expectedPyqPaperQuestionTarget('jee-advanced', 'Paper 1', historical54Ocr),
+  54,
+  'historical 54-question Advanced OCR must not be clamped to catalog 51',
+)
+assert.equal(
+  expectedPyqPaperQuestionTarget('jee-advanced', 'Paper 1', inflatedOcr),
+  51,
+  'severe OCR inflation (~72) without confirmation still clamps to catalog 51',
 )
 const pageRescueConfirmed = questionsFromOfficialPyqExtract(
   {

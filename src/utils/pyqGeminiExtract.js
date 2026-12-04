@@ -31,6 +31,10 @@ import {
   flattenPaperQuestionMap,
   parsePyqPaperContent,
 } from './pyqPaperParse.js'
+import { stampSubjectsFromPaper } from './parsePaperSectionMap.js'
+import { stampSubjectsFromPaper } from './parsePaperSectionMap.js'
+import { stampSubjectsFromPaper } from './parsePaperSectionMap.js'
+import { stampSubjectsFromPaper } from './parsePaperSectionMap.js'
 import {
   geminiPyqJobIsReady,
   normalizePyqExamId,
@@ -74,6 +78,7 @@ import {
   stripPrintedAnswerBoxes,
 } from './printedAnswerKey.js'
 import { applyEndAnswerSection, readEndAnswerSection } from './printedEndSolutions.js'
+import { assignUniqueOfficialPyqNumbers } from './officialPyqMissingSlots.js'
 
 export const PYQ_GEMINI_JSON_SCHEMA_HINT = `Return ONLY this JSON (no markdown fences, no extra commentary):
 {
@@ -524,10 +529,10 @@ export function expectedPyqPaperQuestionTarget(exam, session, ocrText, confirmed
     if (exam === 'jee-advanced' && fromOcr < 40 && (raw.length > 8000 || sols >= 8)) {
       return catalog
     }
-    // Over-count (JA2023P1 lived at 70–72): Sol. blocks, paragraph splits, or Gemini fragments
-    // must not raise the target above the real Advanced sitting (51). Do not require Sol.
-    // markers — official papers often have none and still over-split.
-    if (exam === 'jee-advanced' && catalog >= 40 && fromOcr > catalog + 2) {
+    // Over-count (JA2023P1 lived at 70–72): Sol. leftovers / Gemini fragments.
+    // Historical Advanced sittings were often 54 — only clamp severe inflation (>60),
+    // not real 54-card papers down to catalog 51.
+    if (exam === 'jee-advanced' && catalog >= 40 && fromOcr > 60) {
       return catalog
     }
     return fromOcr
@@ -573,10 +578,125 @@ export function looksLikeWorkedSolutionStem(stem) {
  * @param {any[]} questions
  * @param {number} expected
  */
+function pyqStemDedupeKey(text) {
+  // Unwrap inline math ($d$ → d) and drop institute page headers so OCR drift
+  // reprints collapse, while distinct stems ($x_1$ vs $x_2$) stay unique.
+  return String(text ?? '')
+    .replace(/\\includegraphics(?:\[[^\]]*\])?\{[^}]*\}/g, ' ')
+    .replace(/!\[[^\]]*\]\([^)]*\)/g, ' ')
+    .replace(/\bjee\s*\(?\s*advanced\s*\)?[\w.\-–()]{0,48}/gi, ' ')
+    .replace(/\$\$([\s\S]*?)\$\$/g, ' $1 ')
+    .replace(/\$([^$\n]*)\$/g, ' $1 ')
+    .replace(/\\[A-Za-z]+/g, ' ')
+    .replace(/[{}_^]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 100)
+    .toLowerCase()
+}
+
+/**
+ * True when two normalized stems are the same card.
+ * Exact key always matches. Soft prefix only collapses cross-subject institute
+ * reprints (OCR latex drift); same-subject near-twins need a longer agreement
+ * so legitimate siblings are not wiped down to ~37.
+ */
+function pyqStemKeysMatch(a, b, subA = '', subB = '') {
+  if (!a || !b) return false
+  if (a === b) return a.length >= 20
+  if (a.length < 28 || b.length < 28) return false
+  // Short Match/List template openings may legitimately repeat — only exact key collapses those.
+  if (/^match (?:the|each)|list i\b|column i\b/.test(a) || /^match (?:the|each)|list i\b|column i\b/.test(b)) {
+    return a === b
+  }
+  const sa = String(subA || '').trim().toLowerCase()
+  const sb = String(subB || '').trim().toLowerCase()
+  const known = (s) => s && s !== 'unknown'
+  // Soft prefix only for clear cross-subject institute reprints. Same-subject /
+  // untagged near-twins must match exactly — soft 60 was wiping real 54-card
+  // Advanced papers (2016/2017) down to catalog 51.
+  const crossSubject = known(sa) && known(sb) && sa !== sb
+  if (!crossSubject) return false
+  const n = Math.min(60, a.length, b.length)
+  return a.slice(0, n) === b.slice(0, n)
+}
+
+function pyqStemAlreadySeen(seen, key, subject = '') {
+  if (!key || key.length < 20) return false
+  for (const prev of seen) {
+    if (pyqStemKeysMatch(prev.key, key, prev.subject, subject)) return true
+  }
+  return false
+}
+
+/**
+ * True when the same question stem was split twice under different subjects
+ * (typical FIITJEE booklet “paper” upload padded to 51).
+ * @param {unknown[]} questions
+ */
+export function officialPyqQuestionsHaveCrossSubjectReprints(questions) {
+  const list = Array.isArray(questions) ? questions : []
+  const rows = list.map((q) => ({
+    key: pyqStemDedupeKey(String(q?.text ?? q?.stem ?? '')),
+    subject: pyqTrimSubjectHint(q),
+  }))
+  let reprints = 0
+  for (let i = 0; i < rows.length; i += 1) {
+    const a = rows[i]
+    if (a.key.length < 20) continue
+    for (let j = i + 1; j < rows.length; j += 1) {
+      const b = rows[j]
+      if (pyqStemKeysMatch(a.key, b.key, a.subject, b.subject)) {
+        reprints += 1
+        break
+      }
+    }
+  }
+  return reprints >= 2
+}
+
+function pyqTrimSubjectHint(q) {
+  const tagged = String(q?.subject || '').trim().toLowerCase()
+  if (tagged && tagged !== 'unknown' && String(q?.subjectSource || '') !== 'admin_facts') return tagged
+  const stem = String(q?.text ?? q?.stem ?? '')
+  if (
+    /\\ce\{|smiles|colloids|hybridisation|organic|reagent|molecul|isomer|urea|complex(?:es)?\b|reaction of \d/i.test(
+      stem,
+    )
+  ) {
+    return 'chemistry'
+  }
+  if (
+    /electric field|electromagnetic|capacitor|radioactive|thermodynamic|newton|velocity|magnetic|monochromatic light|glass slab|refractive/i.test(
+      stem,
+    )
+  ) {
+    return 'physics'
+  }
+  if (
+    /differentiable|\\mathbb\{R\}|matrix|eigen|probability|triangle|integral|polynomial|five digit|tan\s*\^?\{?-?1\}|arctan|position vectors?/i.test(
+      stem,
+    )
+  ) {
+    return 'mathematics'
+  }
+  return ''
+}
+
 export function trimOverCountPyqQuestions(questions, expected) {
   const list = Array.isArray(questions) ? questions : []
   const target = Math.max(0, Math.floor(Number(expected) || 0))
-  if (!target || list.length <= target + 2) return list
+  if (!target) return list
+  const stemKeys = list.map((q) => pyqStemDedupeKey(String(q?.text ?? q?.stem ?? '')))
+  const subjects = list.map((q) => pyqTrimSubjectHint(q))
+  const hasDupStems = stemKeys.some(
+    (key, i) =>
+      key.length >= 20 &&
+      stemKeys.some((other, j) => i !== j && pyqStemKeysMatch(key, other, subjects[i], subjects[j])),
+  )
+  // Institute booklets often land exactly at 51 with reprinted Physics/Chem stems.
+  // Still collapse duplicates even when the count already matches the target.
+  if (list.length <= target + 2 && !hasDupStems) return list
 
   const scored = list.map((q, i) => {
     const stem = String(q?.text ?? q?.stem ?? '').trim()
@@ -589,11 +709,45 @@ export function trimOverCountPyqQuestions(questions, expected) {
       score += 50
     }
     if (opts.length >= 2 && new Set(opts.map((o) => o.toLowerCase())).size < opts.length) score -= 80
-    return { q, i, score }
+    return { q, i, score, key: stemKeys[i], subject: subjects[i] }
   })
   scored.sort((a, b) => b.score - a.score || a.i - b.i)
-  const keep = new Set(scored.slice(0, target).map((s) => s.i))
-  return list.filter((_, i) => keep.has(i))
+  // Prefer unique stems so Chemistry/Math slots are not filled with Physics reprints.
+  // Still skip Sol./Hence junk (negative score) until a last-resort fill.
+  const keep = []
+  /** @type {Array<{ key: string, subject: string }>} */
+  const seen = []
+  for (const row of scored) {
+    if (keep.length >= target) break
+    if (row.score < 0) continue
+    if (pyqStemAlreadySeen(seen, row.key, row.subject)) continue
+    if (row.key.length >= 20) seen.push({ key: row.key, subject: row.subject })
+    keep.push(row.i)
+  }
+  // Fill remaining with next-best unique cards (still skip Sol. when possible).
+  if (keep.length < target) {
+    for (const row of scored) {
+      if (keep.length >= target) break
+      if (keep.includes(row.i)) continue
+      if (row.score < 0) continue
+      if (pyqStemAlreadySeen(seen, row.key, row.subject)) continue
+      if (row.key.length >= 20) seen.push({ key: row.key, subject: row.subject })
+      keep.push(row.i)
+    }
+  }
+  // Last resort: allow Sol./weak cards if still short — but never re-add a stem we already kept.
+  // Padding with reprints hides missing questions behind a fake 51 on institute booklets.
+  if (keep.length < target) {
+    for (const row of scored) {
+      if (keep.length >= target) break
+      if (keep.includes(row.i)) continue
+      if (pyqStemAlreadySeen(seen, row.key, row.subject)) continue
+      if (row.key.length >= 20) seen.push({ key: row.key, subject: row.subject })
+      keep.push(row.i)
+    }
+  }
+  const keepSet = new Set(keep)
+  return list.filter((_, i) => keepSet.has(i))
 }
 
 /** Count real question markers in OCR (not fixed catalog 51). Marker/regex only — never full split on UI thread. */
@@ -902,6 +1056,9 @@ export function extractPreparedTextFromPaperNotes(notes) {
   if (vision.length >= 80) return vision
   const prepared = sliceNotesAfterMarker(raw, PYQ_PREPARED_OCR_MARKER)
   if (prepared.length >= 80) return prepared
+  // Lean saves often keep only --- pdf-text --- (no prepared-ocr / vision block).
+  const pdfText = sliceNotesAfterMarker(raw, PYQ_PDF_TEXT_MARKER)
+  if (pdfText.length >= 80) return pdfText
   const ocrMark = raw.search(new RegExp(`\\n${PYQ_PREPARED_OCR_MARKER}\\n`, 'i'))
   if (ocrMark >= 0) {
     return raw.slice(ocrMark + `\n${PYQ_PREPARED_OCR_MARKER}\n`.length).trim()
@@ -1519,7 +1676,8 @@ function finalizeExtractedPyqQuestions(questions, text, paperMeta, exam) {
     session: paperMeta?.session,
   })
   next = next.map((q) => fillMissingPyqMcqOptions(repairGeminiPyqBankItem(q), text))
-  return next
+  // OCR often repeats the same printed number; force 1..N so Missing-Q is empty when count matches.
+  return assignUniqueOfficialPyqNumbers(next)
 }
 
 function dataUrlToPngFile(dataUrl, name) {
@@ -1651,6 +1809,7 @@ function sleepPyqGeminiMs(ms, signal) {
  *   finalRetryMax?: number
  *   signal?: AbortSignal
  *   garbled?: boolean
+ *   earlyStopTarget?: number  stop scheduling new pages once merged Q count reaches this
  * }} [opts]
  */
 export async function runPyqGeminiPageJobs(pageCount, extractPage, opts = {}) {
@@ -1670,6 +1829,10 @@ export async function runPyqGeminiPageJobs(pageCount, extractPage, opts = {}) {
       ? Math.floor(Number(opts.finalRetryMax))
       : PYQ_GEMINI_PAGE_FINAL_RETRY_MAX,
   )
+  // Stop once we have enough questions (confirmed/catalog target + small buffer for trim).
+  const earlyStopRaw = Math.floor(Number(opts.earlyStopTarget) || 0)
+  const earlyStopTarget = earlyStopRaw >= 8 ? earlyStopRaw : 0
+  const earlyStopAt = earlyStopTarget > 0 ? earlyStopTarget + 6 : 0
   const parentSignal = opts.signal
   const aborted = () => Boolean(parentSignal?.aborted)
   /** @type {(unknown | null)[]} */
@@ -1679,6 +1842,16 @@ export async function runPyqGeminiPageJobs(pageCount, extractPage, opts = {}) {
   let finished = 0
   let activeConcurrency = initialConcurrency
   let gatewayPressure = 0
+  let earlyStopped = false
+  const countQuestionsSoFar = () => {
+    const pages = pagesByIndex.filter(Boolean)
+    if (!pages.length) return 0
+    try {
+      return mergeGeminiPyqPageExtracts(pages).questions.length
+    } catch {
+      return 0
+    }
+  }
 
   async function attemptOnce(i) {
     const pageCtl = new AbortController()
@@ -1754,11 +1927,19 @@ export async function runPyqGeminiPageJobs(pageCount, extractPage, opts = {}) {
       } catch (e) {
         lastErrMsg = e instanceof Error ? e.message : String(e ?? 'page failed')
         lastTransient = isPyqGeminiPageTransientError(e) || isPyqGeminiPageTransientError(lastErrMsg)
+        // Blank / instruction pages often return empty — one retry is enough; more burns minutes.
+        const emptyReply = /empty response|VISION_EMPTY/i.test(lastErrMsg)
+        if (emptyReply && attempt >= 1) {
+          lastTransient = false
+          break
+        }
         if (!lastTransient || attempt >= maxExtra || aborted()) break
         const waitMs = retryWaits[Math.min(attempt, Math.max(0, retryWaits.length - 1))] || 2_000
         opts.report?.(
           20 + Math.round((finished / Math.max(1, n)) * 72),
-          `Retrying page ${i}/${n} after gateway error…`,
+          emptyReply
+            ? `Retrying page ${i}/${n} after empty AI reply…`
+            : `Retrying page ${i}/${n} after gateway error…`,
         )
         await sleepPyqGeminiMs(waitMs, parentSignal)
       }
@@ -1778,7 +1959,7 @@ export async function runPyqGeminiPageJobs(pageCount, extractPage, opts = {}) {
   }
 
   let next = 1
-  while (next <= n && !aborted()) {
+  while (next <= n && !aborted() && !earlyStopped) {
     const batchSize = Math.max(1, Math.min(activeConcurrency, n - next + 1))
     const batchPages = []
     for (let k = 0; k < batchSize; k += 1) batchPages.push(next + k)
@@ -1798,13 +1979,25 @@ export async function runPyqGeminiPageJobs(pageCount, extractPage, opts = {}) {
       activeConcurrency = Math.min(initialConcurrency, activeConcurrency + 1)
       gatewayPressure = Math.max(0, gatewayPressure - 1)
     }
+    if (earlyStopAt > 0) {
+      const soFar = countQuestionsSoFar()
+      if (soFar >= earlyStopAt) {
+        earlyStopped = true
+        opts.report?.(
+          20 + Math.round((finished / Math.max(1, n)) * 72),
+          `Gemini has ~${soFar} questions (target ${earlyStopTarget}) — skipping remaining pages…`,
+        )
+      }
+    }
   }
 
-  const retryList = failures
-    .filter((f) => f.transient !== false && pagesByIndex[f.page - 1] == null)
-    .map((f) => f.page)
-    .sort((a, b) => a - b)
-    .slice(0, finalRetryMax)
+  const retryList = earlyStopped
+    ? []
+    : failures
+        .filter((f) => f.transient !== false && pagesByIndex[f.page - 1] == null)
+        .map((f) => f.page)
+        .sort((a, b) => a - b)
+        .slice(0, finalRetryMax)
   if (retryList.length && !aborted()) {
     opts.report?.(
       20 + Math.round((finished / Math.max(1, n)) * 72),
@@ -1823,11 +2016,11 @@ export async function runPyqGeminiPageJobs(pageCount, extractPage, opts = {}) {
   failures.push(...leftover)
   opts.report?.(
     92,
-    aborted()
+    aborted() || earlyStopped
       ? `Gemini stopped early with ${pages.length}/${n} page(s). Parsing what we have…`
       : `Gemini finished ${pages.length}/${n} page(s). Parsing questions…`,
   )
-  return { pages, failures, pageCount: n, aborted: aborted() }
+  return { pages, failures, pageCount: n, aborted: aborted(), earlyStopped }
 }
 
 /**
@@ -1856,6 +2049,9 @@ async function extractPyqPagesWithGemini(file, args) {
   args.report?.(8, 'Gemini reading PDF pages…')
   const { pdf, numPages } = await openPdfFromFileOrThrow(file)
   const pagesToTry = Math.min(numPages, args.maxPages, PYQ_GEMINI_PDF_MAX_PAGES)
+  const confirmed = confirmedExpectedFromMeta(args)
+  const catalog = pyqExamCatalogQuestionTarget(args.exam)
+  const earlyStopTarget = Math.max(confirmed || 0, catalog || 0)
   const ran = await runPyqGeminiPageJobs(
     pagesToTry,
     async (i, pageSignal) => {
@@ -1874,6 +2070,7 @@ async function extractPyqPagesWithGemini(file, args) {
       pageTimeoutMs: args.pageTimeoutMs || PYQ_GEMINI_PAGE_TIMEOUT_MS,
       concurrency: args.concurrency || PYQ_GEMINI_PAGE_CONCURRENCY,
       signal: args.signal,
+      ...(earlyStopTarget >= 8 ? { earlyStopTarget } : {}),
     },
   )
   const merged = mergeGeminiPyqPageExtracts(ran.pages)
@@ -2001,6 +2198,9 @@ export async function extractPyqFileWithGemini(file, onProgress, opts = {}) {
           signal,
           concurrency: PYQ_GEMINI_PAGE_CONCURRENCY,
           pageTimeoutMs: 22_000,
+          exam,
+          uploadConfirmedExpected: confirmedExpectedFromMeta(opts),
+          expectedQuestionCount: confirmedExpectedFromMeta(opts),
         })
         if (gemini.configured) {
           const geminiQs = Array.isArray(gemini.questions) ? gemini.questions : []

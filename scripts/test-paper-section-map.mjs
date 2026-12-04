@@ -187,6 +187,7 @@ assert.deepEqual(
   'duplicate 6,6,8 labels must become unique 1,2,3',
 )
 assert.equal(new Set(dupNums.map((q) => q.pyqSlot)).size, 3)
+assert.equal(new Set(dupNums.map((q) => q.printedNumber)).size, 3, 'duplicate printed OCR labels must not remain')
 
 const PROCESS_RAW = `
 SECTION 1

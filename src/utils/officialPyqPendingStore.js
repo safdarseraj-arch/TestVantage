@@ -4,7 +4,7 @@
  */
 
 import { getOfficialPyqExamLabel } from '../data/officialPyqSources.js'
-import { enforceAdminFactsOnQuestions } from './officialPyqAdminFacts.js'
+import { alignQuestionsToAdminFactSlots } from './officialPyqAdminFacts.js'
 import {
   readOfficialPyqPapersFromIdb,
   writeOfficialPyqPapersToIdb,
@@ -370,8 +370,12 @@ export function keepAdminEditedOfficialPyqCards(prevQuestions, nextQuestions, op
     }
     return mine
   })
+  // Only re-insert orphaned admin edits when the new list is not intentionally
+  // shorter (trim / dedupe to confirmed 51). Otherwise one leftover edit grows 51→52.
+  const allowAppendOrphans = out.length >= prev.filter(Boolean).length
   for (const [key, card] of edited) {
     if (used.has(key)) continue
+    if (!allowAppendOrphans) continue
     changed = true
     const at = out.findIndex((q, i) => officialPyqCardSlotKey(q, i) > key)
     if (at < 0) out.push(card)
@@ -1145,9 +1149,13 @@ export function getOfficialPyqPendingPaper(id) {
     const found = memoryRoot.papers.find((p) => p.id === needle) ?? null
     if (found && light && officialPyqPaperFillScore(light) > officialPyqPaperFillScore(found)) {
       const idx = memoryRoot.papers.findIndex((p) => p.id === needle)
+      const fatNotes = String(found.notes ?? '')
+      const lightNotes = String(light.notes ?? '')
+      // Item-key "light" notes are summary-only; never let them wipe OCR stored in fat notes.
       const merged = {
         ...found,
         ...light,
+        notes: fatNotes.length >= lightNotes.length ? fatNotes : lightNotes,
         preparedText: String(found.preparedText ?? '').trim() || String(light.preparedText ?? ''),
         questions: Array.isArray(light.questions) ? light.questions : found.questions,
       }
@@ -1235,6 +1243,32 @@ function readPreparedTextFromFatStore(id) {
   }
 }
 
+/**
+ * Lean saves often clear preparedText and keep OCR only under notes markers
+ * (--- prepared-ocr --- / --- vision-ocr --- / --- pdf-text ---).
+ * @param {unknown} notes
+ */
+function ocrTextFromPaperNotes(notes) {
+  const raw = String(notes ?? '').trim()
+  if (raw.length < 80) return ''
+  const markers = ['--- vision-ocr ---', '--- prepared-ocr ---', '--- pdf-text ---']
+  for (const marker of markers) {
+    const needle = `\n${marker}\n`
+    const at = raw.toLowerCase().indexOf(needle.toLowerCase())
+    if (at < 0) continue
+    let body = raw.slice(at + needle.length)
+    const next = body.search(/\n--- (?:prepared-ocr|pdf-text|vision-ocr) ---\n/i)
+    if (next >= 0) body = body.slice(0, next)
+    body = body.trim()
+    if (body.length >= 80) return body
+  }
+  const imported = raw.match(/^Imported from [^\n]+\n\n/im)
+  let body = imported ? raw.slice(imported.index + imported[0].length).trim() : raw
+  body = body.replace(/^Extract summary:[^\n]+\s*/im, '').trim()
+  if (body.length > 400 && !/^Imported from /i.test(body.slice(0, 80))) return body
+  return ''
+}
+
 /** OCR blob only — idle List-I / figure restore. Never call from a tab click. */
 export function getOfficialPyqPendingOcrText(id) {
   const needle = String(id ?? '').trim()
@@ -1277,6 +1311,43 @@ export function getOfficialPyqPendingOcrText(id) {
       }
     }
     return fromFat
+  }
+  // Last resort: OCR lived only in notes after lean / ocrStoredApart saves.
+  // Prefer the fattest notes copy (memory may hold a summary-only light merge).
+  let notesBlob = String(full?.notes || cached?.notes || '')
+  try {
+    const idb = typeof indexedDB !== 'undefined' ? null : null
+    void idb
+  } catch {
+    /* ignore */
+  }
+  if (notesBlob.length < 400) {
+    try {
+      const found = loadRoot().papers.find((p) => p.id === needle)
+      const fatNotes = String(found?.notes ?? '')
+      if (fatNotes.length > notesBlob.length) notesBlob = fatNotes
+    } catch {
+      /* optional */
+    }
+  }
+  const fromNotes = ocrTextFromPaperNotes(notesBlob)
+  if (fromNotes.length >= 80) {
+    const base = { ...(cached || full || { id: needle }), preparedText: fromNotes, hasOcr: true, notes: notesBlob }
+    rememberPaper(base)
+    if (memoryRoot?.papers) {
+      const idx = memoryRoot.papers.findIndex((p) => p.id === needle)
+      if (idx >= 0) {
+        memoryRoot.papers[idx] = {
+          ...memoryRoot.papers[idx],
+          preparedText: fromNotes,
+          hasOcr: true,
+          notes: notesBlob.length > String(memoryRoot.papers[idx].notes || '').length
+            ? notesBlob
+            : memoryRoot.papers[idx].notes,
+        }
+      }
+    }
+    return fromNotes
   }
   return ''
 }
@@ -1510,9 +1581,27 @@ export function updateOfficialPyqPendingPaper(id, updates) {
       String(safeUpdates.preparedText ?? '').trim() ||
       String(prev.preparedText ?? '').trim() ||
       String(memoryPaperById?.get(prev.id)?.preparedText ?? '')
-    nextQuestions = enforceAdminFactsOnQuestions(nextQuestions, adminFacts, ocr)
+    nextQuestions = alignQuestionsToAdminFactSlots(nextQuestions, adminFacts, ocr)
   }
-  root.papers[idx] = { ...prev, ...safeUpdates, questions: nextQuestions, id: prev.id }
+  const nextNotes = Object.prototype.hasOwnProperty.call(safeUpdates, 'notes')
+    ? String(safeUpdates.notes ?? '')
+    : String(prev.notes ?? '')
+  const prevNotes = String(prev.notes ?? '')
+  const keepNotes = prevNotes.length > nextNotes.length ? prevNotes : nextNotes
+  const nextPrepared = Object.prototype.hasOwnProperty.call(safeUpdates, 'preparedText')
+    ? String(safeUpdates.preparedText ?? '')
+    : String(prev.preparedText ?? '')
+  const prevPrepared = String(prev.preparedText ?? '')
+  const keepPrepared =
+    prevPrepared.length >= 80 && nextPrepared.length < 80 ? prevPrepared : nextPrepared || prevPrepared
+  root.papers[idx] = {
+    ...prev,
+    ...safeUpdates,
+    questions: nextQuestions,
+    id: prev.id,
+    notes: keepNotes,
+    ...(keepPrepared ? { preparedText: keepPrepared, hasOcr: true } : {}),
+  }
   try {
     saveRoot({ papers: root.papers, updatedAt: Date.now() })
   } catch {

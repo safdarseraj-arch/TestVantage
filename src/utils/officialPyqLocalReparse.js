@@ -20,6 +20,119 @@ import {
   pdfTextIsMathFontJunk,
 } from './instituteSolutionsParse.js'
 
+/**
+ * Local trim so this module does not import pyqGeminiExtract (circular load with quality).
+ * Prefer longer stems with filled options; drop short/empty Sol.-like leftovers.
+ */
+function trimOverCountLocal(questions, expected) {
+  const list = Array.isArray(questions) ? questions : []
+  const target = Math.max(0, Math.floor(Number(expected) || 0))
+  if (!target) return list
+  const keyOf = (text) =>
+    String(text ?? '')
+      .replace(/\bjee\s*\(?\s*advanced\s*\)?[\w.\-–()]{0,48}/gi, ' ')
+      .replace(/\$\$([\s\S]*?)\$\$/g, ' $1 ')
+      .replace(/\$([^$]*)\$/g, ' $1 ')
+      .replace(/\\[A-Za-z]+/g, ' ')
+      .replace(/[{}_^]/g, ' ')
+      .replace(/\s+/g, ' ')
+      .trim()
+      .toLowerCase()
+      .slice(0, 100)
+  const subjectHint = (q) => {
+    const tagged = String(q?.subject || '').trim().toLowerCase()
+    if (tagged && tagged !== 'unknown' && String(q?.subjectSource || '') !== 'admin_facts') return tagged
+    const stem = String(q?.text ?? q?.stem ?? '')
+    if (
+      /\\ce\{|smiles|colloids|hybridisation|organic|reagent|molecul|isomer|urea|complex(?:es)?\b|reaction of \d/i.test(
+        stem,
+      )
+    ) {
+      return 'chemistry'
+    }
+    if (
+      /electric field|electromagnetic|capacitor|radioactive|thermodynamic|newton|velocity|magnetic|monochromatic light|glass slab|refractive/i.test(
+        stem,
+      )
+    ) {
+      return 'physics'
+    }
+    if (
+      /differentiable|\\mathbb\{R\}|matrix|eigen|probability|triangle|integral|polynomial|five digit|tan\s*\^?\{?-?1\}|arctan/i.test(
+        stem,
+      )
+    ) {
+      return 'mathematics'
+    }
+    return ''
+  }
+  const keysMatch = (a, b, subA = '', subB = '') => {
+    if (!a || !b) return false
+    if (a === b) return a.length >= 20
+    if (a.length < 28 || b.length < 28) return false
+    if (/^match (?:the|each)|list i\b|column i\b/.test(a) || /^match (?:the|each)|list i\b|column i\b/.test(b)) {
+      return a === b
+    }
+    const sa = String(subA || '').trim().toLowerCase()
+    const sb = String(subB || '').trim().toLowerCase()
+    const known = (s) => s && s !== 'unknown'
+    // Soft prefix only across subjects; same/untagged need an exact key.
+    const crossSubject = known(sa) && known(sb) && sa !== sb
+    if (!crossSubject) return false
+    const n = Math.min(60, a.length, b.length)
+    return a.slice(0, n) === b.slice(0, n)
+  }
+  const alreadySeen = (seen, key, subject = '') => {
+    if (!key || key.length < 20) return false
+    for (const prev of seen) {
+      if (keysMatch(prev.key, key, prev.subject, subject)) return true
+    }
+    return false
+  }
+  const keys = list.map((q) => keyOf(q?.text ?? q?.stem))
+  const subjects = list.map((q) => subjectHint(q))
+  const hasDupStems = keys.some(
+    (key, i) =>
+      key.length >= 20 && keys.some((other, j) => i !== j && keysMatch(key, other, subjects[i], subjects[j])),
+  )
+  if (list.length <= target + 2 && !hasDupStems) return list
+  const scored = list.map((q, i) => {
+    const stem = String(q?.text ?? q?.stem ?? '').trim()
+    const opts = Array.isArray(q?.options)
+      ? q.options.map((o) => String(o ?? '').trim()).filter(Boolean)
+      : []
+    let score = Math.min(stem.length, 400)
+    if (opts.length >= 3) score += 100
+    else if (opts.length === 0) score -= 50
+    if (/^sol\.?\b|answer\s*key|hence the correct/i.test(stem)) score -= 600
+    if (/\?|which of the following|consider the|let\s+|match (?:the|each)|paragraph/i.test(stem)) {
+      score += 50
+    }
+    return { i, score, key: keys[i], subject: subjects[i] }
+  })
+  scored.sort((a, b) => b.score - a.score || a.i - b.i)
+  const keep = []
+  /** @type {Array<{ key: string, subject: string }>} */
+  const seen = []
+  for (const row of scored) {
+    if (keep.length >= target) break
+    if (alreadySeen(seen, row.key, row.subject)) continue
+    if (row.key.length >= 20) seen.push({ key: row.key, subject: row.subject })
+    keep.push(row.i)
+  }
+  if (keep.length < target) {
+    for (const row of scored) {
+      if (keep.length >= target) break
+      if (keep.includes(row.i)) continue
+      if (alreadySeen(seen, row.key, row.subject)) continue
+      if (row.key.length >= 20) seen.push({ key: row.key, subject: row.subject })
+      keep.push(row.i)
+    }
+  }
+  const keepSet = new Set(keep)
+  return list.filter((_, i) => keepSet.has(i))
+}
+
 /** Confirmed admin facts re-shape the re-parsed cards; otherwise read facts from the OCR. */
 function shapeWithPaperFacts(paper, questions, preparedText) {
   if (paper?.adminFacts?.confirmedAt) {
@@ -96,6 +209,8 @@ function extractPreparedTextFromPaperNotes(notes) {
   if (vision.length >= 80) return vision
   const prepared = sliceNotesAfterMarker(raw, PYQ_PREPARED_OCR_MARKER)
   if (prepared.length >= 80) return prepared
+  const pdfText = sliceNotesAfterMarker(raw, '--- pdf-text ---')
+  if (pdfText.length >= 80) return pdfText
   const ocrMark = raw.search(new RegExp(`\\n${PYQ_PREPARED_OCR_MARKER}\\n`, 'i'))
   if (ocrMark >= 0) {
     return raw.slice(ocrMark + `\n${PYQ_PREPARED_OCR_MARKER}\n`.length).trim()
@@ -174,7 +289,9 @@ export function officialPyqNeedsAutoResplit(paper) {
   const confirmed = adminFactsToPaperFacts(paper.adminFacts?.confirmedAt ? paper.adminFacts : null)
   if (confirmed && confirmed.expectedQuestionCount === existing) return false
   const uploadConfirmed = Math.floor(Number(paper.uploadConfirmedExpected) || 0)
+  // Confirmed count already matches — do not re-split into OCR-inflated Sol./marker junk.
   if (uploadConfirmed >= 8 && uploadConfirmed === existing) return false
+  if (confirmed && Number(confirmed.expectedQuestionCount) === existing) return false
   const markers = countMathpixQuestionMarkers(ocr)
   const minKeep = pyqExtractLowCountThreshold(paper.exam)
   const expected =
@@ -264,7 +381,12 @@ export function healAndPersistOfficialPyqPaper(paper, opts = {}) {
     confirmedExpectedForPaper(paper),
   )
   const prevFilled = (paper.questions ?? []).filter((q) => q?.placeholder !== true).length
-  const healFilled = healed.filter((q) => q?.placeholder !== true).length
+  let nextHealed = healed
+  // Never grow past upload-confirmed / catalog target (OCR Sol. leftovers inflate heals).
+  if (expected >= minKeep && nextHealed.length > expected + 2) {
+    nextHealed = trimOverCountLocal(nextHealed, expected)
+  }
+  const healFilled = nextHealed.filter((q) => q?.placeholder !== true).length
   // Keep a near-complete sitting (51→50) but allow dropping junk on tiny
   // fragment papers (2→1 instruction-only) and leftover extras (53→51).
   if (
@@ -281,9 +403,9 @@ export function healAndPersistOfficialPyqPaper(paper, opts = {}) {
       questions: paper.questions ?? [],
     }
   }
-  if (healed.length < previousCount && previousCount >= minKeep) {
+  if (nextHealed.length < previousCount && previousCount >= minKeep) {
     const prevDist = expected > 0 ? Math.abs(previousCount - expected) : 0
-    const healDist = expected > 0 ? Math.abs(healed.length - expected) : previousCount
+    const healDist = expected > 0 ? Math.abs(nextHealed.length - expected) : previousCount
     if (expected > 0 && healDist > prevDist) {
       return {
         ok: true,
@@ -296,9 +418,9 @@ export function healAndPersistOfficialPyqPaper(paper, opts = {}) {
   }
   const shrinkFloor = Math.max(minKeep, expected > 0 ? expected - 6 : minKeep)
   if (
-    healed.length < previousCount &&
+    nextHealed.length < previousCount &&
     previousCount >= 30 &&
-    healed.length < shrinkFloor
+    nextHealed.length < shrinkFloor
   ) {
     return {
       ok: true,
@@ -309,8 +431,8 @@ export function healAndPersistOfficialPyqPaper(paper, opts = {}) {
     }
   }
   const changed =
-    healed.length !== previousCount ||
-    healed.some((q, i) => {
+    nextHealed.length !== previousCount ||
+    nextHealed.some((q, i) => {
       const prev = paper.questions[i]
       return (
         String(q?.text ?? '') !== String(prev?.text ?? '') ||
@@ -320,7 +442,7 @@ export function healAndPersistOfficialPyqPaper(paper, opts = {}) {
       )
     })
   if (!changed) {
-    return { ok: true, changed: false, count: healed.length, previousCount, questions: healed }
+    return { ok: true, changed: false, count: nextHealed.length, previousCount, questions: nextHealed }
   }
   const prepared = officialPyqStoredOcrTextLocal(paper)
   const bannerCount = (questions) => {
@@ -333,7 +455,7 @@ export function healAndPersistOfficialPyqPaper(paper, opts = {}) {
     })
     return officialPyqContentReviewMessages(shown).length
   }
-  if (bannerCount(healed) > bannerCount(paper.questions)) {
+  if (bannerCount(nextHealed) > bannerCount(paper.questions)) {
     return {
       ok: true,
       changed: false,
@@ -342,7 +464,7 @@ export function healAndPersistOfficialPyqPaper(paper, opts = {}) {
       questions: paper.questions ?? [],
     }
   }
-  const updated = updateOfficialPyqPendingPaper(paper.id, { questions: healed })
+  const updated = updateOfficialPyqPendingPaper(paper.id, { questions: nextHealed })
   if (!updated) {
     return {
       ok: false,
@@ -352,7 +474,7 @@ export function healAndPersistOfficialPyqPaper(paper, opts = {}) {
       questions: paper.questions ?? [],
     }
   }
-  return { ok: true, changed: true, count: healed.length, previousCount, questions: healed }
+  return { ok: true, changed: true, count: nextHealed.length, previousCount, questions: nextHealed }
 }
 
 /**
@@ -753,13 +875,25 @@ export function reExtractOfficialPyqPendingPaperLocal(paper, opts = {}) {
       }
     }
     const healedCanonical = healOfficialPyqPaperQuestionsEnriched({ ...paper, preparedText, questions })
-    const targetCount = required || (markerCount >= minKeep ? markerCount : expected)
+    const confirmedTarget = confirmedExpectedForPaper(paper)
+    const targetCount =
+      required ||
+      (confirmedTarget >= 8
+        ? confirmedTarget
+        : expected >= 8
+          ? expected
+          : markerCount >= minKeep
+            ? markerCount
+            : expected)
     questions =
       pickQuestionListCloserToExpected(
         [questions, healedCanonical, canonical, ...(required ? [healOfficialPyqPaperQuestionsEnriched(paper)] : [])],
         targetCount,
         minKeep,
       ) || questions
+    if (targetCount >= minKeep && questions.length > targetCount + 2) {
+      questions = trimOverCountLocal(questions, targetCount)
+    }
   } else {
     questions = healOfficialPyqPaperQuestionsEnriched({ ...paper, preparedText })
   }
@@ -1010,7 +1144,16 @@ export async function reExtractOfficialPyqPendingPaperLocalAsync(paper, { yieldF
     }))
     .filter((q) => isOfficialPyqPlaceholder(q) || String(q?.text ?? '').trim())
 
-  const targetCount = markerCount >= minKeep ? markerCount : expected
+  // Upload-confirmed / admin facts beat OCR marker inflation (Sol. leftovers → ~70 vs Advanced 51).
+  const confirmedTarget = confirmedExpectedForPaper(paper)
+  const targetCount =
+    confirmedTarget >= 8
+      ? confirmedTarget
+      : expected >= 8
+        ? expected
+        : markerCount >= minKeep
+          ? markerCount
+          : expected
   if (mustRebuild) {
     const rebuiltQs = questions
     const leakedStored = officialPyqQuestionsHaveMistakenPassages(paper.questions, preparedText)
@@ -1029,6 +1172,9 @@ export async function reExtractOfficialPyqPendingPaperLocalAsync(paper, { yieldF
   questions = stripAnswersFromQuestionCards(
     stripMistakenOfficialPyqPassages(dedupeUploadQuestionSlots(questions), preparedText),
   )
+  if (targetCount >= minKeep && questions.length > targetCount + 2) {
+    questions = trimOverCountLocal(questions, targetCount)
+  }
   rememberOfficialPyqSplitKeep(paper.id, questions)
 
   if (questions.length < minKeep && existingQuestionCount >= minKeep) {

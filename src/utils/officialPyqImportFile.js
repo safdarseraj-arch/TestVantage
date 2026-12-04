@@ -170,7 +170,12 @@ async function finalizePendingImport(result, meta) {
   if (!paper?.id) return result
   let current = paper
   try {
-    const { maybeRebuildPendingFromSolutionsOcr } = await import('./officialPyqInstituteSolutions.js')
+    const { maybeRebuildPendingFromSolutionsOcr, repairOfficialPyqBookletFromMathpixNotes } = await import(
+      './officialPyqInstituteSolutions.js'
+    )
+    repairOfficialPyqBookletFromMathpixNotes(paper.id, {
+      institute: meta?.sourceLabel || paper.instituteSolutions?.institute || 'Institute',
+    })
     const rebuilt = maybeRebuildPendingFromSolutionsOcr(paper.id, {
       institute: meta?.sourceLabel || paper.instituteSolutions?.institute || 'Institute',
     })

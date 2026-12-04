@@ -15,7 +15,7 @@ import {
   localOfficialPyqQualityCheck,
   persistOfficialPyqQualityRun,
 } from './officialPyqLocalQuality.js'
-import { enforceAdminFactsOnQuestions, factsForPaper } from './officialPyqAdminFacts.js'
+import { alignQuestionsToAdminFactSlots, factsForPaper } from './officialPyqAdminFacts.js'
 import { letterAlternativesOf, numericalAlternativesOf } from './answerAlternatives.js'
 import {
   looksLikeAnswerKeyMappingBlob,
@@ -89,6 +89,7 @@ import {
   officialPyqStoredOcrText,
   pyqExtractLowCountThreshold,
   questionsFromOfficialPyqExtract,
+  trimOverCountPyqQuestions,
 } from './pyqGeminiExtract.js'
 import { sanitizeMathpixOcrText } from './mathpixQuestionSplit.js'
 import { formatStoredPrintedAnswerKey, readPrintedAnswerKey } from './printedAnswerKey.js'
@@ -381,12 +382,30 @@ function officialPyqApproveCheck(paper, preHealed) {
     if (!(Array.isArray(preHealed) && preHealed.length)) {
       try {
         const live = keepApprovedOfficialPyqCards(ready, healOfficialPyqPaperQuestionsEnriched(ready))
-        if (Array.isArray(live) && live.length) healed = live
+        if (Array.isArray(live) && live.length) {
+          const expectedCap = officialPyqExpectedTotal(paper)
+          const stored = Array.isArray(paper.questions) ? paper.questions : []
+          // Institute solutions OCR (FIITJEE etc.) re-heals into Sol. fragments and overshoots
+          // the confirmed paper size — keep the curated stored cards instead.
+          const liveOvershoot = expectedCap >= 40 && live.length > expectedCap + 1
+          const storedCloser =
+            stored.length > 0 &&
+            Math.abs(stored.length - expectedCap) < Math.abs(live.length - expectedCap)
+          if (liveOvershoot && storedCloser) {
+            healed = stored
+          } else {
+            healed = live
+          }
+        }
       } catch {
         /* use stored cards */
       }
     }
-    healed = enforceAdminFactsOnQuestions(assignUniqueOfficialPyqNumbers(healed), paper.adminFacts, ocr)
+    const expectedCap = officialPyqExpectedTotal(paper)
+    if (expectedCap >= 40 && healed.length > expectedCap + 1) {
+      healed = trimOverCountPyqQuestions(healed, expectedCap)
+    }
+    healed = alignQuestionsToAdminFactSlots(assignUniqueOfficialPyqNumbers(healed), paper.adminFacts, ocr)
     healedOut = healed
     if (!healed.length) {
       errors.push(
@@ -405,9 +424,13 @@ function officialPyqApproveCheck(paper, preHealed) {
     const expected = officialPyqExpectedTotal(paper)
     const filled = healed.filter((q) => !isOfficialPyqPlaceholder(q) && String(q?.text ?? '').trim()).length
     const missing = listOfficialPyqMissingSlots(healed, expected)
-    if (expected > 0 && filled < expected && missing.length) {
+    if (expected > 0 && filled < expected && missing.length && !reserved.length) {
       errors.push(
-        `Do not approve: ${filled} filled question(s), OCR/catalog shows ${expected}. Add missing questions later or re-parse.`,
+        `Do not approve: ${filled} filled question(s), OCR/catalog shows ${expected}. Run Quality check again, or use “Add missing questions later” / re-upload.`,
+      )
+    } else if (expected > 0 && filled < expected && missing.length && reserved.length) {
+      errors.push(
+        `Do not approve until reserved slot(s) are filled (${filled} ready of ${expected}). Run Quality check to pull more from the institute booklet OCR, or add questions manually.`,
       )
     }
     if (expected >= 40 && filled > expected + 1) {

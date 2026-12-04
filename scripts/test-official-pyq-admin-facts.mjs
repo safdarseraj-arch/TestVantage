@@ -5,13 +5,16 @@
  */
 import assert from 'node:assert/strict'
 import {
+  alignQuestionsToAdminFactSlots,
   applyAdminFactsToQuestions,
+  contentAffinityForFactType,
   cutAdminPassagesFromOcr,
   draftAdminFacts,
   enforceAdminFactsOnQuestions,
   parsePassageGroups,
   validateAdminFacts,
 } from '../src/utils/officialPyqAdminFacts.js'
+import { officialPyqStructureDamage } from '../src/utils/officialPyqCardStructure.js'
 import { stampSubjectsFromPaper } from '../src/utils/parsePaperSectionMap.js'
 import {
   cleanOfficialPyqPassageBody,
@@ -32,7 +35,7 @@ import { looksLikePyqSectionInstructionStem } from '../src/utils/bulkExtractClea
 import { reviewOfficialPyqCards } from '../src/utils/officialPyqUnifiedCheck.js'
 import { officialPyqContentReviewMessages } from '../src/utils/officialPyqReviewFlags.js'
 import { keepAdminEditedOfficialPyqCards } from '../src/utils/officialPyqPendingStore.js'
-import { mathDrawFailure } from '../src/utils/mathDrawCheck.js'
+import { mathDrawFailure, repairGreatestIntegerBracketsInMath } from '../src/utils/mathDrawCheck.js'
 import { prepareTextForMathTextDisplay } from '../src/utils/prepareMathForRender.js'
 import { restoreLabelledFigureOptions } from '../src/utils/labelledFigureOptions.js'
 import { extractMathpixImageUrls, splitMathpixMediaSegments } from '../src/utils/mathpixMedia.js'
@@ -767,6 +770,128 @@ test('a stem that opens with "List I describes…" keeps its words, its figure, 
   assert.equal(b.listI.length, 4)
   assert.equal(b.listII[4].text, '$6 k J$')
   assert.match(b.outro, /^\[Given: Atomic number[\s\S]*\n\nMatch each process/)
+})
+
+test('scrambled cards realign to integer vs match vs MCQ slots', () => {
+  const admin = {
+    confirmedAt: Date.now(),
+    version: 1,
+    totalQuestions: 3,
+    subjectOrder: ['physics'],
+    numbering: 'restart',
+    samePattern: true,
+    pattern: {
+      rows: [
+        { from: 1, to: 1, type: 'multiple_correct', options: 4 },
+        { from: 2, to: 2, type: 'integer', options: 0 },
+        { from: 3, to: 3, type: 'matrix_match', options: 4, listI: 4, listII: 5 },
+      ],
+      passages: '',
+    },
+  }
+  const matchCard = {
+    text: 'Match each entry in List-I with List-II.\nList-I\n(P) one\n(Q) two\n(R) three\n(S) four\nList-II\n(1) a\n(2) b\n(3) c\n(4) d\n(5) e',
+    options: ['P→1, Q→2, R→3, S→4', 'P→2, Q→1, R→4, S→3', 'P→1, Q→3, R→2, S→5', 'P→5, Q→4, R→1, S→2'],
+  }
+  const integerCard = {
+    text: 'The nearest integer to the value of the integral is ______.',
+    options: ['A leftover', 'B leftover', 'C leftover', 'D leftover'],
+  }
+  const mcqCard = {
+    text: 'Which of the following statements is correct about the motion?',
+    options: ['Velocity is constant', 'Acceleration is zero', 'Momentum is conserved', 'Energy is lost'],
+  }
+  // Wrong order: match, mcq, integer — slots want MCQ, integer, match
+  const aligned = alignQuestionsToAdminFactSlots([matchCard, mcqCard, integerCard], admin, '')
+  assert.equal(aligned[0].questionType, 'multiple_correct')
+  assert.match(String(aligned[0].text), /Which of the following/)
+  assert.equal(aligned[0].options.length, 4)
+  assert.equal(aligned[1].questionType, 'integer')
+  assert.match(String(aligned[1].text), /nearest integer/)
+  assert.deepEqual(aligned[1].options, [])
+  assert.equal(aligned[2].questionType, 'matrix_match')
+  assert.match(String(aligned[2].text), /List-I/)
+  assert.ok(contentAffinityForFactType(matchCard, 'matrix_match') > contentAffinityForFactType(mcqCard, 'matrix_match'))
+})
+
+test('align keeps match cards inside their subject block (no chem→math steal)', () => {
+  const mathMatch = {
+    text: 'List-I has intervals. List-II has values. Match List-I with List-II.',
+    options: ['P → 1', 'Q → 2', 'R → 3', 'S → 4'],
+    subject: 'mathematics',
+    questionType: 'matrix_match',
+  }
+  const chemMatch = {
+    text: 'Match the reactions in List-I with the products in List-II.',
+    options: ['P → 1; Q → 2', 'P → 2; Q → 1', 'P → 3; Q → 4', 'P → 4; Q → 3'],
+    subject: 'chemistry',
+    questionType: 'matrix_match',
+  }
+  const mathMcq = {
+    text: 'Which of the following is true for the set S?',
+    options: ['A', 'B', 'C', 'D'],
+    subject: 'mathematics',
+    questionType: 'multiple_correct',
+  }
+  const chemMcq = {
+    text: 'Which statement about phenol is correct?',
+    options: ['A', 'B', 'C', 'D'],
+    subject: 'chemistry',
+    questionType: 'multiple_correct',
+  }
+  const admin = {
+    version: 1,
+    totalQuestions: 4,
+    subjectOrder: ['mathematics', 'chemistry'],
+    numbering: 'restart',
+    samePattern: true,
+    pattern: {
+      rows: [
+        { from: 1, to: 1, type: 'multiple_correct', options: 4 },
+        { from: 2, to: 2, type: 'matrix_match', options: 4, listI: 4, listII: 4 },
+      ],
+      passages: '',
+    },
+    confirmedAt: Date.now(),
+    confirmedBy: 'admin',
+  }
+  // Scrambled within types but subjects tagged: chem match must not land in math slot.
+  const aligned = alignQuestionsToAdminFactSlots(
+    [chemMatch, mathMcq, mathMatch, chemMcq],
+    admin,
+    '',
+  )
+  assert.equal(aligned[0].subject, 'mathematics')
+  assert.match(String(aligned[0].text), /set S/)
+  assert.equal(aligned[1].subject, 'mathematics')
+  assert.match(String(aligned[1].text), /intervals/)
+  assert.equal(aligned[2].subject, 'chemistry')
+  assert.match(String(aligned[2].text), /phenol/)
+  assert.equal(aligned[3].subject, 'chemistry')
+  assert.match(String(aligned[3].text), /reactions/)
+})
+
+test('shared-paragraph MCQ siblings with different choices are not structure duplicates', () => {
+  const shared =
+    'A particle moves in the xy plane under the influence of a force. The potential energy is given by U(x,y). Consider the following statements about the motion of the particle.'
+  const q1 = {
+    text: `${shared} Which option is correct?`,
+    options: ['Force is conservative', 'Work is path dependent', 'Energy is not conserved', 'Momentum is zero'],
+  }
+  const q2 = {
+    text: `${shared} Which option is correct for the next case?`,
+    options: ['Trajectory is circle', 'Speed is constant', 'Acceleration is radial', 'Potential is flat'],
+  }
+  const damage = officialPyqStructureDamage([q1, q2], '')
+  assert.equal(damage.size, 0, [...damage.values()].join(' | '))
+})
+
+test('greatest-integer [4x] inside inline math draws after repair (JEE Adv 2023 P2 Q6 style)', () => {
+  const stem =
+    'Let $f : (0, 1) \\to \\mathbb{R}$ be defined as $f(x)=[4x](x - \\frac{1}{4})^2 (x - \\frac{1}{2})$, where [x] denotes the greatest integer function.'
+  const fixed = repairGreatestIntegerBracketsInMath(stem)
+  assert.match(fixed, /\\lfloor 4x \\rfloor/)
+  assert.equal(mathDrawFailure(fixed), '')
 })
 
 console.log(`official-pyq admin facts: ${passed} tests passed`)

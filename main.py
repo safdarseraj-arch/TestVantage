@@ -1753,3 +1753,12 @@ async def official_pyq_replica_set(body: OfficialPyqReplicaSetRequest) -> dict[s
         ],
     }
 
+@app.post("/api/upload/classify", tags=["Upload Pipeline"])
+async def upload_classify_pdf(file: UploadFile = File(...)) -> dict[str, Any]:
+    """Fast PyMuPDF pre-OCR classification (question / solutions / institute_combined / book / Hindi-only)."""
+    from upload_classify import classify_pdf_bytes
+
+    data = await file.read()
+    if not data:
+        raise HTTPException(status_code=400, detail="Empty file.")
+    return classify_pdf_bytes(data, filename=file.filename or "")

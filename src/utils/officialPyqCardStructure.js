@@ -97,7 +97,11 @@ function duplicateOf(questions, labelled) {
     // Shared paragraph stems (JA Advanced pairs) reuse the same opening with different choices —
     // that is not a duplicate even when the scan only prints the paragraph once.
     const optOverlap = a.length && b.length ? b.filter((o) => a.includes(o)).length : 0
-    const distinctMcq = a.length >= 2 && b.length >= 2 && optOverlap < Math.min(2, a.length, b.length)
+    const fullA = openingKey(first?.text, 600)
+    const fullB = openingKey(q?.text, 600)
+    const exactSameFullStem = Boolean(fullA && fullA === fullB)
+    const distinctMcq =
+      !exactSameFullStem && a.length >= 2 && b.length >= 2 && optOverlap < Math.min(2, a.length, b.length)
     // Only short Match/List template lines may repeat across subjects / far slots.
     // Real stems reprinted under another subject (institute booklet) stay duplicates.
     const templateOpening = /matchthe(?:entries|lists|following)|colum[ni]|list[-–]?i(?!i)/i.test(key)

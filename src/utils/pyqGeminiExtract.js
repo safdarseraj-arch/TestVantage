@@ -31,10 +31,7 @@ import {
   flattenPaperQuestionMap,
   parsePyqPaperContent,
 } from './pyqPaperParse.js'
-import { stampSubjectsFromPaper } from './parsePaperSectionMap.js'
-import { stampSubjectsFromPaper } from './parsePaperSectionMap.js'
-import { stampSubjectsFromPaper } from './parsePaperSectionMap.js'
-import { stampSubjectsFromPaper } from './parsePaperSectionMap.js'
+import { parsePaperSectionMap, stampSubjectsFromPaper } from './parsePaperSectionMap.js'
 import {
   geminiPyqJobIsReady,
   normalizePyqExamId,
@@ -70,7 +67,6 @@ import { parseQuestionText } from './parseQuestionText.js'
 import { hasMathpixMedia } from './mathpixMedia.js'
 import { diagnoseLocalUploadSplit } from './uploadLocalFirstPipeline.js'
 import { getQuestionType } from '../data/questionTypes.js'
-import { parsePaperSectionMap } from './parsePaperSectionMap.js'
 import {
   applyPrintedAnswerKey,
   formatStoredPrintedAnswerKey,
@@ -601,8 +597,40 @@ function pyqStemDedupeKey(text) {
  * reprints (OCR latex drift); same-subject near-twins need a longer agreement
  * so legitimate siblings are not wiped down to ~37.
  */
-function pyqStemKeysMatch(a, b, subA = '', subB = '') {
+function pyqCardMediaFingerprint(q) {
+  const s = String(q?.text ?? q?.stem ?? '')
+  const urls = []
+  for (const m of s.matchAll(/\\includegraphics(?:\[[^\]]*\])?\{([^}]+)\}|!\[[^\]]*\]\(([^)\s]+)\)/gi)) {
+    const u = String(m[1] || m[2] || '').trim()
+    if (u) urls.push(u)
+  }
+  return urls.join('|')
+}
+
+function pyqCardOptionsFingerprint(q) {
+  const opts = Array.isArray(q?.options) ? q.options.map((o) => String(o ?? '').replace(/\s+/g, ' ').trim().toLowerCase()).filter(Boolean) : []
+  return opts.length >= 2 ? opts.join(' || ') : ''
+}
+
+function pyqCardsDifferByMediaOrOptions(qA, qB, subA = '', subB = '') {
+  if (!qA || !qB) return false
+  const mA = pyqCardMediaFingerprint(qA)
+  const mB = pyqCardMediaFingerprint(qB)
+  if (mA && mB && mA !== mB) return true
+  const sa = String(subA || '').trim().toLowerCase()
+  const sb = String(subB || '').trim().toLowerCase()
+  const sameOrUnknown = !sa || !sb || sa === sb
+  if (sameOrUnknown) {
+    const oA = pyqCardOptionsFingerprint(qA)
+    const oB = pyqCardOptionsFingerprint(qB)
+    if (oA && oB && oA !== oB) return true
+  }
+  return false
+}
+
+function pyqStemKeysMatch(a, b, subA = '', subB = '', qA = null, qB = null) {
   if (!a || !b) return false
+  if (pyqCardsDifferByMediaOrOptions(qA, qB, subA, subB)) return false
   if (a === b) return a.length >= 20
   if (a.length < 28 || b.length < 28) return false
   // Short Match/List template openings may legitimately repeat — only exact key collapses those.
@@ -621,10 +649,10 @@ function pyqStemKeysMatch(a, b, subA = '', subB = '') {
   return a.slice(0, n) === b.slice(0, n)
 }
 
-function pyqStemAlreadySeen(seen, key, subject = '') {
+function pyqStemAlreadySeen(seen, key, subject = '', q = null) {
   if (!key || key.length < 20) return false
   for (const prev of seen) {
-    if (pyqStemKeysMatch(prev.key, key, prev.subject, subject)) return true
+    if (pyqStemKeysMatch(prev.key, key, prev.subject, subject, prev.q, q)) return true
   }
   return false
 }
@@ -637,6 +665,7 @@ function pyqStemAlreadySeen(seen, key, subject = '') {
 export function officialPyqQuestionsHaveCrossSubjectReprints(questions) {
   const list = Array.isArray(questions) ? questions : []
   const rows = list.map((q) => ({
+    q,
     key: pyqStemDedupeKey(String(q?.text ?? q?.stem ?? '')),
     subject: pyqTrimSubjectHint(q),
   }))
@@ -646,7 +675,8 @@ export function officialPyqQuestionsHaveCrossSubjectReprints(questions) {
     if (a.key.length < 20) continue
     for (let j = i + 1; j < rows.length; j += 1) {
       const b = rows[j]
-      if (pyqStemKeysMatch(a.key, b.key, a.subject, b.subject)) {
+      const cross = (a.subject && b.subject && a.subject !== b.subject) || j - i >= 8
+      if (cross && pyqStemKeysMatch(a.key, b.key, a.subject, b.subject, a.q, b.q)) {
         reprints += 1
         break
       }
@@ -692,7 +722,7 @@ export function trimOverCountPyqQuestions(questions, expected) {
   const hasDupStems = stemKeys.some(
     (key, i) =>
       key.length >= 20 &&
-      stemKeys.some((other, j) => i !== j && pyqStemKeysMatch(key, other, subjects[i], subjects[j])),
+      stemKeys.some((other, j) => i !== j && pyqStemKeysMatch(key, other, subjects[i], subjects[j], list[i], list[j])),
   )
   // Institute booklets often land exactly at 51 with reprinted Physics/Chem stems.
   // Still collapse duplicates even when the count already matches the target.
@@ -720,8 +750,8 @@ export function trimOverCountPyqQuestions(questions, expected) {
   for (const row of scored) {
     if (keep.length >= target) break
     if (row.score < 0) continue
-    if (pyqStemAlreadySeen(seen, row.key, row.subject)) continue
-    if (row.key.length >= 20) seen.push({ key: row.key, subject: row.subject })
+    if (pyqStemAlreadySeen(seen, row.key, row.subject, row.q)) continue
+    if (row.key.length >= 20) seen.push({ key: row.key, subject: row.subject, q: row.q })
     keep.push(row.i)
   }
   // Fill remaining with next-best unique cards (still skip Sol. when possible).
@@ -1637,7 +1667,8 @@ export function fillMissingPyqMcqOptions(q, sourceText = '') {
     try {
       const src = String(sourceText)
       const body = ocrQuestionBodyForCard(stem, src) || ''
-      const pools = [body, src].filter((t) => t && t.length >= 24)
+      const singleQuestionSrc = src.length <= 2400 && (src.match(/(?:^|\n)[ \t]*(?:\\item\s*\[\s*Q|Q\s*\.?\s*\d{1,3}\b|\(\s*Q\s*\)\s*\d{1,3}\b)/gi) || []).length <= 1
+      const pools = (body ? [body] : singleQuestionSrc ? [src] : []).filter((t) => t && t.length >= 24)
       for (const pool of pools) {
         if (filled() >= 4 && !hasDup()) break
         const labeledBody = recoverLabeledOptionsFromStem(pool)
@@ -1677,7 +1708,9 @@ function finalizeExtractedPyqQuestions(questions, text, paperMeta, exam) {
   })
   next = next.map((q) => fillMissingPyqMcqOptions(repairGeminiPyqBankItem(q), text))
   // OCR often repeats the same printed number; force 1..N so Missing-Q is empty when count matches.
-  return assignUniqueOfficialPyqNumbers(next)
+  const numbered = assignUniqueOfficialPyqNumbers(next)
+  const sectionMap = parsePaperSectionMap(text)
+  return stampSubjectsFromPaper(numbered, text, sectionMap)
 }
 
 function dataUrlToPngFile(dataUrl, name) {

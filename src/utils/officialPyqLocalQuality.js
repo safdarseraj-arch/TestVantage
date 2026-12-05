@@ -53,7 +53,7 @@ import { solutionIsOnlyPrintedKeyLine, stripAnswerBoxTables } from './printedAns
 import { prepareTextForMathTextDisplay, wrapBareLatexOutsideDollars } from './prepareMathForRender.js'
 import { mathDrawFailure, repairGreatestIntegerBracketsInMath } from './mathDrawCheck.js'
 import { reExtractOfficialPyqPendingPaperLocal } from './officialPyqLocalReparse.js'
-import { fillMissingPyqMcqOptions, trimOverCountPyqQuestions } from './pyqGeminiExtract.js'
+import { fillMissingPyqMcqOptions, officialPyqQuestionsHaveCrossSubjectReprints, trimOverCountPyqQuestions } from './pyqGeminiExtract.js'
 import { numericalAlternativesOf } from './answerAlternatives.js'
 import { buildPaperFacts } from './officialPyqPaperFacts.js'
 import { ocrIsHindiOnly, stripHindiOcr } from './stripHindiOcr.js'
@@ -1842,9 +1842,11 @@ export function repairOfficialPyqUntilQuality(paper) {
     getOfficialPyqPendingOcrText(paper?.id) || paper?.preparedText || '',
   )
   let stored = Array.isArray(paper?.questions) ? paper.questions : []
-  // Confirmed facts count wins: drop leftover orphan cards (51→52) before align/stamp.
+  // Confirmed admin facts (or rebuilt institute booklet) cap card count; unconfirmed scan facts
+  // must not blindly slice split or admin-edited cards before count-repair runs.
   const factCap = (() => {
     try {
+      if (!paper?.adminFacts?.confirmedAt && !paper?.instituteSolutions?.rebuiltFromOcr) return 0
       const facts = factsForPaper(paper)
       const n = Number(facts?.expectedQuestionCount) || 0
       return n >= 8 ? n : 0
@@ -1853,7 +1855,7 @@ export function repairOfficialPyqUntilQuality(paper) {
     }
   })()
   // Always collapse reprint stems — even when the count already equals facts (fake 51).
-  if (factCap) {
+  if (factCap && !stored.some((q) => q?.adminEdited)) {
     const filled = stored.filter((q) => q && !isOfficialPyqPlaceholder(q))
     let trimmed = trimOverCountPyqQuestions(filled, factCap)
     if (trimmed.length > factCap) trimmed = trimmed.slice(0, factCap)
@@ -1867,9 +1869,11 @@ export function repairOfficialPyqUntilQuality(paper) {
     stored = trimmed
   }
   /** Align scrambled bodies to fact slots, then stamp subject/type/passage (clears integer options). */
-  const withFacts = assignUniqueOfficialPyqNumbers(
-    alignQuestionsToAdminFactSlots(stored, paper?.adminFacts, ocr),
-  )
+  const aligned = alignQuestionsToAdminFactSlots(stored, paper?.adminFacts, ocr)
+  const withFacts =
+    paper?.adminFacts?.confirmedAt
+      ? assignUniqueOfficialPyqNumbers(aligned)
+      : aligned
   const questions = withFacts.map((q) => ({ ...q }))
   /** @type {Array<object | null>} */
   const shown = questions.map(() => null)
@@ -1879,9 +1883,9 @@ export function repairOfficialPyqUntilQuality(paper) {
     withFacts.some(
       (q, i) =>
         String(q?.passageText ?? '') !== String(stored[i]?.passageText ?? '') ||
-        Number(q?.printedNumber) !== Number(stored[i]?.printedNumber) ||
-        Number(q?.questionNumber) !== Number(stored[i]?.questionNumber) ||
-        Number(q?.pyqSlot) !== Number(stored[i]?.pyqSlot),
+        (Number(q?.printedNumber) || 0) !== (Number(stored[i]?.printedNumber) || 0) ||
+        (Number(q?.questionNumber) || 0) !== (Number(stored[i]?.questionNumber) || 0) ||
+        (Number(q?.pyqSlot) || 0) !== (Number(stored[i]?.pyqSlot) || 0),
     )
 
   function prepare(index) {
@@ -2051,7 +2055,10 @@ export function repairOfficialPyqUntilQuality(paper) {
     /* learning optional */
   }
   // Card heals can restore duplicate OCR labels — re-apply unique 1..N slots before save.
-  const numbered = assignUniqueOfficialPyqNumbers(questions)
+  const hasDupSlots =
+    questions.length > 1 &&
+    new Set(questions.map((q) => Number(q?.pyqSlot ?? q?.questionNumber) || 0)).size < questions.length
+  const numbered = questionsChanged || hasDupSlots ? assignUniqueOfficialPyqNumbers(questions) : questions
   if (
     numbered.some(
       (q, i) =>
@@ -2132,16 +2139,28 @@ export function persistOfficialPyqQualityRun(paper) {
       const storedNow = (Array.isArray(full?.questions) ? full.questions : []).filter(
         (q) => q && !isOfficialPyqPlaceholder(q),
       )
-      // Gemini page rescue over-count OR institute reprints padded to facts (fake 51):
-      // collapse duplicate stems first. Prefer honest unique + missing slots over reprints.
-      if (status === 'pending_review' && storedNow.length >= requireCount) {
+      const hasAdminEdit = storedNow.some((q) => Boolean(q?.adminEdited))
+      const hasCrossReprints = officialPyqQuestionsHaveCrossSubjectReprints(storedNow)
+      const confirmedFacts = Boolean(full?.adminFacts?.confirmedAt)
+      // 1. Try clean OCR re-split first (merges a split question back into the exact count).
+      if (!hasCrossReprints && reExtractOfficialPyqPendingPaperLocal(full, { requireCount })?.ok) {
+        rebuilt = true
+        full = getOfficialPyqPendingPaper(paper.id) || full
+        ocr = getOfficialPyqPendingOcrText(paper.id) || String(full?.preparedText ?? '') || ocr
+      }
+      // 2. Otherwise collapse Gemini page-rescue over-count (> target+2), confirmed facts cap,
+      //    or cross-subject institute reprints (fake 51). Never drop an admin-edited card.
+      const shouldTrim =
+        !rebuilt &&
+        !hasAdminEdit &&
+        status === 'pending_review' &&
+        storedNow.length >= requireCount &&
+        (hasCrossReprints || storedNow.length > requireCount + 2 || confirmedFacts)
+      if (shouldTrim) {
         let trimmed = trimOverCountPyqQuestions(storedNow, requireCount)
-        if (trimmed.length > requireCount) trimmed = trimmed.slice(0, requireCount)
-        const collapsed =
-          trimmed.length < storedNow.length ||
-          trimmed.length < requireCount ||
-          trimmed.length === requireCount
-        if (collapsed && (trimmed.length < storedNow.length || trimmed.length <= requireCount)) {
+        if (confirmedFacts && trimmed.length > requireCount) trimmed = trimmed.slice(0, requireCount)
+        const collapsed = trimmed.length < storedNow.length || trimmed.length <= requireCount
+        if (collapsed && (trimmed.length < storedNow.length || confirmedFacts)) {
           if (trimmed.length < requireCount) {
             trimmed = reserveOfficialPyqMissingSlots(
               assignUniqueOfficialPyqNumbers(trimmed),
@@ -2161,11 +2180,6 @@ export function persistOfficialPyqQualityRun(paper) {
             }
           }
         }
-      }
-      if (!rebuilt && reExtractOfficialPyqPendingPaperLocal(full, { requireCount })?.ok) {
-        rebuilt = true
-        full = getOfficialPyqPendingPaper(paper.id) || full
-        ocr = getOfficialPyqPendingOcrText(paper.id) || String(full?.preparedText ?? '') || ocr
       }
     } catch {
       /* keep the stored cards; the count line still blocks approval */

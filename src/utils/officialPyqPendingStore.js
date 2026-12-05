@@ -128,6 +128,7 @@ export function bookPaperFields(paper) {
     bookName: text(paper.bookName) || undefined,
     bookChapter: text(paper.bookChapter) || undefined,
     bookExercise: text(paper.bookExercise) || undefined,
+    bookExerciseKey: text(paper.bookExerciseKey) || undefined,
     bookPartKind: paper.bookPartKind === 'examples' ? 'examples' : 'exercise',
     bookPageStart: page(paper.bookPageStart),
     bookPageEnd: page(paper.bookPageEnd),

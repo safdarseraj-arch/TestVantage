@@ -3461,8 +3461,9 @@ export function finalizeOfficialPyqHealCards(extended, ctx, opts = {}) {
     ? assignUniqueOfficialPyqNumbers(picked || final)
     : applyUploadQualityGuards(picked || final, ctx.source)
   const healed = keepMatrixGridCards(ctx.gridCards, guarded)
-  if (!ctx.reserved.length) return healed
-  return mergeReservedOfficialPyqSlots(ctx.reserved, healed)
+  const merged = !ctx.reserved.length ? healed : mergeReservedOfficialPyqSlots(ctx.reserved, healed)
+  const sectionMap = parsePaperSectionMap(ctx.source)
+  return stampSubjectsFromPaper(merged, ctx.source, sectionMap)
 }
 
 export function healOfficialPyqPaperQuestions(paper, opts = {}) {

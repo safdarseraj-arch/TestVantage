@@ -1154,7 +1154,7 @@ test('2017 "[A] text" choices keep one letter, and the three-column match tables
   }
   assert.match(tableOf(qs[12].passageText).rows[0][0], /\$\\vec\{v\}=2 \\frac\{E_\{0\}\}\{B_\{0\}\}/, 'Column 1 math keeps its dollars')
   assert.equal(tableOf(qs[12].passageText).intro.length, 1, 'the spanning lead-in row stays above the header')
-  assert.ok(tableOf(qs[15].passageText).rows.every((cells) => /!\[\]\(https:\/\/cdn\.mathpix\.com/.test(cells[2])), 'P-V pictures stay in column 3')
+  assert.ok(tableOf(qs[15].passageText).rows.every((cells) => /(?:!\[\]\(|\\includegraphics\{)https:\/\/cdn\.mathpix\.com/.test(cells[2])), 'P-V pictures stay in column 3')
 
   const split = matchColumnTableLayout(String.raw`\hline
 \multicolumn{2}{|c|}{\textbf{Column 1}} & \multicolumn{2}{c|}{\textbf{Column 2}} & \multicolumn{2}{c|}{\textbf{Column 3}} \\

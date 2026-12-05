@@ -178,6 +178,7 @@ export async function importBookRange(args) {
           bookName: book.name,
           bookChapter: part.chapter,
           bookExercise: part.title,
+          bookExerciseKey: bookExerciseKey(String(part.title || '').replace(/\s*\(continued\b.*$/i, '')),
           bookPartKind: part.kind,
           bookNoOptions: part.kind === 'examples' || !/\(\s*[A-Da-d]\s*\)/.test(part.text.split(/\\section\*\{(?:ANSWER KEY|HINTS)/)[0]),
           bookPageStart: range.start,
@@ -256,6 +257,22 @@ export async function importBookRange(args) {
       if (!cards.length) continue
       p.answered = cards.filter(hasCardAnswer).length
       p.solved = cards.filter((q) => String(q.solution || '').trim()).length
+    }
+  }
+
+  // Same Quality check + Auto-fix spine as Official PYQ and Any paper.
+  if (ids.length) {
+    try {
+      const { persistOfficialPyqQualityRun } = await import('./officialPyqLocalQuality.js')
+      const { getOfficialPyqPendingPaper } = await import('./officialPyqPendingStore.js')
+      for (const pid of ids) {
+        const fresh = getOfficialPyqPendingPaper(/** @type {string} */ (pid))
+        if (fresh && String(fresh.status || '') === 'pending_review') {
+          persistOfficialPyqQualityRun(fresh)
+        }
+      }
+    } catch {
+      /* quality runs again from the Pending list if needed */
     }
   }
 

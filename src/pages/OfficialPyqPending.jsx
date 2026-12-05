@@ -1010,7 +1010,7 @@ export default function OfficialPyqPending({ kind = 'official', embedded = false
   }
 
   function onUploadFile(ev) {
-    const picked = [...(ev.target.files || [])].filter(Boolean).slice(0, 3)
+    const picked = [...(ev.target.files || [])].filter(Boolean).slice(0, 6)
     ev.target.value = ''
     if (!picked.length) return
     const file = picked[0]
@@ -1030,11 +1030,40 @@ export default function OfficialPyqPending({ kind = 'official', embedded = false
     const def = defaultUploadExpectedQuestionCount(exam, session)
     setError('')
     setMessage('')
+    const token = Date.now()
     setPendingUpload({
+      token,
       files: picked,
       expectedCount: def > 0 ? def : '',
       named,
+      planNote: '',
+      hasHindiOnly: false,
+      serverHints: [],
     })
+    import('../utils/uploadPipelineManifest.js')
+      .then(async ({ buildOfficialPyqUploadManifest, classifyPdfWithServer, describeUploadManifestPlan }) => {
+        const quick = buildOfficialPyqUploadManifest(picked)
+        const quickNote = describeUploadManifestPlan(quick)
+        if (quickNote) {
+          setPendingUpload((cur) => (cur && cur.token === token ? { ...cur, planNote: quickNote } : cur))
+        }
+        const hints = await Promise.all(picked.map((f) => classifyPdfWithServer(f)))
+        const refined = buildOfficialPyqUploadManifest(picked, [], hints)
+        const refinedNote = describeUploadManifestPlan(refined)
+        setPendingUpload((cur) =>
+          cur && cur.token === token
+            ? {
+                ...cur,
+                serverHints: hints,
+                planNote: refinedNote || cur.planNote,
+                hasHindiOnly: Boolean(refined.hasHindiOnly),
+              }
+            : cur,
+        )
+      })
+      .catch(() => {
+        /* pre-classify is optional */
+      })
   }
 
   function cancelPendingUpload() {
@@ -1051,7 +1080,7 @@ export default function OfficialPyqPending({ kind = 'official', embedded = false
     }
     const picked = pending.files
     const named = pending.named
-    const file = picked[0]
+    let file = picked[0]
     setPendingUpload(null)
     const uploadCtl = new AbortController()
     uploadAbortRef.current = uploadCtl
@@ -1088,6 +1117,7 @@ export default function OfficialPyqPending({ kind = 'official', embedded = false
             sourceUrl: '',
             sourceLabel: '',
             paperLabel: named,
+            uploadServerHints: pending.serverHints,
             ...countMeta,
           }
         : {
@@ -1099,9 +1129,10 @@ export default function OfficialPyqPending({ kind = 'official', embedded = false
             sourceUrl,
             sourceLabel,
             paperLabel: mainLabel,
+            uploadServerHints: pending.serverHints,
             ...countMeta,
           }
-      const { paper, summary, cloudNote } = await importFilesToPending(picked, uploadMeta, {
+      const { paper, summary, cloudNote, manifest } = await importFilesToPending(picked, uploadMeta, {
         signal: uploadCtl.signal,
         onProgress: (pct, label) => {
           if (uploadStalledRef.current) return
@@ -1111,6 +1142,7 @@ export default function OfficialPyqPending({ kind = 'official', embedded = false
           setProgressBeat((n) => n + 1)
         },
       })
+      file = picked[manifest?.primaryFileIndex ?? 0] || file
       if (paper?.id && /\.(pdf|png|jpe?g|webp)$/i.test(String(file.name || ''))) {
         // Auto-fix compares with this file, so it must be stored before the paper opens.
         setProgressLabel('Storing the original paper for Compare…')
@@ -1433,7 +1465,9 @@ export default function OfficialPyqPending({ kind = 'official', embedded = false
 
   /** Answers and / or solutions printed in a separate file (answer-key PDF or solutions booklet). */
   async function onAnswerFile(ev) {
-    const files = [...(ev.target.files || [])].filter(Boolean).slice(0, 3)
+    const rawFiles = [...(ev.target.files || [])].filter(Boolean).slice(0, 3)
+    const { orderFilesBySubjectPart } = await import('../utils/uploadPipelineManifest.js')
+    const files = orderFilesBySubjectPart(rawFiles)
     ev.target.value = ''
     if (!files.length || !selected || answerFileBusy) return
     const paperId = selected.id
@@ -1443,7 +1477,7 @@ export default function OfficialPyqPending({ kind = 'official', embedded = false
     setAnswerFilePct(2)
     try {
       const { applyAnswerFileToOfficialPyqPaper, readAnswerFileText } = await import('../utils/officialPyqAnswerFile.js')
-      const { combinePyqPreparedOcrText } = await import('../utils/pyqGeminiExtract.js')
+      const { joinOrderedOcrParts } = await import('../utils/uploadPipelineManifest.js')
       /** @type {string[]} */
       const parts = []
       for (let i = 0; i < files.length; i += 1) {
@@ -1453,7 +1487,7 @@ export default function OfficialPyqPending({ kind = 'official', embedded = false
         })
         if (text) parts.push(String(text))
       }
-      const text = combinePyqPreparedOcrText(...parts)
+      const text = joinOrderedOcrParts(...parts)
       const fileName = files.length === 1 ? files[0].name : files.map((f) => f.name).join(' + ')
       const result = applyAnswerFileToOfficialPyqPaper(paperId, text, { fileName })
       if (!result.ok) {
@@ -2045,6 +2079,12 @@ export default function OfficialPyqPending({ kind = 'official', embedded = false
               File{pendingUpload.files.length > 1 ? 's' : ''}:{' '}
               {pendingUpload.files.map((f) => f.name).join(' + ')}
             </p>
+            {pendingUpload.planNote ? <p className="form-hint">{pendingUpload.planNote}</p> : null}
+            {pendingUpload.hasHindiOnly ? (
+              <p className="form-hint" role="alert">
+                Warning: one of these PDFs looks Hindi-only. Upload the English (or English + Hindi) PDF instead.
+              </p>
+            ) : null}
             <label>
               Total questions on the paper
               <input
@@ -2082,8 +2122,8 @@ export default function OfficialPyqPending({ kind = 'official', embedded = false
               {busy
                 ? progressLabel || 'Working…'
                 : otherMode
-                  ? 'Upload paper PDF / Word / JSON / CSV'
-                  : 'Upload official PDF / Word / JSON / CSV (1–3 files)'}
+                  ? 'Upload paper + solutions PDF / Word / JSON / CSV (1–6 files)'
+                  : 'Upload official PDF + solutions / 3 subject PDFs (1–6 files)'}
               <input
                 type="file"
                 accept=".pdf,.doc,.docx,.json,.csv,application/pdf,application/json,text/csv,image/*"

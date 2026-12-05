@@ -244,7 +244,7 @@ export function applyInstituteSolutionsToOfficialPyqPaper(paperId, text, opts) {
   if (!institute) return { ok: false, error: 'Type the institute name first (for example Allen or Resonance).' }
   const paper = getOfficialPyqPendingPaper(paperId)
   if (!paper) return { ok: false, error: 'Paper not found.' }
-  if (isOtherPaper(paper)) return { ok: false, error: 'Institute solutions are for PYQ papers.' }
+  if (isOtherPaper(paper)) return { ok: false, error: 'Institute solutions are for Official PYQ papers.' }
   if (paper.status === 'published') {
     return { ok: false, error: 'This paper is published. Press Unpublish first, then add the institute solutions.' }
   }
@@ -1257,12 +1257,15 @@ export async function addInstituteSolutionsToOfficialPyqPaper(paperId, fileOrFil
   if (paper.status === 'published' || paper.status === 'rejected' || isOtherPaper(paper)) {
     return applyInstituteSolutionsToOfficialPyqPaper(paperId, '', { institute: name })
   }
-  const files = (Array.isArray(fileOrFiles) || typeof fileOrFiles?.length === 'number'
-    ? [...fileOrFiles]
-    : [fileOrFiles]
+  const { orderFilesBySubjectPart } = await import('./uploadPipelineManifest.js')
+  const files = orderFilesBySubjectPart(
+    (Array.isArray(fileOrFiles) || typeof fileOrFiles?.length === 'number'
+      ? [...fileOrFiles]
+      : [fileOrFiles]
+    )
+      .filter(Boolean)
+      .slice(0, 3),
   )
-    .filter(Boolean)
-    .slice(0, 3)
   if (!files.length) return { ok: false, error: 'Choose a solutions PDF (or up to 3 subject-wise parts).' }
   const file = files[0]
   const stored = await storeInstitutePdf(paperId, file, name)
@@ -1290,8 +1293,8 @@ export async function addInstituteSolutionsToOfficialPyqPaper(paperId, fileOrFil
       }
     }
   }
-  const { combinePyqPreparedOcrText } = await import('./pyqGeminiExtract.js')
-  const text = combinePyqPreparedOcrText(...texts)
+  const { joinOrderedOcrParts } = await import('./uploadPipelineManifest.js')
+  const text = joinOrderedOcrParts(...texts)
   const read = mergedRead?.entries?.size
     ? mergedRead
     : readInstituteSolutions(text, { institute: name })

@@ -21,7 +21,7 @@ import {
 import { ocrIsHindiOnly } from './stripHindiOcr.js'
 
 /** Max PDFs for one paper or one 3-part subject-wise solutions set. */
-export const OFFICIAL_PYQ_MULTI_UPLOAD_MAX = 3
+export const OFFICIAL_PYQ_MULTI_UPLOAD_MAX = 6
 
 function isSupportedOfficialPyqUpload(file) {
   const name = String(file?.name || '').toLowerCase()
@@ -107,7 +107,13 @@ export async function importFilesToPending(files, meta, io = {}) {
       expectedQuestionCount: meta.expectedQuestionCount,
       uploadConfirmedExpected: meta.uploadConfirmedExpected,
     })
-    return finalizePendingImport(pendingPaperFromExtract(extracted, meta, file.name), meta)
+    const { buildOfficialPyqUploadManifest } = await import('./uploadPipelineManifest.js')
+    const uploadManifest = buildOfficialPyqUploadManifest([file], [extracted], meta.uploadServerHints || [])
+    const finalized = await finalizePendingImport(
+      pendingPaperFromExtract(extracted, meta, file.name),
+      { ...meta, uploadManifest },
+    )
+    return { ...finalized, manifest: uploadManifest }
   }
 
   const { other, label } = pendingPaperLabel(meta)
@@ -144,19 +150,18 @@ export async function importFilesToPending(files, meta, io = {}) {
     )
     extracts.push(extracted)
   }
-  const combined = {
-    ...extracts[0],
-    visionText: combinePyqPreparedOcrText(...extracts.map((e) => e?.visionText)),
-    pdfText: combinePyqPreparedOcrText(...extracts.map((e) => e?.pdfText || e?.localOcrText)),
-    localOcrText: combinePyqPreparedOcrText(...extracts.map((e) => e?.localOcrText || e?.pdfText)),
-    text: combinePyqPreparedOcrText(...extracts.map((e) => e?.text || e?.visionText || e?.pdfText)),
-    cloudNote: extracts
-      .map((e) => String(e?.cloudNote || '').trim())
-      .filter(Boolean)
-      .join(' '),
-  }
+  const {
+    buildOfficialPyqUploadManifest,
+    mergeExtractsForUpload,
+  } = await import('./uploadPipelineManifest.js')
+  const draftManifest = buildOfficialPyqUploadManifest(list, extracts, meta.uploadServerHints || [])
+  const { extract: combined, manifest: uploadManifest } = mergeExtractsForUpload(extracts, draftManifest)
   const names = list.map((f) => f.name).join(' + ')
-  return finalizePendingImport(pendingPaperFromExtract(combined, meta, names), meta)
+  const finalized = await finalizePendingImport(
+    pendingPaperFromExtract(combined, meta, names),
+    { ...meta, uploadManifest },
+  )
+  return { ...finalized, manifest: uploadManifest }
 }
 
 /**
@@ -201,6 +206,34 @@ async function finalizePendingImport(result, meta) {
     }
   } catch {
     /* keep the normal split */
+  }
+  if (meta?.uploadManifest?.solutionsText) {
+    try {
+      const { applyUploadManifestSidecars } = await import('./uploadPipelineManifest.js')
+      const { getOfficialPyqPendingPaper } = await import('./officialPyqPendingStore.js')
+      const side = applyUploadManifestSidecars(paper.id, meta.uploadManifest, {
+        institute: meta?.sourceLabel,
+      })
+      if (side.ok && side.applied) {
+        current = getOfficialPyqPendingPaper(paper.id) || current
+        result = {
+          ...result,
+          paper: current,
+          cloudNote: [
+            String(result.cloudNote || '').trim(),
+            side.kind === 'institute_attached'
+              ? `Attached institute answers (${side.answers || 0}) and solutions (${side.solutions || 0}) from the uploaded solutions PDF.`
+              : side.kind === 'institute'
+                ? 'Merged solutions PDF from upload and applied institute booklet rebuild.'
+                : 'Merged separate answer/solutions PDF from upload onto the cards.',
+          ]
+            .filter(Boolean)
+            .join(' '),
+        }
+      }
+    } catch {
+      /* sidecar optional */
+    }
   }
   // Same Quality check + Auto-fix as Official PYQ — runs for PYQ, any paper, and book ranges.
   try {
@@ -322,6 +355,7 @@ function savePendingPaper(meta, { questions, preparedText, notes }) {
           bookName: meta.bookName,
           bookChapter: meta.bookChapter,
           bookExercise: meta.bookExercise,
+          bookExerciseKey: meta.bookExerciseKey,
           bookPartKind: meta.bookPartKind,
           bookPageStart: meta.bookPageStart,
           bookPageEnd: meta.bookPageEnd,

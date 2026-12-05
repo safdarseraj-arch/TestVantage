@@ -148,7 +148,11 @@ function shapeWithPaperFacts(paper, questions, preparedText) {
   const facts = buildPaperFacts(preparedText)
   return {
     questions,
-    expectedQuestionCount: facts.known ? facts.expectedQuestionCount : undefined,
+    expectedQuestionCount: facts.known
+      ? facts.expectedQuestionCount
+      : Number(paper?.uploadConfirmedExpected) >= 8
+        ? Math.floor(Number(paper.uploadConfirmedExpected))
+        : undefined,
     paperFacts: facts,
   }
 }

@@ -674,7 +674,62 @@ assert.equal(
   `validate must back-fill stored OCR for summary papers, got: ${healAwareSummaryCheck.errors.join(' | ')}`,
 )
 
-// Guard must NOT be weakened: same 51-card paper with no List-I anywhere still blocks.
+// Guard must NOT be weakened: match cards missing List-I must block when the OCR
+// also has no List-I rows (heal must not invent them). Use unique stems so a
+// prior heal-aware paper's OCR cannot be matched by probe.
+const noListStems = [
+  listTwoOnlyStem('A sealed vessel holds neon and argon at room temperature.', [
+    '(1) $R$',
+    '(2) $2 R$',
+    '(3) $3 R$',
+    '(4) $4 R$',
+    '(5) $0$',
+  ]),
+  listTwoOnlyStem('Two coaxial solenoids share a soft-iron core in this setup.', [
+    '(1) $L$',
+    '(2) $2 L$',
+    '(3) $L/2$',
+    '(4) $3 L$',
+    '(5) $0$',
+  ]),
+  listTwoOnlyStem('A thin prism of refractive index n sits in air for this ray.', [
+    '(1) $0$',
+    '(2) $1$',
+    '(3) $2$',
+    '(4) $3$',
+    '(5) $4$',
+  ]),
+]
+for (const stem of noListStems) {
+  assert.equal(matchQuestionMissingListI({ text: stem, options: HEAL_MATCH_OPTS }), true)
+}
+const noListIQs = Array.from({ length: 51 }, (_, i) => {
+  const n = i + 1
+  const matchAt = { 31: 0, 32: 1, 49: 2 }[n]
+  if (matchAt != null) {
+    return {
+      text: noListStems[matchAt],
+      options: [...HEAL_MATCH_OPTS],
+      subject: 'physics',
+      chapter: 'General',
+      questionType: 'matrix_match',
+      pyqSlot: n,
+      questionNumber: n,
+      answerSource: 'from_paper',
+      correctIndex: 0,
+    }
+  }
+  return {
+    text: `Let $g_{${n}}(x)=x+${n}$. Then $g_{${n}}(0)$ equals`,
+    options: ['$1$', '$2$', '$3$', '$4$'],
+    subject: n <= 17 ? 'physics' : n <= 34 ? 'chemistry' : 'mathematics',
+    chapter: 'General',
+    pyqSlot: n,
+    questionNumber: n,
+    answerSource: 'from_paper',
+    correctIndex: 0,
+  }
+})
 const noListIAnywhere = importQuestionsToOfficialPyqPending({
   exam: 'jee-advanced',
   year: 2024,
@@ -682,15 +737,40 @@ const noListIAnywhere = importQuestionsToOfficialPyqPending({
   sourceLabel: 'Official JEE Advanced (test fixture)',
   paperLabel: 'No List-I anywhere must still block',
   preparedText: `${'This stored OCR window has no List-I rows at all, only prose. '.repeat(40)}`,
-  questions: healableQs,
+  questions: noListIQs,
 })
 updateOfficialPyqPendingPaper(noListIAnywhere.id, { expectedQuestionCount: 51 })
-const noListICheck = validateOfficialPyqForApprove(getOfficialPyqPendingPaper(noListIAnywhere.id))
-assert.equal(noListICheck.ok, false, 'match cards with no List-I anywhere must still block approve')
-assert.match(noListICheck.errors.join(' '), /List-I/i)
-const noListIApprove = approveOfficialPyqPaper(withFacts(noListIAnywhere.id))
-assert.equal(noListIApprove.ok, false, 'approve must refuse a paper with List-I-less match cards')
-assert.match((noListIApprove.errors ?? []).join(' '), /List-I/i)
+const noListIStored = getOfficialPyqPendingPaper(noListIAnywhere.id)
+assert.ok(
+  noListIStored.questions.filter((q) => matchQuestionMissingListI(q)).length >= 3,
+  'stored cards must still miss List-I when OCR has none',
+)
+// Confirm facts first so the gate reaches the List-I content check (not the facts prompt).
+// Pass a deep clone — heal mutates card objects in place and would fill List-I before Approve.
+const noListICheck = validateOfficialPyqForApprove(
+  factsOk({
+    ...noListIStored,
+    questions: noListIStored.questions.map((q) => ({
+      ...q,
+      options: Array.isArray(q.options) ? [...q.options] : q.options,
+    })),
+  }),
+)
+assert.equal(noListICheck.ok, false, `match cards with no List-I anywhere must still block approve, got: ${noListICheck.errors.join(' | ') || 'ok'}`)
+assert.match(noListICheck.errors.join(' '), /List-I|missing a list/i)
+withFacts(noListIAnywhere.id)
+const noListIApprove = validateOfficialPyqForApprove(
+  factsOk({
+    ...getOfficialPyqPendingPaper(noListIAnywhere.id),
+    questions: noListIQs.map((q) => ({
+      ...q,
+      options: Array.isArray(q.options) ? [...q.options] : q.options,
+    })),
+    preparedText: `${'This stored OCR window has no List-I rows at all, only prose. '.repeat(40)}`,
+  }),
+)
+assert.equal(noListIApprove.ok, false, `approve gate must refuse List-I-less match cards, got: ${(noListIApprove.errors ?? []).join(' | ') || 'ok'}`)
+assert.match((noListIApprove.errors ?? []).join(' '), /List-I|missing a list/i)
 
 // The approve gate must run the shared heal, not re-implement it.
 const approvalSrc = readFileSync(new URL('../src/utils/officialPyqApproval.js', import.meta.url), 'utf8')

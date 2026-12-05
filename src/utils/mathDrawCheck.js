@@ -3,6 +3,20 @@ import { convertLatexTabularToArray } from './latexTabularDisplay.js'
 import { prepareTextForMathTextDisplay } from './prepareMathForRender.js'
 
 /**
+ * FIITJEE / JEE stems use `[4x]` for greatest-integer inside `$…$`; bare brackets
+ * trip KaTeX or leave `\frac` outside math after display prep.
+ * @param {unknown} text
+ */
+export function repairGreatestIntegerBracketsInMath(text) {
+  return String(text ?? '').replace(/\$\$([\s\S]*?)\$\$|\$([^$\n]*)\$/g, (full, displayInner, inlineInner) => {
+    const inner = displayInner != null ? displayInner : inlineInner
+    const fixed = String(inner).replace(/\[(\d*[a-zA-Z][\w]*)\]/g, '\\lfloor $1 \\rfloor')
+    if (fixed === inner) return full
+    return displayInner != null ? `$$${fixed}$$` : `$${fixed}$`
+  })
+}
+
+/**
  * A real draw failure: KaTeX rejects the math, or a TeX command is still
  * sitting outside math after the pieces that do draw are removed.
  * Raw HTML and a raw tabular environment are failures too.

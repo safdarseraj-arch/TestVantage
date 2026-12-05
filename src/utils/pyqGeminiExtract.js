@@ -19,6 +19,7 @@ import {
   healOfficialPyqPaperQuestions,
   looksLikeMatchInstructionOnly,
   mergeOrphanStemContinuations,
+  ocrQuestionBodyForCard,
 } from './extendTruncatedStem.js'
 import { findOptionsBlockStart } from './mcqOptionMarkers.js'
 import { looksLikeVerbalGraphOptionDescription } from './graphOptionOcr.js'
@@ -30,6 +31,7 @@ import {
   flattenPaperQuestionMap,
   parsePyqPaperContent,
 } from './pyqPaperParse.js'
+import { parsePaperSectionMap, stampSubjectsFromPaper } from './parsePaperSectionMap.js'
 import {
   geminiPyqJobIsReady,
   normalizePyqExamId,
@@ -53,6 +55,7 @@ import {
   healPaperItemCards,
   looksLikeMathpixLatexPaper,
   paperItemsFromMathpixOcr,
+  recoverOptionsFromStem,
   sanitizeMathpixOcrText,
   shouldRebuildFromMathpixOcr,
   splitMathpixQuestionBlocks,
@@ -64,7 +67,6 @@ import { parseQuestionText } from './parseQuestionText.js'
 import { hasMathpixMedia } from './mathpixMedia.js'
 import { diagnoseLocalUploadSplit } from './uploadLocalFirstPipeline.js'
 import { getQuestionType } from '../data/questionTypes.js'
-import { parsePaperSectionMap } from './parsePaperSectionMap.js'
 import {
   applyPrintedAnswerKey,
   formatStoredPrintedAnswerKey,
@@ -72,6 +74,7 @@ import {
   stripPrintedAnswerBoxes,
 } from './printedAnswerKey.js'
 import { applyEndAnswerSection, readEndAnswerSection } from './printedEndSolutions.js'
+import { assignUniqueOfficialPyqNumbers } from './officialPyqMissingSlots.js'
 
 export const PYQ_GEMINI_JSON_SCHEMA_HINT = `Return ONLY this JSON (no markdown fences, no extra commentary):
 {
@@ -89,8 +92,11 @@ export const PYQ_GEMINI_JSON_SCHEMA_HINT = `Return ONLY this JSON (no markdown f
 Each question MUST have a non-empty COMPLETE stem (every line, including displayed math after Then / is equal to / therefore — never stop at the first \\frac), exactly 4 distinct non-empty options, a real solution, and toughness 1-10. LaTeX in $...$ or $$...$$. Double-escape backslashes in JSON (\\\\frac).
 Never leave C or D blank. Never use placeholders like "Option A". Never truncate JSON.`
 
-/** Max PDF pages sent to Gemini per official PYQ upload (cost + timeout). */
-export const PYQ_GEMINI_PDF_MAX_PAGES = 24
+/**
+ * Max PDF pages sent to Gemini per official PYQ upload (cost + timeout).
+ * JEE Advanced sittings are often 36–42 page PDFs (JA2023P1 is 40); 24 truncated Math/Physics.
+ */
+export const PYQ_GEMINI_PDF_MAX_PAGES = 48
 
 /** Fast path when the PDF text layer is already a clean full paper. */
 export const PYQ_EXTRACT_TIMEOUT_MS = 90_000
@@ -101,8 +107,30 @@ export const PYQ_VISION_TIMEOUT_MS = 270_000
 /** Per-page Gemini budget. A slow page is skipped; later pages still run. */
 export const PYQ_GEMINI_PAGE_TIMEOUT_MS = 35_000
 
+/**
+ * Parallel page jobs when Mathpix under-counted a full sitting.
+ * Keep this low — 4 concurrent Gemini calls often trip HTTP 502 and stretch a 40-page
+ * Advanced paper past 15 minutes.
+ */
+export const PYQ_GEMINI_PAGE_CONCURRENCY = 2
+
+/**
+ * Backoff waits between per-page Gemini attempts on HTTP 502 / network / timeout.
+ * Length = extra attempts after the first try (so 2 waits ⇒ up to 3 tries per page).
+ */
+export const PYQ_GEMINI_PAGE_RETRY_WAITS_MS = [2_000, 5_000]
+
+/** Pause before the final single-file sweep of pages that still failed. */
+export const PYQ_GEMINI_PAGE_FINAL_RETRY_WAIT_MS = 3_000
+
+/** Cap how many failed pages get a last serial retry (rest stay skipped). */
+export const PYQ_GEMINI_PAGE_FINAL_RETRY_MAX = 8
+
 /** Thin-but-readable text: a few Gemini pages only. Garbled scans use PYQ_GEMINI_PDF_MAX_PAGES. */
 export const PYQ_GEMINI_GAP_MAX_PAGES = 4
+
+/** Extra wall time when Gemini must read every page after a thin Mathpix split. */
+export const PYQ_GEMINI_PAGE_RESCUE_TIMEOUT_MS = 900_000
 
 /** Quick PDF text peek only — never block Gemini. */
 export const PYQ_TEXT_LAYER_TIMEOUT_MS = 5_000
@@ -331,6 +359,8 @@ export function validateGeminiPyqExtractItem(item) {
     return { ok: false, error: 'Section instruction block' }
   }
   const regionTypes = Array.isArray(item.regionTypes) ? item.regionTypes.map(String) : []
+  // Empty options are only OK when Gemini marked optionGraph (client crops).
+  // Treating filled===0 as figureLike shipped blank A–D on ordinary text MCQs.
   const graphOpts = regionTypes.includes('optionGraph')
   let options = recovered.options
   while (options.length < 4) options.push('')
@@ -352,7 +382,7 @@ export function validateGeminiPyqExtractItem(item) {
     /integer|numerical/i.test(String(item.questionType ?? ''))
   const matchListLike =
     looksLikeMatchingListStem(stem) || /matrix_match|matching.?list/i.test(String(item.questionType ?? ''))
-  const figureLike = graphOpts || filled === 0
+  const figureLike = graphOpts
   if (!figureLike && !integerLike && !matchListLike) {
     if (filled !== 4) {
       return { ok: false, error: `Need exactly 4 options, got ${filled}` }
@@ -426,7 +456,12 @@ export function coercePyqExtractPayload(raw) {
       : []
   const engine = String(obj.engine ?? (questions.length ? 'cloud-vision' : 'builtin'))
   const text = String(obj.text ?? obj.raw ?? '').trim()
-  return { text, questions, engine }
+  return {
+    text,
+    questions,
+    engine,
+    ...(obj.geminiPageRescue === true ? { geminiPageRescue: true } : {}),
+  }
 }
 
 function polishEngineForPyq(engine) {
@@ -436,11 +471,46 @@ function polishEngineForPyq(engine) {
 }
 
 /** @param {string} exam @param {string} [session] @param {string} [ocrText] */
-export function expectedPyqPaperQuestionTarget(exam, session, ocrText) {
+/** Fixed full-sitting size for an exam (used when OCR markers are thin or Gemini over-counts). */
+export function pyqExamCatalogQuestionTarget(exam) {
+  if (exam === 'jee-advanced') return 51
+  if (exam === 'jee-main') return 90
+  if (exam === 'neet') return 180
+  return 0
+}
+
+/**
+ * Default paper size shown on the upload “confirm count” step (exam + session).
+ * Advanced Paper 1/2 → 51; Main sitting → 90; NEET → 180.
+ * @param {string} exam
+ * @param {string} [session]
+ */
+export function defaultUploadExpectedQuestionCount(exam, session) {
   void session
+  return pyqExamCatalogQuestionTarget(exam) || 0
+}
+
+/** Short hint under the upload confirm field. */
+export function uploadExpectedCountHint(exam) {
+  if (exam === 'jee-advanced') return 'Usual for JEE Advanced Paper 1 or Paper 2: 51 questions.'
+  if (exam === 'jee-main') return 'Usual for one JEE Main sitting: 90 questions.'
+  if (exam === 'neet') return 'Usual for NEET: 180 questions.'
+  return 'Enter how many questions the printed paper has.'
+}
+
+/**
+ * @param {string} exam
+ * @param {string} [session]
+ * @param {string} [ocrText]
+ * @param {number|string|null|undefined} [confirmedExpected] admin-confirmed / upload-confirmed count
+ */
+export function expectedPyqPaperQuestionTarget(exam, session, ocrText, confirmedExpected) {
+  void session
+  const confirmed = Math.floor(Number(confirmedExpected) || 0)
+  // Upload / Paper facts confirmation always wins over OCR-inflated marker counts.
+  if (confirmed >= 8) return confirmed
   // JEE Main sittings are 90 questions (30×3). Old catalog 30 under-counted FIITJEE booklets.
-  const catalog =
-    exam === 'jee-advanced' ? 51 : exam === 'jee-main' ? 90 : exam === 'neet' ? 180 : 10
+  const catalog = pyqExamCatalogQuestionTarget(exam) || 10
   const fromOcr = inferOcrQuestionCount(ocrText)
   const raw = String(ocrText ?? '')
   if (fromOcr >= 8) {
@@ -449,10 +519,265 @@ export function expectedPyqPaperQuestionTarget(exam, session, ocrText) {
     if (catalog >= 40 && fromOcr < Math.floor(catalog * 0.35) && raw.length > 20000) {
       return catalog
     }
+    // FIITJEE-style Advanced booklet: Mathpix often keeps ~31 of 51 — still a full sitting.
+    // Sol. lines after each Q are a stronger signal than raw.length (short fixtures / cropped OCR).
+    const sols = (raw.match(/(?:^|\n)\s*(?:\\item\s*\[\s*\])?\s*Sol(?:ution)?\s*[.:=]/gi) || []).length
+    if (exam === 'jee-advanced' && fromOcr < 40 && (raw.length > 8000 || sols >= 8)) {
+      return catalog
+    }
+    // Over-count (JA2023P1 lived at 70–72): Sol. leftovers / Gemini fragments.
+    // Historical Advanced sittings were often 54 — only clamp severe inflation (>60),
+    // not real 54-card papers down to catalog 51.
+    if (exam === 'jee-advanced' && catalog >= 40 && fromOcr > 60) {
+      return catalog
+    }
     return fromOcr
   }
   if (fromOcr >= 4 && !exam) return fromOcr
   return catalog
+}
+
+/** Read a confirmed expected count from upload meta / paper / extract opts. */
+export function confirmedExpectedFromMeta(meta) {
+  const n = Math.floor(
+    Number(
+      meta?.uploadConfirmedExpected ??
+        meta?.expectedQuestionCount ??
+        meta?.confirmedExpected ??
+        0,
+    ) || 0,
+  )
+  return n >= 8 ? n : 0
+}
+
+/**
+ * Gemini often turns Sol. / “Hence …” worked text into extra “questions”.
+ * @param {unknown} stem
+ */
+export function looksLikeWorkedSolutionStem(stem) {
+  const t = String(stem ?? '').trim()
+  if (!t) return false
+  if (/^(?:\\item\s*\[\s*\])?\s*Sol(?:ution)?\s*[.:=]/i.test(t)) return true
+  if (/^Ans(?:wer)?\s*[.:=]\s*/i.test(t) && t.length < 220) return true
+  if (
+    /^(?:Hence|Therefore|Thus|So,?\s+the\s+correct|Option\s*\([A-D]\)\s+is\s+correct)/i.test(t) &&
+    !/\?/.test(t) &&
+    !/\b(?:which of the following|consider the|let\s+[A-Z]\b|match (?:the|each)|paragraph)/i.test(t)
+  ) {
+    return true
+  }
+  return false
+}
+
+/**
+ * When Gemini page rescue over-counts (71 vs Advanced 51), keep the strongest real cards.
+ * @param {any[]} questions
+ * @param {number} expected
+ */
+function pyqStemDedupeKey(text) {
+  // Unwrap inline math ($d$ → d) and drop institute page headers so OCR drift
+  // reprints collapse, while distinct stems ($x_1$ vs $x_2$) stay unique.
+  return String(text ?? '')
+    .replace(/\\includegraphics(?:\[[^\]]*\])?\{[^}]*\}/g, ' ')
+    .replace(/!\[[^\]]*\]\([^)]*\)/g, ' ')
+    .replace(/\bjee\s*\(?\s*advanced\s*\)?[\w.\-–()]{0,48}/gi, ' ')
+    .replace(/\$\$([\s\S]*?)\$\$/g, ' $1 ')
+    .replace(/\$([^$\n]*)\$/g, ' $1 ')
+    .replace(/\\[A-Za-z]+/g, ' ')
+    .replace(/[{}_^]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 100)
+    .toLowerCase()
+}
+
+/**
+ * True when two normalized stems are the same card.
+ * Exact key always matches. Soft prefix only collapses cross-subject institute
+ * reprints (OCR latex drift); same-subject near-twins need a longer agreement
+ * so legitimate siblings are not wiped down to ~37.
+ */
+function pyqCardMediaFingerprint(q) {
+  const s = String(q?.text ?? q?.stem ?? '')
+  const urls = []
+  for (const m of s.matchAll(/\\includegraphics(?:\[[^\]]*\])?\{([^}]+)\}|!\[[^\]]*\]\(([^)\s]+)\)/gi)) {
+    const u = String(m[1] || m[2] || '').trim()
+    if (u) urls.push(u)
+  }
+  return urls.join('|')
+}
+
+function pyqCardOptionsFingerprint(q) {
+  const opts = Array.isArray(q?.options) ? q.options.map((o) => String(o ?? '').replace(/\s+/g, ' ').trim().toLowerCase()).filter(Boolean) : []
+  return opts.length >= 2 ? opts.join(' || ') : ''
+}
+
+function pyqCardsDifferByMediaOrOptions(qA, qB, subA = '', subB = '') {
+  if (!qA || !qB) return false
+  const mA = pyqCardMediaFingerprint(qA)
+  const mB = pyqCardMediaFingerprint(qB)
+  if (mA && mB && mA !== mB) return true
+  const sa = String(subA || '').trim().toLowerCase()
+  const sb = String(subB || '').trim().toLowerCase()
+  const sameOrUnknown = !sa || !sb || sa === sb
+  if (sameOrUnknown) {
+    const oA = pyqCardOptionsFingerprint(qA)
+    const oB = pyqCardOptionsFingerprint(qB)
+    if (oA && oB && oA !== oB) return true
+  }
+  return false
+}
+
+function pyqStemKeysMatch(a, b, subA = '', subB = '', qA = null, qB = null) {
+  if (!a || !b) return false
+  if (pyqCardsDifferByMediaOrOptions(qA, qB, subA, subB)) return false
+  if (a === b) return a.length >= 20
+  if (a.length < 28 || b.length < 28) return false
+  // Short Match/List template openings may legitimately repeat — only exact key collapses those.
+  if (/^match (?:the|each)|list i\b|column i\b/.test(a) || /^match (?:the|each)|list i\b|column i\b/.test(b)) {
+    return a === b
+  }
+  const sa = String(subA || '').trim().toLowerCase()
+  const sb = String(subB || '').trim().toLowerCase()
+  const known = (s) => s && s !== 'unknown'
+  // Soft prefix only for clear cross-subject institute reprints. Same-subject /
+  // untagged near-twins must match exactly — soft 60 was wiping real 54-card
+  // Advanced papers (2016/2017) down to catalog 51.
+  const crossSubject = known(sa) && known(sb) && sa !== sb
+  if (!crossSubject) return false
+  const n = Math.min(60, a.length, b.length)
+  return a.slice(0, n) === b.slice(0, n)
+}
+
+function pyqStemAlreadySeen(seen, key, subject = '', q = null) {
+  if (!key || key.length < 20) return false
+  for (const prev of seen) {
+    if (pyqStemKeysMatch(prev.key, key, prev.subject, subject, prev.q, q)) return true
+  }
+  return false
+}
+
+/**
+ * True when the same question stem was split twice under different subjects
+ * (typical FIITJEE booklet “paper” upload padded to 51).
+ * @param {unknown[]} questions
+ */
+export function officialPyqQuestionsHaveCrossSubjectReprints(questions) {
+  const list = Array.isArray(questions) ? questions : []
+  const rows = list.map((q) => ({
+    q,
+    key: pyqStemDedupeKey(String(q?.text ?? q?.stem ?? '')),
+    subject: pyqTrimSubjectHint(q),
+  }))
+  let reprints = 0
+  for (let i = 0; i < rows.length; i += 1) {
+    const a = rows[i]
+    if (a.key.length < 20) continue
+    for (let j = i + 1; j < rows.length; j += 1) {
+      const b = rows[j]
+      const cross = (a.subject && b.subject && a.subject !== b.subject) || j - i >= 8
+      if (cross && pyqStemKeysMatch(a.key, b.key, a.subject, b.subject, a.q, b.q)) {
+        reprints += 1
+        break
+      }
+    }
+  }
+  return reprints >= 2
+}
+
+function pyqTrimSubjectHint(q) {
+  const tagged = String(q?.subject || '').trim().toLowerCase()
+  if (tagged && tagged !== 'unknown' && String(q?.subjectSource || '') !== 'admin_facts') return tagged
+  const stem = String(q?.text ?? q?.stem ?? '')
+  if (
+    /\\ce\{|smiles|colloids|hybridisation|organic|reagent|molecul|isomer|urea|complex(?:es)?\b|reaction of \d/i.test(
+      stem,
+    )
+  ) {
+    return 'chemistry'
+  }
+  if (
+    /electric field|electromagnetic|capacitor|radioactive|thermodynamic|newton|velocity|magnetic|monochromatic light|glass slab|refractive/i.test(
+      stem,
+    )
+  ) {
+    return 'physics'
+  }
+  if (
+    /differentiable|\\mathbb\{R\}|matrix|eigen|probability|triangle|integral|polynomial|five digit|tan\s*\^?\{?-?1\}|arctan|position vectors?/i.test(
+      stem,
+    )
+  ) {
+    return 'mathematics'
+  }
+  return ''
+}
+
+export function trimOverCountPyqQuestions(questions, expected) {
+  const list = Array.isArray(questions) ? questions : []
+  const target = Math.max(0, Math.floor(Number(expected) || 0))
+  if (!target) return list
+  const stemKeys = list.map((q) => pyqStemDedupeKey(String(q?.text ?? q?.stem ?? '')))
+  const subjects = list.map((q) => pyqTrimSubjectHint(q))
+  const hasDupStems = stemKeys.some(
+    (key, i) =>
+      key.length >= 20 &&
+      stemKeys.some((other, j) => i !== j && pyqStemKeysMatch(key, other, subjects[i], subjects[j], list[i], list[j])),
+  )
+  // Institute booklets often land exactly at 51 with reprinted Physics/Chem stems.
+  // Still collapse duplicates even when the count already matches the target.
+  if (list.length <= target + 2 && !hasDupStems) return list
+
+  const scored = list.map((q, i) => {
+    const stem = String(q?.text ?? q?.stem ?? '').trim()
+    const opts = Array.isArray(q?.options) ? q.options.map((o) => String(o ?? '').trim()).filter(Boolean) : []
+    let score = Math.min(stem.length, 400)
+    if (opts.length >= 3) score += 100
+    else if (opts.length === 0) score -= 50
+    if (looksLikeWorkedSolutionStem(stem)) score -= 600
+    if (/\?|which of the following|consider the|let\s+|match (?:the|each)|paragraph/i.test(stem)) {
+      score += 50
+    }
+    if (opts.length >= 2 && new Set(opts.map((o) => o.toLowerCase())).size < opts.length) score -= 80
+    return { q, i, score, key: stemKeys[i], subject: subjects[i] }
+  })
+  scored.sort((a, b) => b.score - a.score || a.i - b.i)
+  // Prefer unique stems so Chemistry/Math slots are not filled with Physics reprints.
+  // Still skip Sol./Hence junk (negative score) until a last-resort fill.
+  const keep = []
+  /** @type {Array<{ key: string, subject: string }>} */
+  const seen = []
+  for (const row of scored) {
+    if (keep.length >= target) break
+    if (row.score < 0) continue
+    if (pyqStemAlreadySeen(seen, row.key, row.subject, row.q)) continue
+    if (row.key.length >= 20) seen.push({ key: row.key, subject: row.subject, q: row.q })
+    keep.push(row.i)
+  }
+  // Fill remaining with next-best unique cards (still skip Sol. when possible).
+  if (keep.length < target) {
+    for (const row of scored) {
+      if (keep.length >= target) break
+      if (keep.includes(row.i)) continue
+      if (row.score < 0) continue
+      if (pyqStemAlreadySeen(seen, row.key, row.subject)) continue
+      if (row.key.length >= 20) seen.push({ key: row.key, subject: row.subject })
+      keep.push(row.i)
+    }
+  }
+  // Last resort: allow Sol./weak cards if still short — but never re-add a stem we already kept.
+  // Padding with reprints hides missing questions behind a fake 51 on institute booklets.
+  if (keep.length < target) {
+    for (const row of scored) {
+      if (keep.length >= target) break
+      if (keep.includes(row.i)) continue
+      if (pyqStemAlreadySeen(seen, row.key, row.subject)) continue
+      if (row.key.length >= 20) seen.push({ key: row.key, subject: row.subject })
+      keep.push(row.i)
+    }
+  }
+  const keepSet = new Set(keep)
+  return list.filter((_, i) => keepSet.has(i))
 }
 
 /** Count real question markers in OCR (not fixed catalog 51). Marker/regex only — never full split on UI thread. */
@@ -512,9 +837,11 @@ export function localMathpixSplitGoodEnough(questions, rawText, paperMeta = {}) 
   if (!looksLikeMathpixLatexPaper(raw) && countMathpixQuestionMarkers(raw) < 8) return false
 
   const exam = String(paperMeta.exam ?? paperMeta.examPatternId ?? '')
-  const expected = expectedPyqPaperQuestionTarget(exam, paperMeta.session, raw)
+  const confirmed = confirmedExpectedFromMeta(paperMeta)
+  const expected = expectedPyqPaperQuestionTarget(exam, paperMeta.session, raw, confirmed)
   const ocrCount = inferOcrQuestionCount(raw)
-  const target = ocrCount >= 8 ? ocrCount : expected
+  // Confirmed upload / Paper facts count beats inflated OCR marker counts for “good enough”.
+  const target = confirmed >= 8 ? confirmed : ocrCount >= 8 ? ocrCount : expected
   const minKeep = pyqExtractLowCountThreshold(exam)
   const count = list.length
 
@@ -557,9 +884,34 @@ export function formatOfficialPyqExtractSummary(summary) {
 export function countLikelyPyqQuestionsInText(text) {
   const t = String(text ?? '')
   if (!t.trim()) return 0
+  const markers = countMathpixQuestionMarkers(t)
   const numbered = (t.match(/(?:^|\n)\s*(?:Q\s*\.?\s*)?\d{1,2}[\.\)]\s+\S/g) || []).length
   const mcq = (t.match(/\(\s*A\s*\)/g) || []).length
-  return Math.max(numbered, mcq, countMathpixQuestionMarkers(t))
+  // FIITJEE-style booklets print Sol. after each item; worked solutions also use (A)–(D),
+  // so a raw (A) count can read ~55 while Mathpix only labelled ~31 real questions.
+  const sols = (t.match(/(?:^|\n)\s*(?:\\item\s*\[\s*\])?\s*Sol(?:ution)?\s*[.:=]/gi) || []).length
+  if (sols >= 8 && markers >= 8 && mcq > markers + 5) {
+    return Math.max(numbered, markers)
+  }
+  return Math.max(numbered, mcq, markers)
+}
+
+/**
+ * Mathpix OCR / local split is too thin for this exam sitting — Gemini must read the PDF pages.
+ * Typical case: solutions booklet where Mathpix kept ~32 of 51 Advanced questions.
+ * @param {string} exam
+ * @param {unknown} ocrText
+ * @param {number} [questionCount]
+ */
+export function mathpixOcrNeedsGeminiPageRescue(exam, ocrText, questionCount = 0) {
+  const minKeep = pyqExtractLowCountThreshold(exam)
+  if (minKeep < 20) return false
+  const raw = String(ocrText ?? '')
+  const markers = countMathpixQuestionMarkers(raw)
+  const n = Math.max(Number(questionCount) || 0, markers)
+  if (n >= minKeep) return false
+  if (raw.length < 2500 && n >= Math.max(8, Math.floor(minKeep * 0.55))) return false
+  return true
 }
 
 /**
@@ -646,6 +998,11 @@ function filterInstructionQuestionsFromRows(questions, rejected) {
       rejected.push(`Filtered answer-key blob: ${stem.slice(0, 72)}`)
       continue
     }
+    if (looksLikeWorkedSolutionStem(stem) || looksLikeWorkedSolutionStem(cleaned)) {
+      instructionFiltered += 1
+      rejected.push(`Filtered worked solution as question: ${stem.slice(0, 72)}`)
+      continue
+    }
     if (looksLikePyqSectionInstructionStem(stem) || looksLikePyqSectionInstructionStem(cleaned)) {
       instructionFiltered += 1
       rejected.push(`Filtered instruction: ${stem.slice(0, 72)}`)
@@ -683,20 +1040,26 @@ function mergeUniquePyqQuestions(lists) {
   const indexByKey = new Map()
   for (const list of lists) {
     for (const q of list ?? []) {
-      const stem = String(q?.text ?? '').trim()
+      const stem = String(q?.text ?? q?.stem ?? '').trim()
       if (!stem || looksLikePyqSectionInstructionStem(stem) || looksLikeAnswerKeyMappingBlob(stem)) continue
+      if (looksLikeWorkedSolutionStem(stem)) continue
       if (/^(?:is equal to|then)\s*[:.]?\s*$/i.test(stem)) continue
       const folded = stem
         .replace(/^(?:Q(?:uestion)?\s*\.?\s*\d{1,2}|\d{1,2})[\.\):\s]\s*/i, '')
+        .replace(/\$[^$]*\$/g, ' ')
         .replace(/\s+/g, ' ')
-      const key = folded.slice(0, 64).toLowerCase()
+      // Slightly longer key + latex stripped → fewer near-duplicate Gemini stems kept.
+      const key = folded.slice(0, 96).toLowerCase()
       const existingAt = indexByKey.get(key)
+      const row = q?.text ? q : { ...q, text: stem }
       if (existingAt != null) {
-        if (stem.length > String(out[existingAt].text ?? '').length) out[existingAt] = q
+        if (stem.length > String(out[existingAt].text ?? out[existingAt].stem ?? '').length) {
+          out[existingAt] = row
+        }
         continue
       }
       indexByKey.set(key, out.length)
-      out.push(q)
+      out.push(row)
     }
   }
   return out
@@ -723,6 +1086,9 @@ export function extractPreparedTextFromPaperNotes(notes) {
   if (vision.length >= 80) return vision
   const prepared = sliceNotesAfterMarker(raw, PYQ_PREPARED_OCR_MARKER)
   if (prepared.length >= 80) return prepared
+  // Lean saves often keep only --- pdf-text --- (no prepared-ocr / vision block).
+  const pdfText = sliceNotesAfterMarker(raw, PYQ_PDF_TEXT_MARKER)
+  if (pdfText.length >= 80) return pdfText
   const ocrMark = raw.search(new RegExp(`\\n${PYQ_PREPARED_OCR_MARKER}\\n`, 'i'))
   if (ocrMark >= 0) {
     return raw.slice(ocrMark + `\n${PYQ_PREPARED_OCR_MARKER}\n`.length).trim()
@@ -920,7 +1286,9 @@ function questionsFromOfficialPyqExtractText(extracted, paperMeta, opts = {}) {
   const sectionMap = parsePaperSectionMap(rawForMap)
   const text = sanitizeMathpixOcrText(payload.text)
   payload.text = text
-  const expected = expectedPyqPaperQuestionTarget(exam, paperMeta?.session, text)
+  const confirmed =
+    confirmedExpectedFromMeta(paperMeta) || confirmedExpectedFromMeta(opts) || 0
+  const expected = expectedPyqPaperQuestionTarget(exam, paperMeta?.session, text, confirmed)
   const trustThreshold = pyqExtractLowCountThreshold(exam)
   const existingFromCaller = Number(opts.existingQuestionCount)
 
@@ -959,6 +1327,54 @@ function questionsFromOfficialPyqExtractText(extracted, paperMeta, opts = {}) {
   })
 
   const markerCount = countMathpixQuestionMarkers(text)
+  // Mathpix markers incomplete (e.g. 32 of 51) but Gemini already read every PDF page —
+  // keep that set before shouldRebuild refuses to "shrink" 51 down to 31 markers.
+  if (
+    structured.length >= trustThreshold &&
+    structured.length > markerCount + 2 &&
+    (markerCount < trustThreshold || payload.geminiPageRescue === true)
+  ) {
+    let fromPages = healPaperItemCards(buildStructuredPyqRows(structured, payload, defaults, slotMap))
+    const pageFiltered = filterInstructionQuestionsFromRows(fromPages, rejected)
+    fromPages = pageFiltered.questions
+    // Rescue over-count (e.g. 71 vs Advanced 51): drop Sol. leftovers / weak duplicates.
+    // Prefer upload-confirmed count, then catalog / OCR target.
+    const catalog = pyqExamCatalogQuestionTarget(exam)
+    const trimTo = Math.max(confirmed || 0, expected, catalog || 0, trustThreshold)
+    if (trimTo >= trustThreshold && fromPages.length > trimTo + 2) {
+      const before = fromPages.length
+      fromPages = trimOverCountPyqQuestions(fromPages, trimTo)
+      if (fromPages.length < before) {
+        rejected.push(`Trimmed Gemini page rescue ${before} → ${fromPages.length} (target ~${trimTo})`)
+      }
+    }
+    if (fromPages.length >= trustThreshold) {
+      fromPages = finalizeExtractedPyqQuestions(fromPages, text, paperMeta, exam)
+      const afterHeal = filterInstructionQuestionsFromRows(fromPages, rejected)
+      fromPages = afterHeal.questions
+      const summary = {
+        expected: trimTo >= trustThreshold ? trimTo : Math.max(expected, fromPages.length),
+        found: fromPages.length,
+        structuredCount: structured.length,
+        textParseCount: markerCount,
+        rejectedCount: rejected.length,
+        instructionFiltered: pageFiltered.instructionFiltered + afterHeal.instructionFiltered,
+        source: 'gemini-page-rescue',
+        lowCountWarning: fromPages.length < trustThreshold,
+        minApprove: trustThreshold,
+        preparedTextLength: text.length,
+      }
+      return {
+        questions: fromPages,
+        rejected,
+        source: 'gemini-page-rescue',
+        engine: payload.engine || 'cloud-vision',
+        preparedText: text,
+        instructionText: '',
+        summary,
+      }
+    }
+  }
   const rebuildExisting =
     Number.isFinite(existingFromCaller) && existingFromCaller >= 0
       ? existingFromCaller
@@ -966,8 +1382,16 @@ function questionsFromOfficialPyqExtractText(extracted, paperMeta, opts = {}) {
   if (shouldRebuildFromMathpixOcr(text, rebuildExisting, expected)) {
     const canonical = paperItemsFromMathpixOcr(text, { paperMeta: defaults, sectionMap })
     let questions = parsedBulkToPyqItems(canonical, defaults, 0, slotMap).map(repairGeminiPyqBankItem)
+    questions = finalizeExtractedPyqQuestions(questions, text, paperMeta, exam)
     const filtered = filterInstructionQuestionsFromRows(questions, rejected)
     questions = filtered.questions
+    if (expected >= trustThreshold && questions.length > expected + 2) {
+      const before = questions.length
+      questions = trimOverCountPyqQuestions(questions, expected)
+      if (questions.length < before) {
+        rejected.push(`Trimmed Mathpix canonical ${before} → ${questions.length} (target ~${expected})`)
+      }
+    }
     const summary = {
       expected,
       found: questions.length,
@@ -1056,14 +1480,7 @@ function questionsFromOfficialPyqExtractText(extracted, paperMeta, opts = {}) {
     )
   }
 
-  questions = healOfficialPyqPaperQuestions({
-    notes: text,
-    preparedText: text,
-    questions,
-    exam,
-    examPatternId: exam,
-    session: paperMeta?.session,
-  })
+  questions = finalizeExtractedPyqQuestions(questions, text, paperMeta, exam)
   const filtered = filterInstructionQuestionsFromRows(questions, rejected)
   questions = filtered.questions
 
@@ -1159,6 +1576,143 @@ export function repairGeminiPyqBankItem(q) {
   }
 }
 
+function optionBodyKey(text) {
+  return String(text ?? '')
+    .replace(/\$+/g, '')
+    .replace(/\\[a-zA-Z]+/g, '')
+    .replace(/\s+/g, '')
+    .toLowerCase()
+}
+
+/**
+ * Fill blank / duplicate MCQ slots from the stem or OCR body when Gemini left them empty.
+ * Numerical / integer / match-list / graph-option cards are left alone.
+ * @param {any} q
+ * @param {string} [sourceText]
+ */
+export function fillMissingPyqMcqOptions(q, sourceText = '') {
+  if (!q || typeof q !== 'object') return q
+  const type = String(q.questionType ?? '').toLowerCase()
+  if (/^(?:numerical|integer|passage_integer)$/.test(type)) return q
+  if (looksLikeMatchingListStem(q.text ?? q.stem) || /matrix_match|matching.?list/.test(type)) return q
+  const regionTypes = Array.isArray(q.regionTypes) ? q.regionTypes.map(String) : []
+  if (regionTypes.includes('optionGraph')) return q
+
+  let stem = String(q.text ?? q.stem ?? '')
+  let options = Array.isArray(q.options) ? q.options.map((o) => String(o ?? '')) : ['', '', '', '']
+  while (options.length < 4) options.push('')
+  options = options.slice(0, 4)
+
+  const filled = () => options.filter((o) => String(o).trim()).length
+  const hasDup = () => {
+    const keys = options.map(optionBodyKey).filter(Boolean)
+    return keys.length >= 2 && new Set(keys).size < keys.length
+  }
+  if (filled() >= 4 && !hasDup()) return q
+
+  const applyRecovered = (recStem, recOpts, { peelStem = false } = {}) => {
+    if (!Array.isArray(recOpts)) return false
+    const cleaned = recOpts.map((o) => repairGeminiPyqLatex(String(o ?? '').trim()))
+    const recFilled = cleaned.filter(Boolean).length
+    if (recFilled < 2) return false
+    const next = options.slice()
+    let changed = false
+    for (let i = 0; i < 4; i += 1) {
+      if (!String(next[i] ?? '').trim() && cleaned[i]) {
+        next[i] = cleaned[i]
+        changed = true
+      }
+    }
+    const nextKeys = next.map(optionBodyKey).filter(Boolean)
+    const nextHasDup = nextKeys.length >= 2 && new Set(nextKeys).size < nextKeys.length
+    const recKeys = cleaned.map(optionBodyKey).filter(Boolean)
+    const recDistinct = recFilled >= 4 && new Set(recKeys).size >= 4
+    if (recDistinct && (next.filter((o) => String(o).trim()).length < 4 || nextHasDup)) {
+      for (let i = 0; i < 4; i += 1) {
+        if (cleaned[i] && cleaned[i] !== next[i]) {
+          next[i] = cleaned[i]
+          changed = true
+        }
+      }
+    }
+    if (!changed) return false
+    options = next
+    if (
+      peelStem &&
+      recStem &&
+      String(recStem).trim().length >= 12 &&
+      /\(\s*A\s*\)/i.test(stem) &&
+      !/\(\s*A\s*\)/i.test(String(recStem))
+    ) {
+      stem = String(recStem).trim()
+    }
+    return true
+  }
+
+  const labeled = recoverLabeledOptionsFromStem(stem)
+  if (labeled) applyRecovered(labeled.stem, labeled.options, { peelStem: true })
+
+  if (filled() < 4 || hasDup()) {
+    try {
+      const rec = recoverOptionsFromStem(stem, options)
+      if (rec?.options?.filter((o) => String(o ?? '').trim()).length >= 2) {
+        applyRecovered(rec.stem, rec.options, { peelStem: true })
+      }
+    } catch {
+      /* keep current */
+    }
+  }
+
+  if ((filled() < 4 || hasDup()) && String(sourceText ?? '').trim().length >= 40) {
+    try {
+      const src = String(sourceText)
+      const body = ocrQuestionBodyForCard(stem, src) || ''
+      const singleQuestionSrc = src.length <= 2400 && (src.match(/(?:^|\n)[ \t]*(?:\\item\s*\[\s*Q|Q\s*\.?\s*\d{1,3}\b|\(\s*Q\s*\)\s*\d{1,3}\b)/gi) || []).length <= 1
+      const pools = (body ? [body] : singleQuestionSrc ? [src] : []).filter((t) => t && t.length >= 24)
+      for (const pool of pools) {
+        if (filled() >= 4 && !hasDup()) break
+        const labeledBody = recoverLabeledOptionsFromStem(pool)
+        if (labeledBody) applyRecovered(stem, labeledBody.options)
+        if (filled() >= 4 && !hasDup()) break
+        const pq = parseQuestionText(pool)
+        if (Array.isArray(pq?.options) && pq.options.filter((o) => String(o ?? '').trim()).length >= 2) {
+          applyRecovered(pq.text || stem, pq.options)
+        }
+      }
+    } catch {
+      /* keep current */
+    }
+  }
+
+  if (stem === String(q.text ?? q.stem ?? '') && options.every((o, i) => o === String(q.options?.[i] ?? ''))) {
+    return q
+  }
+  return { ...q, text: stem, options: options.slice(0, 4) }
+}
+
+/**
+ * Heal + fill empty/duplicate MCQ options for every extract path (incl. page rescue).
+ * @param {any[]} questions
+ * @param {string} text
+ * @param {object} paperMeta
+ * @param {string} exam
+ */
+function finalizeExtractedPyqQuestions(questions, text, paperMeta, exam) {
+  let next = healOfficialPyqPaperQuestions({
+    notes: text,
+    preparedText: text,
+    questions,
+    exam,
+    examPatternId: exam,
+    session: paperMeta?.session,
+  })
+  next = next.map((q) => fillMissingPyqMcqOptions(repairGeminiPyqBankItem(q), text))
+  // OCR often repeats the same printed number; force 1..N so Missing-Q is empty when count matches.
+  const numbered = assignUniqueOfficialPyqNumbers(next)
+  const sectionMap = parsePaperSectionMap(text)
+  return stampSubjectsFromPaper(numbered, text, sectionMap)
+}
+
 function dataUrlToPngFile(dataUrl, name) {
   const m = /^data:([^;]+);base64,(.+)$/.exec(String(dataUrl ?? ''))
   if (!m) throw new Error('Could not render PDF page.')
@@ -1171,7 +1725,7 @@ function dataUrlToPngFile(dataUrl, name) {
 function pyqExtractTimeoutError(timeoutMs) {
   const sec = Math.round(Number(timeoutMs) / 1000)
   const err = new Error(
-    `Official PYQ extract timed out after ${sec} seconds. Nothing was saved. Try again, or copy the PDF to the Desktop if it is on OneDrive.`,
+    `PYQ extract timed out after ${sec} seconds. Nothing was saved. Try again, or copy the PDF to the Desktop if it is on OneDrive.`,
   )
   err.code = 'PYQ_EXTRACT_TIMEOUT'
   return err
@@ -1223,7 +1777,7 @@ export function formatOfficialPyqUploadError(err, extra = {}) {
     return raw
   }
   if (aborted && !/timed out/i.test(raw)) {
-    return `Official PYQ extract timed out after ${Math.round(timeoutMs / 1000)} seconds. Nothing was saved.`
+    return `PYQ extract timed out after ${Math.round(timeoutMs / 1000)} seconds. Nothing was saved.`
   }
   if (/failed to fetch|networkerror|econnrefused|err_connection/i.test(raw)) {
     return 'Could not reach the API on port 3001. Keep the bottom panel open (Ctrl+J then Ctrl+`), press F5, then try the upload again.'
@@ -1235,44 +1789,271 @@ export function formatOfficialPyqUploadError(err, extra = {}) {
 }
 
 /**
- * Sequential Gemini page jobs. A failed / timed-out page does not stop later pages.
- * Whole-job abort is ignored here — only the per-page timer applies.
+ * True when a per-page Gemini extract failure is worth retrying (502 / network / timeout).
+ * @param {unknown} errOrMsg
+ */
+export function isPyqGeminiPageTransientError(errOrMsg) {
+  if (!errOrMsg) return false
+  if (typeof errOrMsg === 'object') {
+    const code = /** @type {{ code?: string, name?: string, status?: number }} */ (errOrMsg).code
+    const name = /** @type {{ name?: string }} */ (errOrMsg).name
+    const status = Number(/** @type {{ status?: number }} */ (errOrMsg).status)
+    if (code === 'VISION_NETWORK' || code === 'VISION_EMPTY') return true
+    if (name === 'AbortError') return true
+    if (Number.isFinite(status) && status >= 500 && status < 600) return true
+    if (status === 429) return true
+  }
+  const raw = errOrMsg instanceof Error ? errOrMsg.message : String(errOrMsg)
+  return /HTTP\s*50[0234]|fetch failed|Failed to fetch|NetworkError|ECONNRESET|ETIMEDOUT|ENOTFOUND|EAI_AGAIN|socket hang up|other side closed|VISION_NETWORK|empty response|overloaded|unavailable|RESOURCE_EXHAUSTED|\b429\b|rate.?limit|timed?\s*out|aborted/i.test(
+    raw,
+  )
+}
+
+function sleepPyqGeminiMs(ms, signal) {
+  const wait = Math.max(0, Number(ms) || 0)
+  if (!wait) return Promise.resolve()
+  if (signal?.aborted) return Promise.resolve()
+  return new Promise((resolve) => {
+    const timer = setTimeout(resolve, wait)
+    signal?.addEventListener?.(
+      'abort',
+      () => {
+        clearTimeout(timer)
+        resolve()
+      },
+      { once: true },
+    )
+  })
+}
+
+/**
+ * Parallel Gemini page jobs with backoff retry. A failed / timed-out page does not stop later pages.
+ * Transient HTTP 502 / "fetch failed" errors retry with backoff; concurrency drops when the gateway
+ * looks overloaded; failed pages get one capped final single-file pass before giving up.
+ * Parent `signal` stops scheduling new pages and aborts in-flight work; partial pages are kept.
  * @param {number} pageCount
  * @param {(page: number, signal: AbortSignal) => Promise<unknown>} extractPage
  * @param {{
  *   report?: (pct: number, label?: string) => void
  *   pageTimeoutMs?: number
+ *   concurrency?: number
+ *   retryWaitsMs?: number[]
+ *   finalRetryWaitMs?: number
+ *   finalRetryMax?: number
+ *   signal?: AbortSignal
  *   garbled?: boolean
+ *   earlyStopTarget?: number  stop scheduling new pages once merged Q count reaches this
  * }} [opts]
  */
 export async function runPyqGeminiPageJobs(pageCount, extractPage, opts = {}) {
   const n = Math.max(0, Math.min(PYQ_GEMINI_PDF_MAX_PAGES, Number(pageCount) || 0))
   const pageTimeoutMs = Number(opts.pageTimeoutMs) > 0 ? Number(opts.pageTimeoutMs) : PYQ_GEMINI_PAGE_TIMEOUT_MS
-  /** @type {unknown[]} */
-  const pages = []
-  /** @type {{ page: number, error: string }[]} */
+  const initialConcurrency = Math.max(1, Math.min(8, Number(opts.concurrency) || 1))
+  const retryWaits = Array.isArray(opts.retryWaitsMs)
+    ? opts.retryWaitsMs.map((ms) => Math.max(0, Number(ms) || 0)).filter((ms) => Number.isFinite(ms))
+    : PYQ_GEMINI_PAGE_RETRY_WAITS_MS
+  const finalRetryWaitMs =
+    Number(opts.finalRetryWaitMs) > 0
+      ? Number(opts.finalRetryWaitMs)
+      : PYQ_GEMINI_PAGE_FINAL_RETRY_WAIT_MS
+  const finalRetryMax = Math.max(
+    0,
+    Number.isFinite(Number(opts.finalRetryMax))
+      ? Math.floor(Number(opts.finalRetryMax))
+      : PYQ_GEMINI_PAGE_FINAL_RETRY_MAX,
+  )
+  // Stop once we have enough questions (confirmed/catalog target + small buffer for trim).
+  const earlyStopRaw = Math.floor(Number(opts.earlyStopTarget) || 0)
+  const earlyStopTarget = earlyStopRaw >= 8 ? earlyStopRaw : 0
+  const earlyStopAt = earlyStopTarget > 0 ? earlyStopTarget + 6 : 0
+  const parentSignal = opts.signal
+  const aborted = () => Boolean(parentSignal?.aborted)
+  /** @type {(unknown | null)[]} */
+  const pagesByIndex = Array.from({ length: n }, () => null)
+  /** @type {{ page: number, error: string, transient?: boolean }[]} */
   const failures = []
-  for (let i = 1; i <= n; i += 1) {
-    const label = `Gemini page ${i}/${n}`
-    opts.report?.(20 + Math.round(((i - 1) / Math.max(1, n)) * 72), label)
-    const pageCtl = new AbortController()
-    const pageTimer = setTimeout(() => pageCtl.abort(), pageTimeoutMs)
+  let finished = 0
+  let activeConcurrency = initialConcurrency
+  let gatewayPressure = 0
+  let earlyStopped = false
+  const countQuestionsSoFar = () => {
+    const pages = pagesByIndex.filter(Boolean)
+    if (!pages.length) return 0
     try {
-      const cloud = await extractPage(i, pageCtl.signal)
-      if (cloud) pages.push(cloud)
-    } catch (e) {
-      const errMsg = e instanceof Error ? e.message : String(e ?? 'page failed')
-      failures.push({ page: i, error: errMsg })
-      opts.report?.(
-        20 + Math.round((i / Math.max(1, n)) * 72),
-        `Failed at page ${i}/${n}: ${errMsg.slice(0, 80)}. Continuing remaining pages…`,
-      )
-    } finally {
-      clearTimeout(pageTimer)
+      return mergeGeminiPyqPageExtracts(pages).questions.length
+    } catch {
+      return 0
     }
   }
-  opts.report?.(92, `Gemini finished ${pages.length}/${n} page(s). Parsing questions…`)
-  return { pages, failures, pageCount: n }
+
+  async function attemptOnce(i) {
+    const pageCtl = new AbortController()
+    const onParentAbort = () => pageCtl.abort()
+    if (parentSignal) {
+      if (parentSignal.aborted) pageCtl.abort()
+      else parentSignal.addEventListener('abort', onParentAbort, { once: true })
+    }
+    const pageTimer = setTimeout(() => pageCtl.abort(), pageTimeoutMs)
+    const hardMs = pageTimeoutMs + 2_000
+    try {
+      // Single promise so a failed page never becomes an unhandled rejection
+      // (Promise.race leaves the loser unhandled in Node).
+      return await new Promise((resolve, reject) => {
+        const hardTimer = setTimeout(() => {
+          pageCtl.abort()
+          reject(
+            Object.assign(
+              new Error(`Gemini page ${i} timed out after ${Math.round(pageTimeoutMs / 1000)}s`),
+              { name: 'AbortError', code: 'PYQ_PAGE_TIMEOUT' },
+            ),
+          )
+        }, hardMs)
+        Promise.resolve()
+          .then(() => extractPage(i, pageCtl.signal))
+          .then(
+            (value) => {
+              clearTimeout(hardTimer)
+              resolve(value)
+            },
+            (err) => {
+              clearTimeout(hardTimer)
+              reject(err)
+            },
+          )
+      })
+    } finally {
+      clearTimeout(pageTimer)
+      parentSignal?.removeEventListener?.('abort', onParentAbort)
+    }
+  }
+
+  /**
+   * @param {number} i
+   * @param {{ quietStart?: boolean, maxExtraAttempts?: number }} [runOpts]
+   */
+  async function runOne(i, runOpts = {}) {
+    if (aborted()) {
+      return { page: i, ok: false, retried: false, transientFail: true, skipped: true }
+    }
+    if (!runOpts.quietStart) {
+      opts.report?.(20 + Math.round((finished / Math.max(1, n)) * 72), `Gemini page ${i}/${n}`)
+    }
+    const maxExtra = Number.isFinite(runOpts.maxExtraAttempts)
+      ? Math.max(0, Number(runOpts.maxExtraAttempts))
+      : retryWaits.length
+    let lastErrMsg = 'page failed'
+    let lastTransient = false
+    for (let attempt = 0; attempt <= maxExtra; attempt += 1) {
+      if (aborted()) break
+      try {
+        const cloud = await attemptOnce(i)
+        if (cloud) pagesByIndex[i - 1] = cloud
+        const failIdx = failures.findIndex((f) => f.page === i)
+        if (failIdx >= 0) failures.splice(failIdx, 1)
+        if (attempt > 0) {
+          opts.report?.(
+            20 + Math.round(((finished + 1) / Math.max(1, n)) * 72),
+            `Recovered page ${i}/${n} after retry. Continuing…`,
+          )
+        }
+        return { page: i, ok: true, retried: attempt > 0, transientFail: false }
+      } catch (e) {
+        lastErrMsg = e instanceof Error ? e.message : String(e ?? 'page failed')
+        lastTransient = isPyqGeminiPageTransientError(e) || isPyqGeminiPageTransientError(lastErrMsg)
+        // Blank / instruction pages often return empty — one retry is enough; more burns minutes.
+        const emptyReply = /empty response|VISION_EMPTY/i.test(lastErrMsg)
+        if (emptyReply && attempt >= 1) {
+          lastTransient = false
+          break
+        }
+        if (!lastTransient || attempt >= maxExtra || aborted()) break
+        const waitMs = retryWaits[Math.min(attempt, Math.max(0, retryWaits.length - 1))] || 2_000
+        opts.report?.(
+          20 + Math.round((finished / Math.max(1, n)) * 72),
+          emptyReply
+            ? `Retrying page ${i}/${n} after empty AI reply…`
+            : `Retrying page ${i}/${n} after gateway error…`,
+        )
+        await sleepPyqGeminiMs(waitMs, parentSignal)
+      }
+    }
+    const existing = failures.find((f) => f.page === i)
+    if (existing) {
+      existing.error = lastErrMsg
+      existing.transient = lastTransient
+    } else {
+      failures.push({ page: i, error: lastErrMsg, transient: lastTransient })
+    }
+    opts.report?.(
+      20 + Math.round(((finished + 1) / Math.max(1, n)) * 72),
+      `Failed at page ${i}/${n}: ${lastErrMsg.slice(0, 80)}. Continuing remaining pages…`,
+    )
+    return { page: i, ok: false, retried: maxExtra > 0, transientFail: lastTransient }
+  }
+
+  let next = 1
+  while (next <= n && !aborted() && !earlyStopped) {
+    const batchSize = Math.max(1, Math.min(activeConcurrency, n - next + 1))
+    const batchPages = []
+    for (let k = 0; k < batchSize; k += 1) batchPages.push(next + k)
+    next += batchSize
+    const batchResults = await Promise.all(batchPages.map((i) => runOne(i)))
+    finished += batchResults.length
+    const pressureHit =
+      batchResults.some((r) => !r.ok && r.transientFail) || batchResults.some((r) => r.retried && r.ok)
+    if (pressureHit) {
+      gatewayPressure += 1
+      activeConcurrency = Math.max(1, Math.ceil(activeConcurrency / 2))
+    } else if (
+      gatewayPressure > 0 &&
+      batchResults.every((r) => r.ok) &&
+      activeConcurrency < initialConcurrency
+    ) {
+      activeConcurrency = Math.min(initialConcurrency, activeConcurrency + 1)
+      gatewayPressure = Math.max(0, gatewayPressure - 1)
+    }
+    if (earlyStopAt > 0) {
+      const soFar = countQuestionsSoFar()
+      if (soFar >= earlyStopAt) {
+        earlyStopped = true
+        opts.report?.(
+          20 + Math.round((finished / Math.max(1, n)) * 72),
+          `Gemini has ~${soFar} questions (target ${earlyStopTarget}) — skipping remaining pages…`,
+        )
+      }
+    }
+  }
+
+  const retryList = earlyStopped
+    ? []
+    : failures
+        .filter((f) => f.transient !== false && pagesByIndex[f.page - 1] == null)
+        .map((f) => f.page)
+        .sort((a, b) => a - b)
+        .slice(0, finalRetryMax)
+  if (retryList.length && !aborted()) {
+    opts.report?.(
+      20 + Math.round((finished / Math.max(1, n)) * 72),
+      `Retrying ${retryList.length} failed page(s) at low concurrency…`,
+    )
+    await sleepPyqGeminiMs(finalRetryWaitMs, parentSignal)
+  }
+  for (const i of retryList) {
+    if (aborted()) break
+    await runOne(i, { quietStart: true, maxExtraAttempts: 1 })
+  }
+
+  const pages = pagesByIndex.filter(Boolean)
+  const leftover = failures.filter((f) => pagesByIndex[f.page - 1] == null)
+  failures.length = 0
+  failures.push(...leftover)
+  opts.report?.(
+    92,
+    aborted() || earlyStopped
+      ? `Gemini stopped early with ${pages.length}/${n} page(s). Parsing what we have…`
+      : `Gemini finished ${pages.length}/${n} page(s). Parsing questions…`,
+  )
+  return { pages, failures, pageCount: n, aborted: aborted(), earlyStopped }
 }
 
 /**
@@ -1298,9 +2079,12 @@ async function extractPyqPagesWithGemini(file, args) {
   }
   const { openPdfFromFileOrThrow } = await import('./pdfDocumentCache.js')
   const { renderPdfPageToDataUrl } = await import('./pdfPageRender.js')
-  args.report?.(8, 'Gemini page 1/24')
+  args.report?.(8, 'Gemini reading PDF pages…')
   const { pdf, numPages } = await openPdfFromFileOrThrow(file)
   const pagesToTry = Math.min(numPages, args.maxPages, PYQ_GEMINI_PDF_MAX_PAGES)
+  const confirmed = confirmedExpectedFromMeta(args)
+  const catalog = pyqExamCatalogQuestionTarget(args.exam)
+  const earlyStopTarget = Math.max(confirmed || 0, catalog || 0)
   const ran = await runPyqGeminiPageJobs(
     pagesToTry,
     async (i, pageSignal) => {
@@ -1313,7 +2097,14 @@ async function extractPyqPagesWithGemini(file, args) {
         skipRetry: true,
       })
     },
-    { report: args.report, garbled: args.garbled, pageTimeoutMs: PYQ_GEMINI_PAGE_TIMEOUT_MS },
+    {
+      report: args.report,
+      garbled: args.garbled,
+      pageTimeoutMs: args.pageTimeoutMs || PYQ_GEMINI_PAGE_TIMEOUT_MS,
+      concurrency: args.concurrency || PYQ_GEMINI_PAGE_CONCURRENCY,
+      signal: args.signal,
+      ...(earlyStopTarget >= 8 ? { earlyStopTarget } : {}),
+    },
   )
   const merged = mergeGeminiPyqPageExtracts(ran.pages)
   return {
@@ -1323,6 +2114,7 @@ async function extractPyqPagesWithGemini(file, args) {
     pageCount: pagesToTry,
     engine: merged.engine,
     failures: ran.failures,
+    aborted: ran.aborted === true,
   }
 }
 
@@ -1410,14 +2202,92 @@ export async function extractPyqFileWithGemini(file, onProgress, opts = {}) {
     if (extracted?.mathpixMissing) {
       throw pyqMathpixRequiredError()
     }
-    const parseText = String(extracted?.text ?? '').trim()
-    const questions = Array.isArray(extracted?.questions) ? extracted.questions : []
+    let parseText = String(extracted?.text ?? '').trim()
+    let questions = Array.isArray(extracted?.questions) ? extracted.questions : []
     if (!parseText && !questions.length) {
       throw pyqMathpixRequiredError()
     }
+    let cloudNote = String(extracted?.cloudNote || '')
+    let engine = 'mathpix'
+    let geminiPageRescue = false
+    const exam = String(opts.exam || '')
+    if (
+      isPdfFile(file) &&
+      exam &&
+      mathpixOcrNeedsGeminiPageRescue(exam, parseText, questions.length)
+    ) {
+      report(72, 'Mathpix found too few questions — Gemini reading every page…')
+      // Extend the wall clock for a full-paper page rescue (40+ page Advanced PDFs).
+      clearTimeout(ownTimer)
+      const rescueMs = Math.max(
+        timeoutMs,
+        Number(opts.rescueTimeoutMs) || PYQ_GEMINI_PAGE_RESCUE_TIMEOUT_MS,
+      )
+      const rescueTimer = setTimeout(() => ownCtl.abort(), rescueMs)
+      try {
+        const gemini = await extractPyqPagesWithGemini(file, {
+          maxPages: PYQ_GEMINI_PDF_MAX_PAGES,
+          report: (pct, label) => report(72 + Math.round((Number(pct) || 0) * 0.26), label),
+          signal,
+          concurrency: PYQ_GEMINI_PAGE_CONCURRENCY,
+          pageTimeoutMs: 22_000,
+          exam,
+          uploadConfirmedExpected: confirmedExpectedFromMeta(opts),
+          expectedQuestionCount: confirmedExpectedFromMeta(opts),
+        })
+        if (gemini.configured) {
+          const geminiQs = Array.isArray(gemini.questions) ? gemini.questions : []
+          const geminiText = String(gemini.text || '').trim()
+          const minKeep = pyqExtractLowCountThreshold(exam)
+          if (
+            geminiQs.length > questions.length + 2 ||
+            (geminiQs.length >= minKeep && geminiQs.length > questions.length)
+          ) {
+            questions = mergeUniquePyqQuestions([
+              questions,
+              geminiQs.map((q) => ({ ...q, text: q.text || q.stem })),
+            ])
+            const catalog = pyqExamCatalogQuestionTarget(exam)
+            const confirmed = confirmedExpectedFromMeta(opts)
+            const trimTo = Math.max(minKeep, confirmed || 0, catalog || 0)
+            if (trimTo >= minKeep && questions.length > trimTo + 2) {
+              questions = trimOverCountPyqQuestions(questions, trimTo)
+            }
+            parseText = combinePyqPreparedOcrText(parseText, geminiText)
+            geminiPageRescue = true
+            engine = 'mathpix+gemini-pages'
+            cloudNote = [
+              cloudNote,
+              `Mathpix had too few questions; Gemini page reading raised the set to ${questions.length}.`,
+            ]
+              .filter(Boolean)
+              .join(' ')
+          } else if (
+            geminiText.length > 400 &&
+            countMathpixQuestionMarkers(geminiText) > countMathpixQuestionMarkers(parseText)
+          ) {
+            parseText = combinePyqPreparedOcrText(parseText, geminiText)
+            geminiPageRescue = true
+            engine = 'mathpix+gemini-pages'
+            cloudNote = [cloudNote, 'Gemini page reading added OCR text Mathpix missed.']
+              .filter(Boolean)
+              .join(' ')
+          }
+        } else {
+          cloudNote = [
+            cloudNote,
+            'Mathpix under-counted this paper; add GEMINI_API_KEY so every page can be read.',
+          ]
+            .filter(Boolean)
+            .join(' ')
+        }
+      } finally {
+        clearTimeout(rescueTimer)
+      }
+    }
     report(100, 'Done')
     return {
-      engine: 'mathpix',
+      engine,
       text: parseText,
       questions,
       ...(extracted?.printedAnswerKey ? { printedAnswerKey: extracted.printedAnswerKey } : {}),
@@ -1427,7 +2297,8 @@ export async function extractPyqFileWithGemini(file, onProgress, opts = {}) {
       textLayerGarbled: false,
       structuredQuestionCount: questions.length,
       instructionText: extracted?.instructionText || '',
-      cloudNote: extracted?.cloudNote || '',
+      cloudNote,
+      ...(geminiPageRescue ? { geminiPageRescue: true } : {}),
     }
   } catch (e) {
     if (e?.code === 'PYQ_VISION_REQUIRED' || e?.code === 'PYQ_API_DOWN' || e?.code === 'PYQ_PDF_OPEN_TIMEOUT' || e?.code === 'PYQ_MATHPIX_REQUIRED' || e?.code === 'MATHPIX_NOT_CONFIGURED') throw e
@@ -1528,7 +2399,8 @@ export function buildExtractionSummaryReport(input = {}) {
   const ocrText = String(input.ocrText ?? '')
   const questions = Array.isArray(input.questions) ? input.questions : []
   const exam = String(input.exam ?? '')
-  const expected = expectedPyqPaperQuestionTarget(exam, input.session, ocrText)
+  const confirmed = confirmedExpectedFromMeta(input)
+  const expected = expectedPyqPaperQuestionTarget(exam, input.session, ocrText, confirmed)
   const ocrCount = inferOcrQuestionCount(ocrText)
   const markers = countMathpixQuestionMarkers(ocrText)
   const ocrFigures = (ocrText.match(/\\includegraphics|cdn\.mathpix\.com/gi) || []).length

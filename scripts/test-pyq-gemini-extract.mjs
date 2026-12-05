@@ -20,6 +20,18 @@ const {
   officialPyqPaperDefaults,
   coercePyqExtractPayload,
   runPyqGeminiPageJobs,
+  countLikelyPyqQuestionsInText,
+  mathpixOcrNeedsGeminiPageRescue,
+  inferOcrQuestionCount,
+  isPyqGeminiPageTransientError,
+  looksLikeWorkedSolutionStem,
+  trimOverCountPyqQuestions,
+  fillMissingPyqMcqOptions,
+  expectedPyqPaperQuestionTarget,
+  defaultUploadExpectedQuestionCount,
+  confirmedExpectedFromMeta,
+  PYQ_GEMINI_PDF_MAX_PAGES,
+  PYQ_GEMINI_PAGE_RETRY_WAITS_MS,
 } = await import('../src/utils/pyqGeminiExtract.js')
 
 const { pyqPaperKey } = await import('../src/utils/pyqSlotMeta.js')
@@ -301,6 +313,38 @@ assert.equal(pulled.options.filter(Boolean).length, 4)
 const gluedOk = validateGeminiPyqExtractItem({ text: glued, options: [] })
 assert.equal(gluedOk.ok, true, gluedOk.error)
 assert.equal(gluedOk.item.options.filter(Boolean).length, 4)
+
+const blankNoGraph = validateGeminiPyqExtractItem({
+  text: goodStem,
+  options: ['', '', '', ''],
+})
+assert.equal(blankNoGraph.ok, false, 'blank options without optionGraph must reject')
+assert.match(String(blankNoGraph.error || ''), /Need exactly 4 options/)
+
+const blankGraphOk = validateGeminiPyqExtractItem({
+  text: 'Which of the following graphs is correct?',
+  options: ['', '', '', ''],
+  regionTypes: ['stemText', 'optionGraph'],
+})
+assert.equal(blankGraphOk.ok, true, blankGraphOk.error)
+
+const filledFromStem = fillMissingPyqMcqOptions({
+  text: 'Let $f(x)=x^2$ then : (A) $0$ (B) $1$ (C) $2$ (D) $4$',
+  options: ['', '', '', ''],
+  questionType: 'single_correct',
+})
+assert.equal(filledFromStem.options.filter((o) => String(o).trim()).length, 4)
+assert.doesNotMatch(String(filledFromStem.text), /\(\s*A\s*\)/)
+
+const filledDup = fillMissingPyqMcqOptions(
+  {
+    text: 'The value of $x$ is',
+    options: ['1', '1', '1', '1'],
+    questionType: 'single_correct',
+  },
+  'The value of $x$ is\n(A) 0\n(B) 1\n(C) 2\n(D) 3\n',
+)
+assert.equal(new Set(filledDup.options.map((o) => String(o).trim())).size, 4)
 
 const merged = mergeGeminiPyqPageExtracts([
   {
@@ -1034,5 +1078,301 @@ assert.ok(reports.length >= 24, 'progress callback must fire for every page')
 assert.ok(reports.some((r) => /1\/24/.test(r.label)))
 assert.ok(reports.some((r) => /24\/24/.test(r.label) || /finished 23\/24/.test(r.label)))
 assert.ok(reports.every((r) => Number.isFinite(r.pct)))
+
+assert.ok(
+  PYQ_GEMINI_PDF_MAX_PAGES >= 40,
+  `Advanced papers are 36–42 pages; max pages must cover them, got ${PYQ_GEMINI_PDF_MAX_PAGES}`,
+)
+
+const concurrentPages = []
+const concurrentJob = await runPyqGeminiPageJobs(
+  8,
+  async (i) => {
+    concurrentPages.push(i)
+    return {
+      engine: 'cloud-vision',
+      text: `Q.${i}`,
+      questions: [{ stem: `Q.${i} Let x=${i}`, options: ['1', '2', '3', '4'] }],
+    }
+  },
+  { concurrency: 4, pageTimeoutMs: 50 },
+)
+assert.equal(concurrentJob.pages.length, 8)
+assert.deepEqual([...concurrentPages].sort((a, b) => a - b), [1, 2, 3, 4, 5, 6, 7, 8])
+
+assert.equal(isPyqGeminiPageTransientError('AI extract failed (HTTP 502): fetch failed'), true)
+assert.equal(isPyqGeminiPageTransientError(Object.assign(new Error('AI extract failed (HTTP 502): fetch failed'), { status: 502 })), true)
+assert.equal(isPyqGeminiPageTransientError('simulated fail at 17'), false)
+assert.ok(Array.isArray(PYQ_GEMINI_PAGE_RETRY_WAITS_MS) && PYQ_GEMINI_PAGE_RETRY_WAITS_MS.length >= 1)
+
+// Page 17 returns HTTP 502 / fetch failed twice, then succeeds — must not strand the paper.
+const rescueAttempts = []
+const rescueReports = []
+const rescueJob = await runPyqGeminiPageJobs(
+  4,
+  async (i) => {
+    if (i !== 2) {
+      return {
+        engine: 'cloud-vision',
+        text: `Q.${i}`,
+        questions: [{ stem: `Q.${i} ok`, options: ['1', '2', '3', '4'] }],
+      }
+    }
+    rescueAttempts.push(i)
+    if (rescueAttempts.length < 3) {
+      throw Object.assign(new Error('AI extract failed (HTTP 502): fetch failed'), { status: 502 })
+    }
+    return {
+      engine: 'cloud-vision',
+      text: 'Q.2 recovered',
+      questions: [{ stem: 'Q.2 recovered', options: ['1', '2', '3', '4'] }],
+    }
+  },
+  {
+    concurrency: 4,
+    pageTimeoutMs: 50,
+    retryWaitsMs: [1, 1],
+    finalRetryWaitMs: 1,
+    report: (_pct, label) => rescueReports.push(String(label ?? '')),
+  },
+)
+assert.equal(rescueJob.failures.length, 0, '502 pages must recover via backoff retry')
+assert.equal(rescueJob.pages.length, 4)
+assert.ok(rescueAttempts.length >= 3, `expected retries before success, got ${rescueAttempts.length}`)
+assert.ok(rescueReports.some((l) => /Retrying page 2\/4/i.test(l)))
+assert.ok(rescueReports.some((l) => /Recovered page 2\/4/i.test(l)))
+
+// Persistent 502: mid-run retries + final low-concurrency sweep, then record failure and continue.
+const stuckAttempts = []
+const stuckJob = await runPyqGeminiPageJobs(
+  3,
+  async (i) => {
+    if (i !== 2) {
+      return {
+        engine: 'cloud-vision',
+        text: `Q.${i}`,
+        questions: [{ stem: `Q.${i}`, options: ['1', '2', '3', '4'] }],
+      }
+    }
+    stuckAttempts.push(Date.now())
+    throw Object.assign(new Error('AI extract failed (HTTP 502): fetch failed'), { status: 502 })
+  },
+  {
+    concurrency: 2,
+    pageTimeoutMs: 50,
+    retryWaitsMs: [1],
+    finalRetryWaitMs: 1,
+  },
+)
+assert.equal(stuckJob.pages.length, 2)
+assert.equal(stuckJob.failures.length, 1)
+assert.equal(stuckJob.failures[0].page, 2)
+assert.ok(stuckAttempts.length >= 3, `expected mid-run + final retry, got ${stuckAttempts.length}`)
+
+// Early-stop: once merged questions reach confirmed target (+ buffer), skip remaining pages.
+const earlyStopPages = []
+const earlyStopJob = await runPyqGeminiPageJobs(
+  40,
+  async (i) => {
+    earlyStopPages.push(i)
+    return {
+      engine: 'cloud-vision',
+      text: `Q.${i}`,
+      questions: [
+        { stem: `Q.${i}a Let x`, options: ['1', '2', '3', '4'] },
+        { stem: `Q.${i}b Let y`, options: ['1', '2', '3', '4'] },
+      ],
+    }
+  },
+  { concurrency: 2, pageTimeoutMs: 50, earlyStopTarget: 51 },
+)
+assert.ok(earlyStopJob.earlyStopped === true, 'must set earlyStopped when target reached')
+assert.ok(
+  earlyStopPages.length < 40,
+  `early-stop must skip remaining pages, ran ${earlyStopPages.length}/40`,
+)
+assert.ok(
+  earlyStopJob.pages.length * 2 >= 51,
+  `early-stop must keep enough questions, pages=${earlyStopJob.pages.length}`,
+)
+
+// Empty VISION: one retry then stop (do not burn full retry budget on blank pages).
+const emptyAttempts = []
+const emptyJob = await runPyqGeminiPageJobs(
+  2,
+  async (i) => {
+    if (i === 1) {
+      return {
+        engine: 'cloud-vision',
+        text: 'Q.1',
+        questions: [{ stem: 'Q.1 ok', options: ['1', '2', '3', '4'] }],
+      }
+    }
+    emptyAttempts.push(i)
+    throw Object.assign(new Error('AI extract failed: empty response from model'), {
+      code: 'VISION_EMPTY',
+    })
+  },
+  {
+    concurrency: 1,
+    pageTimeoutMs: 50,
+    retryWaitsMs: [1, 1, 1],
+    finalRetryWaitMs: 1,
+    finalRetryMax: 8,
+  },
+)
+assert.equal(emptyJob.pages.length, 1)
+assert.equal(emptyJob.failures.length, 1)
+assert.ok(
+  emptyAttempts.length <= 2,
+  `empty VISION must stop after ~1 retry, got ${emptyAttempts.length} attempts`,
+)
+
+// FIITJEE-style booklet: Sol. after each Q also prints (A)–(D). Do not report ~55 when markers are ~31.
+const solBooklet = Array.from({ length: 31 }, (_, i) => {
+  const n = (i % 17) + 1
+  return `\\item[Q.] ${n} Let $x_{${i}}$ be a real. Then
+(A) $0$
+(B) $1$
+(C) $2$
+(D) $3$
+\\item[] Sol. A
+(A) works because
+(B) fails
+(C) fails
+(D) fails`
+}).join('\n\n')
+const likely = countLikelyPyqQuestionsInText(solBooklet)
+const inferred = inferOcrQuestionCount(solBooklet)
+assert.ok(likely <= 40, `Sol. booklet must not inflate likely count, got ${likely}`)
+assert.ok(inferred <= 40, `Sol. booklet must not inflate inferOcr, got ${inferred}`)
+assert.equal(
+  mathpixOcrNeedsGeminiPageRescue('jee-advanced', solBooklet, 31),
+  true,
+  '31 of ~51 Advanced questions must trigger Gemini page rescue',
+)
+assert.equal(
+  mathpixOcrNeedsGeminiPageRescue('jee-advanced', solBooklet, 51),
+  false,
+  'a full Advanced split must not re-run Gemini pages',
+)
+
+const pageRescueExtract = questionsFromOfficialPyqExtract(
+  {
+    engine: 'mathpix+gemini-pages',
+    geminiPageRescue: true,
+    text: solBooklet,
+    questions: Array.from({ length: 51 }, (_, i) => ({
+      stem: `Let $x_{${i + 1}}$ be a real. Then $x$ equals`,
+      options: ['0', '1', '2', '3'],
+      number: i + 1,
+    })),
+  },
+  { exam: 'jee-advanced', year: 2023, session: 'Paper 1', paperLabel: 'JEE Advanced 2023 Paper 1' },
+)
+assert.ok(
+  pageRescueExtract.questions.length >= 48,
+  `Gemini page rescue must keep ~51 cards over thin Mathpix OCR, got ${pageRescueExtract.questions.length}`,
+)
+assert.equal(pageRescueExtract.source, 'gemini-page-rescue')
+assert.equal(pageRescueExtract.summary?.lowCountWarning, false)
+assert.ok(
+  expectedPyqPaperQuestionTarget('jee-advanced', 'Paper 1', solBooklet) === 51,
+  'thin Advanced OCR must still target the full 51-question sitting',
+)
+
+assert.equal(looksLikeWorkedSolutionStem('Sol. A works because (A) is correct'), true)
+assert.equal(looksLikeWorkedSolutionStem('Let $S=(0,1)$. Which of the following is true?'), false)
+
+// Over-count rescue (JA2023P1 lived at 71): keep ~51 real stems, drop Sol. / thin junk.
+const bloated = [
+  ...Array.from({ length: 51 }, (_, i) => ({
+    stem: `Let $x_{${i + 1}}$ be a real. Which of the following is true?`,
+    options: ['0', '1', '2', '3'],
+    number: i + 1,
+  })),
+  ...Array.from({ length: 12 }, (_, i) => ({
+    stem: `Sol. Hence option (A) is correct for case ${i + 1}`,
+    options: ['A', 'B', 'C', 'D'],
+    number: 100 + i,
+  })),
+  ...Array.from({ length: 8 }, (_, i) => ({
+    stem: `Therefore the correct choice is (B) in part ${i + 1}`,
+    options: ['1', '2'],
+    number: 200 + i,
+  })),
+]
+const trimmed = trimOverCountPyqQuestions(bloated, 51)
+assert.equal(trimmed.length, 51, `trimOverCount must keep 51, got ${trimmed.length}`)
+assert.ok(
+  trimmed.every((q) => !looksLikeWorkedSolutionStem(q.stem)),
+  'trimOverCount must drop Sol./Hence worked-solution stems',
+)
+
+const pageRescueOver = questionsFromOfficialPyqExtract(
+  {
+    engine: 'mathpix+gemini-pages',
+    geminiPageRescue: true,
+    text: solBooklet,
+    questions: bloated,
+  },
+  { exam: 'jee-advanced', year: 2023, session: 'Paper 1', paperLabel: 'JEE Advanced 2023 Paper 1' },
+)
+assert.ok(
+  pageRescueOver.questions.length >= 48 && pageRescueOver.questions.length <= 53,
+  `Gemini over-count must converge near 51, got ${pageRescueOver.questions.length}`,
+)
+assert.equal(pageRescueOver.source, 'gemini-page-rescue')
+assert.ok(
+  pageRescueOver.summary?.expected === 51,
+  `summary.expected must stay 51, got ${pageRescueOver.summary?.expected}`,
+)
+
+// Upload-time Paper facts: confirmed count wins over OCR-inflated markers (~70).
+assert.equal(defaultUploadExpectedQuestionCount('jee-advanced', 'Paper 1'), 51)
+assert.equal(defaultUploadExpectedQuestionCount('jee-main', 'January Session'), 90)
+assert.equal(confirmedExpectedFromMeta({ uploadConfirmedExpected: 51 }), 51)
+assert.equal(confirmedExpectedFromMeta({ expectedQuestionCount: 7 }), 0)
+const inflatedOcr = `${'Sol. option (A)\n'.repeat(40)}${'\\item[Q.] 1\n'.repeat(72)}`
+assert.equal(
+  expectedPyqPaperQuestionTarget('jee-advanced', 'Paper 1', inflatedOcr, 51),
+  51,
+  'upload-confirmed 51 must beat inflated OCR',
+)
+const historical54Ocr = Array.from({ length: 54 }, (_, i) => `\\item[Q.] ${i + 1}\nStem ${i + 1}`).join('\n')
+assert.equal(
+  expectedPyqPaperQuestionTarget('jee-advanced', 'Paper 1', historical54Ocr),
+  54,
+  'historical 54-question Advanced OCR must not be clamped to catalog 51',
+)
+assert.equal(
+  expectedPyqPaperQuestionTarget('jee-advanced', 'Paper 1', inflatedOcr),
+  51,
+  'severe OCR inflation (~72) without confirmation still clamps to catalog 51',
+)
+const pageRescueConfirmed = questionsFromOfficialPyqExtract(
+  {
+    engine: 'mathpix+gemini-pages',
+    geminiPageRescue: true,
+    text: solBooklet,
+    questions: bloated,
+  },
+  {
+    exam: 'jee-advanced',
+    year: 2023,
+    session: 'Paper 1',
+    paperLabel: 'JEE Advanced 2023 Paper 1',
+    uploadConfirmedExpected: 51,
+  },
+)
+assert.ok(
+  pageRescueConfirmed.questions.length >= 48 && pageRescueConfirmed.questions.length <= 53,
+  `upload-confirmed extract must land near 51, got ${pageRescueConfirmed.questions.length}`,
+)
+assert.equal(
+  pageRescueConfirmed.summary?.expected,
+  51,
+  `confirmed extract summary.expected must be 51, got ${pageRescueConfirmed.summary?.expected}`,
+)
 
 console.log('test-pyq-gemini-extract: ok')

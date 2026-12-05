@@ -13,6 +13,7 @@ import {
   factTypeOfCard,
   isMatrixGridCard,
 } from './matrixGridPyq.js'
+import { solutionIsOnlyPrintedKeyLine } from './printedAnswerKey.js'
 
 const OPENING = /^Then\b/
 
@@ -103,6 +104,19 @@ function cardHasFigure(q) {
     return false
   }
 }
+
+/** True when solution text expects a drawing. */
+function solutionMentionsFigure(solution) {
+  return /\b(?:figure|diagram|graph|shown below|as shown|see (?:the )?(?:fig|figure))\b/i.test(
+    String(solution ?? ''),
+  )
+}
+
+function solutionHasFigure(solution) {
+  const s = String(solution ?? '')
+  return /\\includegraphics|!\[[^\]]*\]\([^)]+\)|cdn\.mathpix|original-crop|data:image\//i.test(s)
+}
+
 
 /** Where one question's scan text ends: the next Q number, a section heading, the next stem/paragraph, the printed "Answer: [0.7 to 0.8]" / "Ans. +1" key, Sol., or a starred next item (*86.). */
 const QUESTION_END =
@@ -306,7 +320,15 @@ export function reviewOfficialPyqCards(questions, ocr = '', facts = null, checkO
       if (reasons.length) fails.push({ n, reason: reasons[0] })
       return
     }
-    for (const part of [text, passage, ...opts]) {
+    const solution = String(q.solution ?? '')
+    // Stub solutions truncate mid-$…$ on purpose (deepSolutionGenerator / old fixtures
+    // mis-tagged from_paper). Only real worked solutions must draw.
+    const stubSolution =
+      String(q.solutionSource || '') === 'draft' ||
+      /replace with full working before publish/i.test(solution) ||
+      (/\bQuick eliminations\b/i.test(solution) && /…/.test(solution))
+    const drawParts = stubSolution ? [text, passage, ...opts] : [text, passage, ...opts, solution]
+    for (const part of drawParts) {
       const draw = mathDrawFailure(part)
       if (draw) {
         reasons.push(draw === 'draw failure' ? 'The math did not draw' : draw === 'leftover TeX' ? 'TeX is still showing after drawing' : draw)
@@ -343,6 +365,14 @@ export function reviewOfficialPyqCards(questions, ocr = '', facts = null, checkO
     if (!adminSlots && OPENING.test(text.trim()) && !passage) reasons.push('This question has no passage')
     if (/shown in the figure/i.test(text) && !cardHasFigure(q)) {
       reasons.push('The question says shown in the figure, and there is no figure')
+    }
+    // Key-only Ans. lines often keep OCR bleed like "as shown in the figure" with no drawing.
+    if (
+      solutionMentionsFigure(solution) &&
+      !solutionHasFigure(solution) &&
+      !solutionIsOnlyPrintedKeyLine(solution)
+    ) {
+      reasons.push('The solution needs a figure — crop from the page and place on Solution')
     }
     const answer = answerNotInOptions(q)
     if (answer) reasons.push(answer)

@@ -22,9 +22,20 @@ export function isOfficialPyqPlaceholder(q) {
 
 /** @param {unknown} paper */
 export function officialPyqExpectedTotal(paper) {
+  // Confirmed admin Paper facts win (handled via paperFacts after confirm).
   const storedFacts = paper?.paperFacts
+  if (storedFacts?.known && storedFacts?.source === 'admin' && Number(storedFacts.expectedQuestionCount) >= 8) {
+    return Number(storedFacts.expectedQuestionCount)
+  }
+  // Upload-time confirmation (before full section facts) beats OCR-inflated counts.
+  const uploadConfirmed = Number(paper?.uploadConfirmedExpected)
+  if (Number.isFinite(uploadConfirmed) && uploadConfirmed >= 8) return uploadConfirmed
   if (storedFacts?.known && Number(storedFacts.expectedQuestionCount) >= 8) {
     return Number(storedFacts.expectedQuestionCount)
+  }
+  const storedExpected = Number(paper?.expectedQuestionCount)
+  if (Number.isFinite(storedExpected) && storedExpected >= 8 && paper?.uploadConfirmedExpected) {
+    return storedExpected
   }
   const ocr = String(paper?.preparedText ?? '').trim()
   if (ocr.length >= 80) {
@@ -165,40 +176,61 @@ function slotFingerprint(text) {
 }
 
 /**
- * Drop a consecutive reprint of the same printed number + same stem.
+ * Drop reprints of the same stem (consecutive same printed number, or any later
+ * exact fingerprint match). Keeps the stronger/earlier card so subject slots are
+ * not filled with Physics reprints after a Gemini over-count trim.
  * @param {unknown[]} questions
  */
 export function dedupeUploadQuestionSlots(questions) {
   const list = Array.isArray(questions) ? questions : []
   const out = []
+  const seenStem = new Set()
   for (const q of list) {
     if (!q || typeof q !== 'object') continue
     const prev = out[out.length - 1]
     const prevN = Number(prev?.printedNumber ?? prev?.questionNumber ?? prev?.pyqSlot)
     const nextN = Number(q?.printedNumber ?? q?.questionNumber ?? q?.pyqSlot)
+    const fp = slotFingerprint(q.text)
     const sameNum = prev && prevN > 0 && prevN === nextN
-    const sameStem =
-      prev && slotFingerprint(prev.text) && slotFingerprint(prev.text) === slotFingerprint(q.text)
+    const sameStem = prev && fp && fp === slotFingerprint(prev.text)
     if (sameNum && sameStem) continue
+    if (fp.length >= 24 && seenStem.has(fp)) continue
+    if (fp.length >= 24) seenStem.add(fp)
     out.push(q)
   }
   return assignUniqueOfficialPyqNumbers(out)
 }
 
 /**
- * Sequential paper numbers 1..N. Two real cards that OCR both labelled "6"
- * stay two cards — only the label is rewritten so 7 is not skipped.
+ * Sequential paper slots 1..N. Two real cards that OCR both labelled "6"
+ * stay two cards — pyqSlot / questionNumber are rewritten so Missing-Q does
+ * not treat duplicate OCR numbers as holes.
+ *
+ * printedNumber keeps the OCR label, including restart-paper repeats
+ * (Physics/Chem/Math each print Q.1). Accidental back-to-back OCR dups
+ * inside one subject run (6,6,8) rewrite the later printedNumber to the
+ * sequential slot so figure/OCR-span lookup stays unique in that run.
  * @param {unknown[]} questions
  */
 export function assignUniqueOfficialPyqNumbers(questions) {
   const list = Array.isArray(questions) ? questions : []
+  /** @type {Set<number>} */
+  const usedInRun = new Set()
+  let prevRaw = 0
   return list.map((q, i) => {
-    const printed = Number(q?.printedNumber ?? q?.questionNumber ?? q?.pyqSlot)
+    const n = i + 1
+    const rawPrinted = Number(q?.printedNumber ?? q?.questionNumber ?? q?.pyqSlot)
+    let printed = Number.isFinite(rawPrinted) && rawPrinted > 0 ? rawPrinted : n
+    // Subject restart: printed drops sharply (…17, then 1…) — allow Q.1 again.
+    if (prevRaw > 0 && printed > 0 && printed + 2 < prevRaw) usedInRun.clear()
+    if (usedInRun.has(printed)) printed = n
+    usedInRun.add(printed)
+    prevRaw = Number.isFinite(rawPrinted) && rawPrinted > 0 ? rawPrinted : printed
     return {
       ...q,
-      pyqSlot: i + 1,
-      questionNumber: i + 1,
-      printedNumber: Number.isFinite(printed) && printed > 0 ? printed : i + 1,
+      pyqSlot: n,
+      questionNumber: n,
+      printedNumber: printed,
     }
   })
 }

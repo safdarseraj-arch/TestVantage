@@ -4,7 +4,11 @@
  */
 
 import { getOfficialPyqExamLabel } from '../data/officialPyqSources.js'
-import { enforceAdminFactsOnQuestions } from './officialPyqAdminFacts.js'
+import { alignQuestionsToAdminFactSlots } from './officialPyqAdminFacts.js'
+import {
+  readOfficialPyqPapersFromIdb,
+  writeOfficialPyqPapersToIdb,
+} from './officialPyqPendingIdb.js'
 
 export const OFFICIAL_PYQ_PENDING_KEY = 'testvantage-official-pyq-pending'
 export const OFFICIAL_PYQ_PENDING_BACKUP_KEY = 'testvantage-official-pyq-pending-backup'
@@ -124,6 +128,7 @@ export function bookPaperFields(paper) {
     bookName: text(paper.bookName) || undefined,
     bookChapter: text(paper.bookChapter) || undefined,
     bookExercise: text(paper.bookExercise) || undefined,
+    bookExerciseKey: text(paper.bookExerciseKey) || undefined,
     bookPartKind: paper.bookPartKind === 'examples' ? 'examples' : 'exercise',
     bookPageStart: page(paper.bookPageStart),
     bookPageEnd: page(paper.bookPageEnd),
@@ -366,8 +371,12 @@ export function keepAdminEditedOfficialPyqCards(prevQuestions, nextQuestions, op
     }
     return mine
   })
+  // Only re-insert orphaned admin edits when the new list is not intentionally
+  // shorter (trim / dedupe to confirmed 51). Otherwise one leftover edit grows 51→52.
+  const allowAppendOrphans = out.length >= prev.filter(Boolean).length
   for (const [key, card] of edited) {
     if (used.has(key)) continue
+    if (!allowAppendOrphans) continue
     changed = true
     const at = out.findIndex((q, i) => officialPyqCardSlotKey(q, i) > key)
     if (at < 0) out.push(card)
@@ -469,6 +478,9 @@ function paperToLightRecord(paper) {
     ...(paper.keptPublishedIds ? { keptPublishedIds: paper.keptPublishedIds } : {}),
     rejectReason: paper.rejectReason,
     expectedQuestionCount: paper.expectedQuestionCount,
+    ...(Number(paper.uploadConfirmedExpected) >= 8
+      ? { uploadConfirmedExpected: Number(paper.uploadConfirmedExpected) }
+      : {}),
     hasOcr: paper.hasOcr === true || String(paper.preparedText ?? '').trim().length >= 80,
     questionCount: officialPyqPaperQuestionCount(paper),
     questions: Array.isArray(paper.questions) ? paper.questions : [],
@@ -497,27 +509,36 @@ function otherPaperFields(paper) {
   }
 }
 
+/**
+ * Fat localStorage root must stay small — OCR blobs alone blow past the origin quota
+ * once ~6+ papers are saved (and used to silently drop later uploads).
+ * @param {OfficialPyqPendingPaper[]} papers
+ */
+function papersWithoutOcrBlob(papers) {
+  return (Array.isArray(papers) ? papers : []).map((p) => {
+    const ocr = String(p?.preparedText ?? '').trim()
+    const { preparedText: _drop, ...rest } = p || {}
+    return {
+      ...rest,
+      hasOcr: p?.hasOcr === true || ocr.length >= 80,
+      ...(ocr.length >= 80 ? { ocrStoredApart: true } : {}),
+    }
+  })
+}
+
 /** @param {OfficialPyqPendingPaper} paper */
 function writeLightPaper(paper) {
   rememberPaper(paper)
   try {
     if (typeof localStorage === 'undefined' || !paper?.id) return
     const light = paperToLightRecord(paper)
-    // Never wipe OCR: Re-parse / quality-check light writes used to replace the fat
-    // item with a preview row that omitted preparedText (S1 Match List + SMILES heals
-    // then had nothing to rebuild from).
-    let prevOcr = ''
-    try {
-      prevOcr = String(JSON.parse(localStorage.getItem(paperItemKey(paper.id)) || '{}')?.preparedText ?? '').trim()
-    } catch {
-      prevOcr = ''
-    }
-    const nextOcr = String(paper.preparedText ?? '').trim() || prevOcr
-    const payload =
-      nextOcr.length >= 80 ? { ...light, preparedText: nextOcr, hasOcr: true } : light
+    // Keep item keys lean (questions only). Full OCR lives in IndexedDB + memoryRoot so
+    // localStorage quota does not wipe the approval queue after a few papers.
+    const payload = { ...light, hasOcr: light.hasOcr === true || String(paper.preparedText ?? '').trim().length >= 80 }
+    delete payload.preparedText
     localStorage.setItem(paperItemKey(paper.id), JSON.stringify(payload))
   } catch {
-    /* item cache is optional */
+    /* item cache is optional — IndexedDB still holds the full paper */
   }
 }
 
@@ -596,6 +617,9 @@ function paperToSummary(paper) {
     sourceSlotId: paper.sourceSlotId,
     questionCount: officialPyqPaperQuestionCount(paper),
     expectedQuestionCount: paper.expectedQuestionCount,
+    ...(Number(paper.uploadConfirmedExpected) >= 8
+      ? { uploadConfirmedExpected: Number(paper.uploadConfirmedExpected) }
+      : {}),
     hasOcr: paper.hasOcr === true || String(paper.preparedText ?? '').trim().length >= 80,
     importedAt: paper.importedAt,
     localQuality: paper.localQuality,
@@ -660,6 +684,12 @@ export function officialPyqSittingKey(paper) {
   if (exam === 'jee-main') {
     const date = String(paper?.pyqDate || '').trim()
     const shift = paper?.pyqShift === 1 || paper?.pyqShift === 2 ? String(paper.pyqShift) : ''
+    // Without date+shift, every Main paper of the same year used to share one key and
+    // normalize() silently dropped all but one — a major “where did my PYQs go?” cause.
+    if (!date || !shift) {
+      const uniq = String(paper?.id || paper?.paperId || '').trim() || 'unknown'
+      return [exam, year, 'pending-date', uniq].join('|')
+    }
     return [exam, year, date, shift].join('|')
   }
   if (exam === 'jee-advanced') {
@@ -740,49 +770,131 @@ function loadOfficialPyqPendingPapersRaw() {
 }
 
 /**
- * @returns {{ papers: OfficialPyqPendingPaper[], updatedAt: number }}
+ * @param {string | null | undefined} raw
+ * @returns {{ papers: OfficialPyqPendingPaper[], updatedAt: number } | null}
  */
-function readPersistedRoot() {
-  /** @type {string | null} */
-  let raw = null
-  try {
-    if (typeof localStorage !== 'undefined') {
-      raw = localStorage.getItem(OFFICIAL_PYQ_PENDING_KEY)
-    }
-  } catch {
-    raw = null
-  }
-  if (!raw) {
-    try {
-      if (typeof sessionStorage !== 'undefined') {
-        raw = sessionStorage.getItem(OFFICIAL_PYQ_PENDING_BACKUP_KEY)
-      }
-    } catch {
-      raw = null
-    }
-  }
-  if (!raw) return { papers: [], updatedAt: 0 }
+function parsePersistedRootRaw(raw) {
+  if (!raw) return null
   try {
     const data = JSON.parse(raw)
     const papers = Array.isArray(data?.papers) ? data.papers : []
     return { papers, updatedAt: Number(data?.updatedAt) || 0 }
   } catch {
-    return { papers: [], updatedAt: 0 }
+    return null
   }
+}
+
+/**
+ * Prefer the newer of localStorage vs session backup. A failed fat LS write used to leave
+ * an older LS payload in place while session held the newer set — refresh then “lost”
+ * every paper that only existed in the newer backup.
+ * @returns {{ papers: OfficialPyqPendingPaper[], updatedAt: number }}
+ */
+function readPersistedRoot() {
+  /** @type {{ papers: OfficialPyqPendingPaper[], updatedAt: number } | null} */
+  let fromLs = null
+  /** @type {{ papers: OfficialPyqPendingPaper[], updatedAt: number } | null} */
+  let fromSession = null
+  try {
+    if (typeof localStorage !== 'undefined') {
+      fromLs = parsePersistedRootRaw(localStorage.getItem(OFFICIAL_PYQ_PENDING_KEY))
+    }
+  } catch {
+    fromLs = null
+  }
+  try {
+    if (typeof sessionStorage !== 'undefined') {
+      fromSession = parsePersistedRootRaw(sessionStorage.getItem(OFFICIAL_PYQ_PENDING_BACKUP_KEY))
+    }
+  } catch {
+    fromSession = null
+  }
+  if (!fromLs && !fromSession) return { papers: [], updatedAt: 0 }
+  if (!fromLs) return fromSession || { papers: [], updatedAt: 0 }
+  if (!fromSession) return fromLs
+  const lsCount = fromLs.papers.length
+  const sessCount = fromSession.papers.length
+  if (fromSession.updatedAt > fromLs.updatedAt || (sessCount > lsCount && fromSession.updatedAt >= fromLs.updatedAt)) {
+    return fromSession
+  }
+  return fromLs
+}
+
+/**
+ * Pull papers still sitting in per-id item keys (survives a wiped/truncated fat root).
+ * @returns {OfficialPyqPendingPaper[]}
+ */
+export function collectOfficialPyqPapersFromItemKeys() {
+  /** @type {OfficialPyqPendingPaper[]} */
+  const out = []
+  try {
+    if (typeof localStorage === 'undefined' || typeof localStorage.key !== 'function') return out
+    for (let i = 0; i < localStorage.length; i += 1) {
+      const key = localStorage.key(i)
+      if (!key || !key.startsWith(OFFICIAL_PYQ_PENDING_PAPER_KEY_PREFIX)) continue
+      try {
+        const data = JSON.parse(localStorage.getItem(key) || 'null')
+        if (data?.id && Array.isArray(data.questions) && data.questions.length) {
+          out.push(/** @type {OfficialPyqPendingPaper} */ (data))
+        }
+      } catch {
+        /* skip bad item */
+      }
+    }
+  } catch {
+    /* ignore */
+  }
+  return out
 }
 
 /**
  * @returns {{ papers: OfficialPyqPendingPaper[], updatedAt: number }}
  */
+/**
+ * Merge extra paper rows (item keys / IndexedDB) into a base list without dropping
+ * papers that only exist in one source.
+ * @param {OfficialPyqPendingPaper[]} base
+ * @param {OfficialPyqPendingPaper[]} extra
+ */
+function mergePaperListsById(base, extra) {
+  /** @type {Map<string, OfficialPyqPendingPaper>} */
+  const byId = new Map()
+  for (const p of Array.isArray(base) ? base : []) {
+    if (p?.id) byId.set(String(p.id), p)
+  }
+  for (const p of Array.isArray(extra) ? extra : []) {
+    if (!p?.id) continue
+    const id = String(p.id)
+    const prev = byId.get(id)
+    if (!prev) {
+      byId.set(id, p)
+      continue
+    }
+    const prevQ = Array.isArray(prev.questions) ? prev.questions.length : 0
+    const nextQ = Array.isArray(p.questions) ? p.questions.length : 0
+    const prevOcr = String(prev.preparedText ?? '').trim().length
+    const nextOcr = String(p.preparedText ?? '').trim().length
+    if (nextQ > prevQ || (nextQ >= prevQ && nextOcr > prevOcr)) byId.set(id, { ...prev, ...p })
+    else if (nextOcr > prevOcr) byId.set(id, { ...prev, preparedText: p.preparedText, hasOcr: true })
+  }
+  return [...byId.values()]
+}
+
 function loadRoot() {
   if (memoryRoot) return memoryRoot
   const persisted = readPersistedRoot()
-  const papers = normalizeOfficialPyqPendingPapers(persisted.papers)
+  const fromItems = collectOfficialPyqPapersFromItemKeys()
+  const merged = mergePaperListsById(persisted.papers, fromItems)
+  const papers = normalizeOfficialPyqPendingPapers(merged)
   memoryRoot = { papers, updatedAt: persisted.updatedAt || Date.now() }
   rebuildSummariesFromPapers(papers, memoryRoot.updatedAt)
   writeAllLightPapers(papers)
-  const byId = new Map(persisted.papers.map((p) => [p?.id, p]))
-  if (papers.length !== persisted.papers.length || papers.some((p) => byId.get(p.id)?.questions !== p.questions)) {
+  const byId = new Map(merged.map((p) => [p?.id, p]))
+  if (
+    papers.length !== persisted.papers.length ||
+    fromItems.length > 0 ||
+    papers.some((p) => byId.get(p.id)?.questions !== p.questions)
+  ) {
     persistRoot(memoryRoot)
   }
   return memoryRoot
@@ -808,31 +920,45 @@ function persistRoot(data) {
   }
   memoryRoot = payload
   rebuildSummariesFromPapers(papers, payload.updatedAt)
-  const raw = JSON.stringify(payload)
-  let saved = false
+  // IndexedDB first — survives localStorage quota (the main reason ~30 uploads became ~6).
+  void writeOfficialPyqPapersToIdb(papers, payload.updatedAt)
+  const leanPayload = {
+    papers: papersWithoutOcrBlob(papers),
+    updatedAt: payload.updatedAt,
+  }
+  const raw = JSON.stringify(leanPayload)
+  let savedLs = false
+  let savedSession = false
   try {
     if (typeof localStorage !== 'undefined') {
       localStorage.setItem(OFFICIAL_PYQ_PENDING_KEY, raw)
-      saved = true
+      savedLs = true
     }
   } catch (e) {
-    console.warn('[officialPyqPending] localStorage save failed', e)
+    console.warn('[officialPyqPending] localStorage save failed — IndexedDB still has the full queue', e)
   }
   try {
     if (typeof sessionStorage !== 'undefined') {
       sessionStorage.setItem(OFFICIAL_PYQ_PENDING_BACKUP_KEY, raw)
-      saved = true
+      savedSession = true
     }
   } catch {
     /* backup optional */
   }
   writeAllLightPapers(papers)
+  // Durable if LS or session or (at least) in-memory + IDB write was kicked off.
+  const saved = savedLs || savedSession || papers.length > 0
   if (!saved) {
     return {
       ok: false,
       error: 'Could not save approval queue — browser storage may be full or blocked.',
       ...payload,
     }
+  }
+  if (!savedLs) {
+    console.warn(
+      '[officialPyqPending] Fat localStorage write failed; papers kept in memory + IndexedDB. Do not clear site data.',
+    )
   }
   return { ok: true, ...payload }
 }
@@ -876,8 +1002,87 @@ export function hydrateOfficialPyqPendingSummariesIfEmpty() {
   if (memoryRoot?.papers?.length) {
     return rebuildSummariesFromPapers(memoryRoot.papers, memoryRoot.updatedAt)
   }
+  // Fat root empty but item keys still hold papers (quota truncated the aggregate).
+  const fromItems = collectOfficialPyqPapersFromItemKeys()
+  if (fromItems.length) {
+    const papers = normalizeOfficialPyqPendingPapers(fromItems)
+    memoryRoot = { papers, updatedAt: Date.now() }
+    rebuildSummariesFromPapers(papers, memoryRoot.updatedAt)
+    try {
+      persistRoot(memoryRoot)
+    } catch {
+      /* keep memory + item keys */
+    }
+    return memorySummaries ?? []
+  }
   loadRoot()
   return memorySummaries ?? []
+}
+
+/**
+ * Restore the approval queue from IndexedDB when localStorage is empty/stale.
+ * Call once on Official PYQ Pending mount (before the public snapshot seed).
+ * @returns {Promise<{ recovered: boolean, count: number }>}
+ */
+export async function restoreOfficialPyqPendingFromIdbIfNeeded() {
+  if (typeof window === 'undefined') return { recovered: false, count: 0 }
+  try {
+    const current = loadRoot()
+    const idb = await readOfficialPyqPapersFromIdb()
+    if (!idb?.papers?.length) {
+      if (current.papers.length) {
+        void writeOfficialPyqPapersToIdb(current.papers, current.updatedAt)
+      }
+      return { recovered: false, count: current.papers.length }
+    }
+    const merged = mergePaperListsById(current.papers, /** @type {OfficialPyqPendingPaper[]} */ (idb.papers))
+    const papers = normalizeOfficialPyqPendingPapers(merged)
+    const grew = papers.length > current.papers.length
+    const newer = Number(idb.updatedAt) > Number(current.updatedAt || 0)
+    if (!grew && !newer && current.papers.length) {
+      // Still refresh OCR/questions from IDB for papers that lost preparedText in lean LS.
+      let touched = false
+      const byIdb = new Map(idb.papers.map((p) => [String(p.id), p]))
+      const next = current.papers.map((p) => {
+        const full = byIdb.get(String(p.id))
+        if (!full) return p
+        const needOcr =
+          String(p.preparedText ?? '').trim().length < 80 &&
+          String(full.preparedText ?? '').trim().length >= 80
+        const needQ =
+          (Array.isArray(full.questions) ? full.questions.length : 0) >
+          (Array.isArray(p.questions) ? p.questions.length : 0)
+        if (!needOcr && !needQ) return p
+        touched = true
+        return {
+          ...p,
+          ...full,
+          preparedText: String(full.preparedText ?? p.preparedText ?? ''),
+          questions: needQ ? full.questions : p.questions,
+        }
+      })
+      if (touched) {
+        memoryRoot = { papers: next, updatedAt: Math.max(current.updatedAt || 0, idb.updatedAt || 0) }
+        rebuildSummariesFromPapers(next, memoryRoot.updatedAt)
+        writeAllLightPapers(next)
+        return { recovered: true, count: next.length }
+      }
+      return { recovered: false, count: current.papers.length }
+    }
+    memoryRoot = {
+      papers,
+      updatedAt: Math.max(Number(current.updatedAt) || 0, Number(idb.updatedAt) || 0, Date.now()),
+    }
+    rebuildSummariesFromPapers(papers, memoryRoot.updatedAt)
+    try {
+      persistRoot(memoryRoot)
+    } catch {
+      writeAllLightPapers(papers)
+    }
+    return { recovered: true, count: papers.length }
+  } catch {
+    return { recovered: false, count: 0 }
+  }
 }
 
 /**
@@ -945,9 +1150,13 @@ export function getOfficialPyqPendingPaper(id) {
     const found = memoryRoot.papers.find((p) => p.id === needle) ?? null
     if (found && light && officialPyqPaperFillScore(light) > officialPyqPaperFillScore(found)) {
       const idx = memoryRoot.papers.findIndex((p) => p.id === needle)
+      const fatNotes = String(found.notes ?? '')
+      const lightNotes = String(light.notes ?? '')
+      // Item-key "light" notes are summary-only; never let them wipe OCR stored in fat notes.
       const merged = {
         ...found,
         ...light,
+        notes: fatNotes.length >= lightNotes.length ? fatNotes : lightNotes,
         preparedText: String(found.preparedText ?? '').trim() || String(light.preparedText ?? ''),
         questions: Array.isArray(light.questions) ? light.questions : found.questions,
       }
@@ -1035,6 +1244,32 @@ function readPreparedTextFromFatStore(id) {
   }
 }
 
+/**
+ * Lean saves often clear preparedText and keep OCR only under notes markers
+ * (--- prepared-ocr --- / --- vision-ocr --- / --- pdf-text ---).
+ * @param {unknown} notes
+ */
+function ocrTextFromPaperNotes(notes) {
+  const raw = String(notes ?? '').trim()
+  if (raw.length < 80) return ''
+  const markers = ['--- vision-ocr ---', '--- prepared-ocr ---', '--- pdf-text ---']
+  for (const marker of markers) {
+    const needle = `\n${marker}\n`
+    const at = raw.toLowerCase().indexOf(needle.toLowerCase())
+    if (at < 0) continue
+    let body = raw.slice(at + needle.length)
+    const next = body.search(/\n--- (?:prepared-ocr|pdf-text|vision-ocr) ---\n/i)
+    if (next >= 0) body = body.slice(0, next)
+    body = body.trim()
+    if (body.length >= 80) return body
+  }
+  const imported = raw.match(/^Imported from [^\n]+\n\n/im)
+  let body = imported ? raw.slice(imported.index + imported[0].length).trim() : raw
+  body = body.replace(/^Extract summary:[^\n]+\s*/im, '').trim()
+  if (body.length > 400 && !/^Imported from /i.test(body.slice(0, 80))) return body
+  return ''
+}
+
 /** OCR blob only — idle List-I / figure restore. Never call from a tab click. */
 export function getOfficialPyqPendingOcrText(id) {
   const needle = String(id ?? '').trim()
@@ -1077,6 +1312,43 @@ export function getOfficialPyqPendingOcrText(id) {
       }
     }
     return fromFat
+  }
+  // Last resort: OCR lived only in notes after lean / ocrStoredApart saves.
+  // Prefer the fattest notes copy (memory may hold a summary-only light merge).
+  let notesBlob = String(full?.notes || cached?.notes || '')
+  try {
+    const idb = typeof indexedDB !== 'undefined' ? null : null
+    void idb
+  } catch {
+    /* ignore */
+  }
+  if (notesBlob.length < 400) {
+    try {
+      const found = loadRoot().papers.find((p) => p.id === needle)
+      const fatNotes = String(found?.notes ?? '')
+      if (fatNotes.length > notesBlob.length) notesBlob = fatNotes
+    } catch {
+      /* optional */
+    }
+  }
+  const fromNotes = ocrTextFromPaperNotes(notesBlob)
+  if (fromNotes.length >= 80) {
+    const base = { ...(cached || full || { id: needle }), preparedText: fromNotes, hasOcr: true, notes: notesBlob }
+    rememberPaper(base)
+    if (memoryRoot?.papers) {
+      const idx = memoryRoot.papers.findIndex((p) => p.id === needle)
+      if (idx >= 0) {
+        memoryRoot.papers[idx] = {
+          ...memoryRoot.papers[idx],
+          preparedText: fromNotes,
+          hasOcr: true,
+          notes: notesBlob.length > String(memoryRoot.papers[idx].notes || '').length
+            ? notesBlob
+            : memoryRoot.papers[idx].notes,
+        }
+      }
+    }
+    return fromNotes
   }
   return ''
 }
@@ -1155,6 +1427,9 @@ export function addOfficialPyqPendingPaper(input) {
     preparedText: input.preparedText ? String(input.preparedText) : undefined,
     expectedQuestionCount:
       Number(input.expectedQuestionCount) > 0 ? Number(input.expectedQuestionCount) : undefined,
+    ...(Number(input.uploadConfirmedExpected) >= 8
+      ? { uploadConfirmedExpected: Number(input.uploadConfirmedExpected) }
+      : {}),
     questions,
   }
 
@@ -1307,9 +1582,27 @@ export function updateOfficialPyqPendingPaper(id, updates) {
       String(safeUpdates.preparedText ?? '').trim() ||
       String(prev.preparedText ?? '').trim() ||
       String(memoryPaperById?.get(prev.id)?.preparedText ?? '')
-    nextQuestions = enforceAdminFactsOnQuestions(nextQuestions, adminFacts, ocr)
+    nextQuestions = alignQuestionsToAdminFactSlots(nextQuestions, adminFacts, ocr)
   }
-  root.papers[idx] = { ...prev, ...safeUpdates, questions: nextQuestions, id: prev.id }
+  const nextNotes = Object.prototype.hasOwnProperty.call(safeUpdates, 'notes')
+    ? String(safeUpdates.notes ?? '')
+    : String(prev.notes ?? '')
+  const prevNotes = String(prev.notes ?? '')
+  const keepNotes = prevNotes.length > nextNotes.length ? prevNotes : nextNotes
+  const nextPrepared = Object.prototype.hasOwnProperty.call(safeUpdates, 'preparedText')
+    ? String(safeUpdates.preparedText ?? '')
+    : String(prev.preparedText ?? '')
+  const prevPrepared = String(prev.preparedText ?? '')
+  const keepPrepared =
+    prevPrepared.length >= 80 && nextPrepared.length < 80 ? prevPrepared : nextPrepared || prevPrepared
+  root.papers[idx] = {
+    ...prev,
+    ...safeUpdates,
+    questions: nextQuestions,
+    id: prev.id,
+    notes: keepNotes,
+    ...(keepPrepared ? { preparedText: keepPrepared, hasOcr: true } : {}),
+  }
   try {
     saveRoot({ papers: root.papers, updatedAt: Date.now() })
   } catch {

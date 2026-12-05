@@ -1594,16 +1594,37 @@ async def official_pyq_original_text(paper_id: str) -> dict[str, Any]:
 
 @app.post("/api/official-pyq/original/{paper_id}", tags=["Official PYQ"])
 async def official_pyq_original_upload(paper_id: str, file: UploadFile = File(...)) -> dict[str, Any]:
-    """Store the original paper file for later compare. Does not parse or change questions."""
+    """Store the original paper file for later compare. Does not parse or change questions.
+
+    Saves immediately (so Attach is responsive); watermark wash continues in the background.
+    """
+    import asyncio
+    import logging
+
     import official_pyq_compare as opc
 
     data = await file.read()
     if len(data) > 60 * 1024 * 1024:
         raise HTTPException(status_code=413, detail={"code": "too_large", "message": "File is over 60 MB."})
     try:
-        return {"ok": True, **opc.save_original(paper_id, file.filename or "original.pdf", data)}
+        stored = await asyncio.to_thread(
+            opc.save_original,
+            paper_id,
+            file.filename or "original.pdf",
+            data,
+            wash=False,
+        )
     except ValueError as exc:
         raise _compare_http_error(exc) from exc
+
+    async def _wash_later() -> None:
+        try:
+            await asyncio.to_thread(opc.wash_stored_original, paper_id)
+        except Exception:
+            logging.getLogger("main").exception("Background original wash failed for %s", paper_id)
+
+    asyncio.create_task(_wash_later())
+    return {"ok": True, **stored}
 
 
 @app.get("/api/official-pyq/original/{paper_id}/locate", tags=["Official PYQ"])
@@ -1732,3 +1753,12 @@ async def official_pyq_replica_set(body: OfficialPyqReplicaSetRequest) -> dict[s
         ],
     }
 
+@app.post("/api/upload/classify", tags=["Upload Pipeline"])
+async def upload_classify_pdf(file: UploadFile = File(...)) -> dict[str, Any]:
+    """Fast PyMuPDF pre-OCR classification (question / solutions / institute_combined / book / Hindi-only)."""
+    from upload_classify import classify_pdf_bytes
+
+    data = await file.read()
+    if not data:
+        raise HTTPException(status_code=400, detail="Empty file.")
+    return classify_pdf_bytes(data, filename=file.filename or "")

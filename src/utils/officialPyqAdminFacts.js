@@ -14,6 +14,33 @@ import {
 } from './matrixGridPyq.js'
 import { stripHindiOcr } from './stripHindiOcr.js'
 import { labelNumberedQuestions } from './numberedQuestionMarkers.js'
+import { inferSubjectFromPaperBlob } from './parsePaperSectionMap.js'
+import { makeOfficialPyqPlaceholder } from './officialPyqMissingSlots.js'
+
+/** Subject from stem when OCR tags are missing / facts-stamped (single-hit ok). */
+function contentSubjectGuess(text) {
+  const inferred = String(inferSubjectFromPaperBlob(text) || '').trim().toLowerCase()
+  if (inferred) return inferred
+  const t = String(text ?? '')
+  if (
+    /\bmatrix\b|differentiable|\\mathbb\{R\}|five digit|probability|tan\s*\^?\{?-?1\}|polynomial|determinant|position vectors?|obtuse angled triangle/i.test(
+      t,
+    )
+  ) {
+    return 'mathematics'
+  }
+  if (
+    /electric field|electromagnetic|young.?s|monochromatic|glass slab|radioactive|capacitor|magnetic field/i.test(
+      t,
+    )
+  ) {
+    return 'physics'
+  }
+  if (/\\ce\{|colloids|urea|isomer|molecul|organic|reagent|hybridisation|smiles/i.test(t)) {
+    return 'chemistry'
+  }
+  return ''
+}
 
 export const ADMIN_FACTS_VERSION = 1
 
@@ -481,10 +508,172 @@ export function cutAdminPassagesFromOcr(ocr, slots) {
 }
 
 /**
+ * How well a card's body matches a confirmed facts type (higher = better).
+ * Used to reorder scrambled Gemini/OCR cards before stamping slots.
+ * @param {any} q
+ * @param {string} type
+ */
+export function contentAffinityForFactType(q, type, slotSubject = '') {
+  if (!q || typeof q !== 'object' || q.placeholder === true) return -1000
+  const text = String(q.text ?? '')
+  const opts = (Array.isArray(q.options) ? q.options : []).map((o) => String(o ?? '').trim()).filter(Boolean)
+  const hasList =
+    /(?:List|Column)\s*[-–]?\s*I(?!I)\b/i.test(text) ||
+    /Match\s+(?:each|the)\s+(?:entry|entries|list)/i.test(text)
+  const hasMapping = opts.some((o) => /[PQRS]\s*(?:→|->|\\to\b|\\rightarrow)/i.test(o) || /^\s*[PQRS]\s*[,;]/.test(o))
+  const hasMcq = opts.length >= 3 && !hasMapping
+  const numericalBlank = /(?:______|fill\s+in|nearest\s+integer|\binteger\b)/i.test(text)
+  let score = 0
+  if (type === 'matrix_match' || type === MATRIX_GRID_FACT_TYPE) {
+    if (hasList) score += 50
+    if (hasMapping) score += 40
+    if (hasMcq && !hasList) score -= 35
+    if (!opts.length && !hasList) score -= 20
+  } else if (type === 'integer' || type === 'numerical') {
+    if (!opts.length) score += 45
+    if (numericalBlank) score += 20
+    if (hasMcq) score -= 45
+    if (hasMapping || hasList) score -= 55
+  } else if (type === 'multiple_correct' || type === 'single_correct') {
+    if (hasMcq) score += 40
+    if (hasList || hasMapping) score -= 35
+    if (!opts.length) score -= 25
+  }
+  const want = String(slotSubject || '').trim().toLowerCase()
+  const tagged = String(q.subject || '').trim().toLowerCase()
+  const guessed = contentSubjectGuess(String(q.text ?? q.stem ?? ''))
+  // Override a prior facts stamp only when the body clearly belongs to another subject
+  // (institute reprint parked in the wrong block). Otherwise keep the stamp sticky.
+  let have = tagged
+  if (q.adminEdited !== true && q.adminApproved !== true) {
+    if (String(q.subjectSource || '') === 'admin_facts' && guessed && tagged && guessed !== tagged) {
+      have = guessed
+    } else if (!tagged || tagged === 'unknown') {
+      have = guessed
+    }
+  }
+  if (want && have && have !== 'unknown') {
+    if (have === want) score += 90
+    else score -= 120
+  }
+  return score
+}
+
+/**
+ * Reorder cards so each confirmed slot gets the best-matching body, then stamp
+ * subject/type/passage. Stops false integer/match/MCQ flags from scrambled order.
+ * Never pulls a card across subjects when both sides already have a subject tag.
+ * @param {unknown[]} questions
+ * @param {any} admin
+ * @param {unknown} ocr
+ */
+export function alignQuestionsToAdminFactSlots(questions, admin, ocr) {
+  const list = Array.isArray(questions) ? questions.slice() : []
+  if (!admin?.confirmedAt || list.length < 2) return enforceAdminFactsOnQuestions(list, admin, ocr)
+  const { errors, slots } = validateAdminFacts(adminFactsMatchingScan(admin, ocr))
+  if (errors.length || !slots.length || slots.length !== list.length) {
+    return enforceAdminFactsOnQuestions(list, admin, ocr)
+  }
+  const locked = list.map((q) => q?.adminEdited === true || q?.adminApproved === true)
+  if (locked.every(Boolean)) return enforceAdminFactsOnQuestions(list, admin, ocr)
+
+  const slotSubject = (slot) => String(slot?.subject || '').trim().toLowerCase()
+  // Prefer OCR / sticky facts tags. Override a facts stamp only when the stem
+  // clearly belongs to another subject (institute reprint in the wrong block).
+  const cardSubject = (q, index) => {
+    if (locked[index]) return String(q?.subject || '').trim().toLowerCase()
+    const tagged = String(q?.subject || '').trim().toLowerCase()
+    const guessed = contentSubjectGuess(String(q?.text ?? q?.stem ?? ''))
+    if (String(q?.subjectSource || '') === 'admin_facts') {
+      if (guessed && tagged && guessed !== tagged) return guessed
+      return tagged || guessed
+    }
+    if (tagged && tagged !== 'unknown') return tagged
+    return guessed
+  }
+  const subjectIndexes = new Map()
+  slots.forEach((slot, i) => {
+    const sub = slotSubject(slot)
+    if (!sub) return
+    if (!subjectIndexes.has(sub)) subjectIndexes.set(sub, [])
+    subjectIndexes.get(sub).push(i)
+  })
+
+  /** Greedy within each subject block; never steal another subject's tagged card. */
+  const used = new Set()
+  /** @type {any[]} */
+  const ordered = new Array(list.length)
+  locked.forEach((isLocked, i) => {
+    if (!isLocked) return
+    ordered[i] = list[i]
+    used.add(i)
+  })
+  slots.forEach((slot, slotIndex) => {
+    if (ordered[slotIndex] != null) return
+    const want = slotSubject(slot)
+    const sameSubjectPool = []
+    for (let i = 0; i < list.length; i += 1) {
+      if (used.has(i) || locked[i]) continue
+      const have = cardSubject(list[i], i)
+      if (want && have && have !== 'unknown' && have !== want) continue
+      if (want && subjectIndexes.has(want)) {
+        const block = subjectIndexes.get(want)
+        // Prefer cards already sitting inside this subject's slot range.
+        if (have === want || block.includes(i) || !have || have === 'unknown') {
+          sameSubjectPool.push(i)
+        }
+        continue
+      }
+      sameSubjectPool.push(i)
+    }
+    // Never fall back to other subjects — honest missing slots beat wrong-body reprints.
+    const pool = sameSubjectPool
+    let best = -1
+    let bestScore = -Infinity
+    for (const i of pool) {
+      let score = contentAffinityForFactType(list[i], slot.type, want)
+      // Prefer keeping near-original index (stable; stays inside subject block).
+      score -= Math.min(40, Math.abs(i - slotIndex))
+      const tieBreak = score === bestScore && best >= 0 ? Math.abs(i - slotIndex) - Math.abs(best - slotIndex) : 0
+      if (score > bestScore || (score === bestScore && tieBreak < 0)) {
+        bestScore = score
+        best = i
+      }
+    }
+    if (best >= 0) {
+      used.add(best)
+      ordered[slotIndex] = list[best]
+    }
+  })
+  // Fill holes only with leftovers that still match the slot subject (or unknown).
+  // Otherwise reserve an empty placeholder — do not park Math stems in Chemistry.
+  for (let i = 0; i < ordered.length; i += 1) {
+    if (ordered[i] != null) continue
+    const want = slotSubject(slots[i])
+    let found = -1
+    for (let c = 0; c < list.length; c += 1) {
+      if (used.has(c) || locked[c]) continue
+      const have = cardSubject(list[c], c)
+      if (want && have && have !== 'unknown' && have !== want) continue
+      found = c
+      break
+    }
+    if (found >= 0) {
+      used.add(found)
+      ordered[i] = list[found]
+    } else {
+      ordered[i] = makeOfficialPyqPlaceholder(i + 1, '')
+    }
+  }
+  return enforceAdminFactsOnQuestions(ordered, admin, ocr)
+}
+
+/**
  * Put the confirmed facts on the cards: subject, type, paper part, printed
  * number, and the shared passage of each passage group (cut from the OCR).
  * Cards outside every group lose a leftover passage. A passage the admin typed
  * in the Edit box stays. Does nothing when the card count differs from the facts.
+ * Integer/numerical slots drop leftover MCQ options so facts cannot fight the body.
  * @param {unknown[]} questions
  * @param {any} admin
  * @param {unknown} ocr
@@ -498,13 +687,17 @@ export function enforceAdminFactsOnQuestions(questions, admin, ocr) {
   return list.map((q, i) => {
     if (!q || typeof q !== 'object' || q.placeholder === true) return q
     const slot = slots[i]
-    const next = {
+    let next = {
       ...withFactType(q, slot.type),
       subject: slot.subject,
       subjectSource: 'admin_facts',
       typeSource: 'admin_facts',
       paperPart: slot.part,
       printedNumber: slot.printed,
+    }
+    // Confirmed integer/numerical slots must not keep MCQ/match option shells.
+    if (typeHasNoOptions(slot.type) && Array.isArray(next.options) && next.options.some((o) => String(o ?? '').trim())) {
+      if (q.adminEdited !== true && q.adminApproved !== true) next = { ...next, options: [] }
     }
     if (q.passageSource === 'admin_edit' || q.adminApproved === true) return next
     if (!slot.passage) {
@@ -537,5 +730,5 @@ export function applyAdminFactsToQuestions(questions, admin, ocr) {
   const list = Array.isArray(questions) ? questions : []
   if (!facts) return { questions: list, facts: null }
   const shaped = shapeOfficialPyqDrafts(list, ocr, { facts })
-  return { questions: enforceAdminFactsOnQuestions(shaped.questions, admin, ocr), facts }
+  return { questions: alignQuestionsToAdminFactSlots(shaped.questions, admin, ocr), facts }
 }

@@ -106,6 +106,173 @@ await test('inline layout: question count is 6', () => {
   assert.equal(countMathpixQuestionMarkers(inline), 6)
 })
 
+await test('FIITJEE Sol.-only key: "Sol. C" / "Sol. B, C" / "Sol. 16" become the card answer', async () => {
+  const { readPrintedAnswerAndSolution, cutPrintedSolutionTail } = await import('../src/utils/answerProvenance.js')
+  const one = cutPrintedSolutionTail('(A) 1\n(B) 2\n(C) 3\n(D) 4\n\nSol. C\nWorking shown here.')
+  const read = readPrintedAnswerAndSolution(one.tail)
+  assert.equal(read.answer.correctIndex, 2)
+  assert.match(read.solution, /Working shown/)
+  assert.doesNotMatch(read.solution, /^C\b/)
+
+  const multi = readPrintedAnswerAndSolution('Sol. B, C\nRest of solution.')
+  assert.deepEqual(multi.answer.correctIndices, [1, 2])
+
+  const num = readPrintedAnswerAndSolution('Sol. 16\n$$x=16$$')
+  assert.equal(num.answer.correctInteger, 16)
+
+  const prose = readPrintedAnswerAndSolution("Sol. By Newton's second law the acceleration is 5.")
+  assert.equal(prose.answer.answerSource, 'unknown')
+  assert.match(prose.solution, /Newton/)
+})
+
+await test('FIITJEE Sol. trailing conclusion: SMILES/itemize then "= 6" becomes the integer answer', async () => {
+  const { readPrintedAnswerAndSolution, peelTrailingPrintedSolConclusion } = await import(
+    '../src/utils/answerProvenance.js'
+  )
+  const tail = String.raw`Sol.
+\begin{itemize}
+\item[(i)]
+<smiles>FOF</smiles>
+\item[(ii)]
+<smiles>O=C=C=C=O</smiles>
+\end{itemize}
+Total number of atoms having zero oxidation state $=\mathbf{6}$.`
+  assert.equal(peelTrailingPrintedSolConclusion(tail), '6')
+  const read = readPrintedAnswerAndSolution(tail)
+  assert.equal(read.answer.correctInteger, 6)
+  assert.match(read.solution, /zero oxidation/)
+})
+
+await test('FIITJEE shared paragraph Sol.: \\item[14.] / \\item[15.] keys fill both sibling cards', async () => {
+  const { applySharedPrintedSolAnswers } = await import('../src/utils/mathpixQuestionSplit.js')
+  const raw = String.raw`\section*{MATHEMATICS}
+\section*{PARAGRAPH "I"}
+Consider an obtuse angled triangle ABC on a circle of radius 1.
+*Q.14. Let $a$ be the area of the triangle $ABC$. Then the value of $(64 a)^{2}$ is
+
+\section*{PARAGRAPH "I"}
+Consider an obtuse angled triangle ABC on a circle of radius 1.
+*Q.15. Then the inradius of the triangle $ABC$ is
+Sol. Let $\mathrm{A}>\mathrm{B}>\mathrm{C}$
+$$A-C=\frac{\pi}{2}$$
+\begin{itemize}
+\item[14.] 1008
+Area of $\triangle ABC$ gives $(64 a)^{2}=1008$
+\item[15.] 0.25
+$$\mathrm{r}=0.25$$
+\end{itemize}
+`
+  const items = paperItemsFromMathpixOcr(raw)
+  assert.equal(items.length, 2, `expected 2 cards, got ${items.length}`)
+  assert.equal(items[0].printedNumber, 14)
+  assert.equal(items[1].printedNumber, 15)
+  assert.equal(items[0].correctInteger, 1008)
+  assert.equal(items[1].correctNumerical, 0.25)
+  assert.equal(items[0].answerSource, 'from_paper')
+  assert.equal(items[1].answerSource, 'from_paper')
+  assert.match(String(items[0].solution || items[1].solution), /A>\\mathrm\{B\}|A>B>C|inradius|1008/)
+  const shared = applySharedPrintedSolAnswers([
+    { printedNumber: 14, text: 'area', answerSource: 'unknown' },
+    {
+      printedNumber: 15,
+      text: 'inradius',
+      answerSource: 'unknown',
+      solution: '\\item[14.] 1008\n\\item[15.] 0.25',
+      solutionSource: 'from_paper',
+      printedSolNumberedAnswers: { 14: '1008', 15: '0.25' },
+    },
+  ])
+  assert.equal(shared[0].correctInteger, 1008)
+  assert.equal(shared[1].correctNumerical, 0.25)
+})
+
+await test('OCR supplement harvest: image-only Sol. takes Sol. B from dropped supplement copy', () => {
+  const qBlock = (n, sol, stem = `Stem number ${n} with enough words for a real card about force and motion.`) =>
+    `Q.${n}. ${stem}\n(A) 1\n(B) 2\n(C) 3\n(D) 4\n${sol}\n`
+  const phys = ['\\section*{PHYSICS}', ...Array.from({ length: 17 }, (_, i) => qBlock(i + 1, 'Sol. A\nPad working.'))].join('\n')
+  const chemPrimary = [
+    '\\section*{CHEMISTRY}',
+    ...Array.from({ length: 17 }, (_, i) =>
+      qBlock(
+        i + 1,
+        i + 1 === 3 ? 'Sol.\n![](https://cdn.mathpix.com/cropped/x.png)' : 'Sol. A\nShort working.',
+        i + 1 === 3
+          ? 'In the following reactions, P, Q, R, and S are the major products with enough words.'
+          : `Chemistry stem number ${i + 1} with enough words for a real card.`,
+      ),
+    ),
+  ].join('\n')
+  const chemExtra = [
+    'CHEMISTRY',
+    ...Array.from({ length: 17 }, (_, i) =>
+      qBlock(
+        i + 1,
+        i + 1 === 3 ? 'Sol. B\nFigure working.' : 'Sol. A\nShort working.',
+        i + 1 === 3
+          ? 'In the following reactions, P, Q, R, and S are the major products with enough words.'
+          : `Chemistry stem number ${i + 1} with enough words for a real card.`,
+      ),
+    ),
+  ].join('\n')
+  const merged = `${phys}\n${chemPrimary}\n\n--- ocr supplement ---\n\n${chemExtra}`
+  const cleaned = sanitizeMathpixOcrText(merged)
+  assert.ok(!/ocr supplement/i.test(cleaned), 'supplement body dropped')
+  assert.match(
+    cleaned,
+    /major products with enough words\.[\s\S]{0,120}Sol\.\s*B/,
+    'Sol. B harvested into primary image-only Sol.',
+  )
+  const items = paperItemsFromMathpixOcr(cleaned)
+  const chem3 = items.find((q) => q.printedNumber === 3 && /major products/i.test(String(q.text || '')))
+  assert.ok(chem3, 'chemistry Q.3 card present')
+  assert.equal(chem3.correctIndex, 1, 'supplement Sol. B becomes correctIndex 1')
+})
+
+await test('FIITJEE \\item[] *Q. $8 glued into math peels to Q.8 with Sol. integer answer', () => {
+  const raw = String.raw`\section*{CHEMISTRY}
+\item[Q.] 7 A filler stem with enough words for the card.
+(A) 1
+(B) 2
+(C) 3
+(D) 4
+Sol. C
+\begin{itemize}
+\item[] *Q. $8 \quad \mathrm{H}_{2} \mathrm{~S}$ (5 moles) reacts completely. The value of $(x+y)$ is \_\_\_\_.
+\end{itemize}
+Sol. 18
+\item[Q.] 9 Among the ions below, which is linear?
+(A) 1
+(B) 2
+(C) 3
+(D) 4
+Sol. A
+`
+  const items = paperItemsFromMathpixOcr(raw)
+  assert.equal(items.length, 3, `expected 3 cards, got ${items.length}`)
+  assert.equal(items[1].printedNumber, 8)
+  assert.equal(items[1].correctInteger, 18)
+  assert.match(String(items[1].text), /H_\{2\}|mathrm\{~S\}/)
+})
+
+await test('redundant --- ocr supplement --- is dropped when primary is already Sol.-dense', async () => {
+  const { stripRedundantOcrSupplement } = await import('../src/utils/mathpixQuestionSplit.js')
+  const { combinePyqPreparedOcrText } = await import('../src/utils/pyqGeminiExtract.js')
+  const qBlock = (n, stem) =>
+    `Q.${n}. ${stem}\n(A) 1\n(B) 2\n(C) 3\n(D) 4\nSol. B\nShort working for question ${n}.\n`
+  const primary = Array.from({ length: 32 }, (_, i) => qBlock(i + 1, `Stem number ${i + 1} with enough words for a real card`)).join(
+    '\n',
+  )
+  const extra = Array.from({ length: 32 }, (_, i) =>
+    qBlock(i + 1, `Stem number ${i + 1} with enough words for a real card drifted latex`),
+  ).join('\n')
+  const merged = `${primary}\n\n--- ocr supplement ---\n\n${extra}`
+  assert.ok(!/ocr supplement/i.test(stripRedundantOcrSupplement(merged)))
+  assert.ok(!/ocr supplement/i.test(combinePyqPreparedOcrText(primary, extra)))
+  const items = paperItemsFromMathpixOcr(merged)
+  assert.ok(items.length <= 40, `expected no double paper, got ${items.length}`)
+  assert.ok(items.filter((q) => q.correctIndex === 1).length >= 20, 'Sol. B keys kept')
+})
+
 await test('end layout: answer key table and HINTS & SOLUTIONS are read onto the cards', () => {
   checkPrintedCards(paperItemsFromMathpixOcr(atEnd), 'end')
 })
@@ -165,6 +332,114 @@ CHEMISTRY
   assert.ok(out.every((q) => q.answerSource === 'from_paper' && q.solutionSource === 'from_paper'))
   const noSubjects = applyEndAnswerSection(cards.map(({ subject: _s, ...q }) => q), end)
   assert.deepEqual(noSubjects.map((q) => q.correctIndex), [1, 2, 0, 3], 'restart without subjects follows the end order')
+})
+
+await test('end-key gaps: missing printed stems become placeholders with key answers', async () => {
+  const { insertMissingEndKeyPlaceholders } = await import('../src/utils/printedEndSolutions.js')
+  const raw = `MATHEMATICS
+Q.1. Math one ____.
+PHYSICS
+Q.5. Phys five ____.
+Q.6. Phys six ____.
+CHEMISTRY
+Q.1. Chem one ____.
+
+ANSWER KEY
+MATHEMATICS
+1. 1.00
+PHYSICS
+1. 2.30
+2. 2.32
+3. 8.00
+4. 6.00
+5. 0.52
+6. 2.85
+CHEMISTRY
+1. 90.39
+`
+  const end = readEndAnswerSection(raw)
+  assert.ok(end?.entries?.has('physics:1'))
+  const sparse = [
+    { printedNumber: 1, subject: 'mathematics', text: 'math', options: ['', '', '', ''] },
+    { printedNumber: 5, subject: 'physics', text: 'five', options: ['', '', '', ''] },
+    { printedNumber: 6, subject: 'physics', text: 'six', options: ['', '', '', ''] },
+    { printedNumber: 1, subject: 'chemistry', text: 'chem', options: ['', '', '', ''] },
+  ]
+  const filled = insertMissingEndKeyPlaceholders(sparse, end)
+  assert.deepEqual(
+    filled.filter((q) => q.subject === 'physics').map((q) => q.printedNumber),
+    [1, 2, 3, 4, 5, 6],
+  )
+  const ph = filled.filter((q) => q.placeholder === true)
+  assert.equal(ph.length, 4)
+  assert.ok(ph.every((q) => q.subject === 'physics' && q.subjectSource === 'end_key_gap'))
+  const withAns = applyEndAnswerSection(filled, end)
+  assert.equal(Number(withAns.find((q) => q.subject === 'physics' && q.printedNumber === 1)?.correctNumerical), 2.3)
+  assert.equal(Number(withAns.find((q) => q.subject === 'physics' && q.printedNumber === 3)?.correctInteger ?? withAns.find((q) => q.subject === 'physics' && q.printedNumber === 3)?.correctNumerical), 8)
+})
+
+await test('live extract path: end-key gaps stay as placeholders (not dropped) with MSQ types', async () => {
+  const { questionsFromOfficialPyqExtract } = await import('../src/utils/pyqGeminiExtract.js')
+  const raw = String.raw`\section*{MATHEMATICS}
+\item[Q.] 1 Math one blank ____.
+(A) 1
+(B) 2
+(C) 3
+(D) 4
+\section*{PHYSICS}
+\item[Q.] 5 Phys five blank ____.
+(A) 1
+(B) 2
+(C) 3
+(D) 4
+\item[Q.] 6 Phys six which are correct?
+(A) 1
+(B) 2
+(C) 3
+(D) 4
+\section*{CHEMISTRY}
+\item[Q.] 1 Chem one blank ____.
+(A) 1
+(B) 2
+(C) 3
+(D) 4
+
+ANSWER KEY
+MATHEMATICS
+1. 1.00
+PHYSICS
+1. 2.30
+2. 2.32
+3. 8.00
+4. A, B, D
+5. 0.52
+6. A, C
+CHEMISTRY
+1. 90.39
+`
+  const built = questionsFromOfficialPyqExtract(
+    { engine: 'mathpix', text: raw, questions: [] },
+    {
+      exam: 'jee-advanced',
+      year: 2022,
+      session: 'Paper 1',
+      paperLabel: 'gap-extract',
+      uploadConfirmedExpected: 10,
+    },
+  )
+  const qs = built.questions || []
+  const phys = qs.filter((q) => q.subject === 'physics')
+  assert.ok(phys.length >= 6, `physics cards ${phys.length}`)
+  const gaps = phys.filter((q) => q.placeholder === true)
+  assert.ok(gaps.length >= 4, `expected physics gap placeholders, got ${gaps.length}`)
+  assert.ok(gaps.every((q) => !String(q.text || '').trim()), 'gaps never invent stems')
+  const q4 = phys.find((q) => Number(q.printedNumber) === 4)
+  assert.ok(q4?.placeholder === true)
+  assert.deepEqual(q4.correctIndices, [0, 1, 3])
+  assert.equal(q4.questionType, 'multiple_correct', 'multi-letter end key sets MSQ on gap card')
+  const q6 = phys.find((q) => Number(q.printedNumber) === 6)
+  assert.deepEqual(q6?.correctIndices, [0, 2])
+  assert.equal(q6?.questionType, 'multiple_correct')
 })
 
 await test('end layout: an admin edit and a hand-typed solution are never replaced', () => {

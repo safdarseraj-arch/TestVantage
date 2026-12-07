@@ -15,7 +15,7 @@ import {
 import { stripHindiOcr } from './stripHindiOcr.js'
 import { labelNumberedQuestions } from './numberedQuestionMarkers.js'
 import { inferSubjectFromPaperBlob } from './parsePaperSectionMap.js'
-import { makeOfficialPyqPlaceholder } from './officialPyqMissingSlots.js'
+import { isOfficialPyqPlaceholder, makeOfficialPyqPlaceholder } from './officialPyqMissingSlots.js'
 
 /** Subject from stem when OCR tags are missing / facts-stamped (single-hit ok). */
 function contentSubjectGuess(text) {
@@ -571,6 +571,8 @@ export function alignQuestionsToAdminFactSlots(questions, admin, ocr) {
   const list = Array.isArray(questions) ? questions.slice() : []
   if (!admin?.confirmedAt || list.length < 2) return enforceAdminFactsOnQuestions(list, admin, ocr)
   const { errors, slots } = validateAdminFacts(adminFactsMatchingScan(admin, ocr))
+  // Count mismatch: stamp only. Persist / Auto-fix reserve or trim slots; do not
+  // invent placeholders here or a re-upload of 56 scrambled cards becomes "60" early.
   if (errors.length || !slots.length || slots.length !== list.length) {
     return enforceAdminFactsOnQuestions(list, admin, ocr)
   }
@@ -584,7 +586,13 @@ export function alignQuestionsToAdminFactSlots(questions, admin, ocr) {
     if (locked[index]) return String(q?.subject || '').trim().toLowerCase()
     const tagged = String(q?.subject || '').trim().toLowerCase()
     const guessed = contentSubjectGuess(String(q?.text ?? q?.stem ?? ''))
-    if (String(q?.subjectSource || '') === 'admin_facts') {
+    const src = String(q?.subjectSource || '')
+    // Paper-header / printed-reset stamps beat a weak content guess (e.g. physics
+    // chimney with "ideal gas" otherwise looks like chemistry).
+    if (src === 'paper' || src === 'paper_header' || src === 'printed_reset' || src === 'section_cycle') {
+      if (tagged && tagged !== 'unknown') return tagged
+    }
+    if (src === 'admin_facts') {
       if (guessed && tagged && guessed !== tagged) return guessed
       return tagged || guessed
     }
@@ -608,12 +616,63 @@ export function alignQuestionsToAdminFactSlots(questions, admin, ocr) {
     ordered[i] = list[i]
     used.add(i)
   })
+
+  // Pass 1a: same subject + same printed number (restart papers: Math/Phys/Chem each Q.1…).
+  slots.forEach((slot, slotIndex) => {
+    if (ordered[slotIndex] != null) return
+    const want = slotSubject(slot)
+    const wantPrinted = Number(slot?.printed) || 0
+    if (!want || wantPrinted < 1) return
+    for (let i = 0; i < list.length; i += 1) {
+      if (used.has(i) || locked[i]) continue
+      if (isOfficialPyqPlaceholder(list[i])) continue
+      const have = cardSubject(list[i], i)
+      if (have && have !== want) continue
+      const pn = Number(list[i]?.printedNumber ?? list[i]?.questionNumber) || 0
+      if (pn !== wantPrinted) continue
+      used.add(i)
+      ordered[slotIndex] = list[i]
+      break
+    }
+  })
+
+  // Pass 1b: within each subject, fill remaining slots in printed-number order.
+  // Continuous admin slots (19–36) still line up with restart OCR (Physics Q.5…Q.18).
+  // Only consume cards that actually carry a printed number — otherwise affinity
+  // (Pass 2) must realign scrambled integer / match / MCQ bodies.
+  for (const [sub, block] of subjectIndexes) {
+    const openSlots = block.filter((si) => ordered[si] == null)
+    if (!openSlots.length) continue
+    const cards = []
+    for (let i = 0; i < list.length; i += 1) {
+      if (used.has(i) || locked[i]) continue
+      if (isOfficialPyqPlaceholder(list[i])) continue
+      const pn = Number(list[i]?.printedNumber ?? list[i]?.questionNumber) || 0
+      if (pn < 1) continue
+      const have = cardSubject(list[i], i)
+      if (have && have !== sub) continue
+      if (!have || have === 'unknown' || have === sub) cards.push(i)
+    }
+    if (!cards.length) continue
+    cards.sort((a, b) => {
+      const pa = Number(list[a]?.printedNumber ?? list[a]?.questionNumber) || 0
+      const pb = Number(list[b]?.printedNumber ?? list[b]?.questionNumber) || 0
+      return pa - pb || a - b
+    })
+    const n = Math.min(openSlots.length, cards.length)
+    for (let k = 0; k < n; k += 1) {
+      used.add(cards[k])
+      ordered[openSlots[k]] = list[cards[k]]
+    }
+  }
+
   slots.forEach((slot, slotIndex) => {
     if (ordered[slotIndex] != null) return
     const want = slotSubject(slot)
     const sameSubjectPool = []
     for (let i = 0; i < list.length; i += 1) {
       if (used.has(i) || locked[i]) continue
+      if (list[i]?.placeholder === true && !String(list[i]?.text ?? '').trim()) continue
       const have = cardSubject(list[i], i)
       if (want && have && have !== 'unknown' && have !== want) continue
       if (want && subjectIndexes.has(want)) {

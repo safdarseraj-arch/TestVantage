@@ -159,10 +159,78 @@ function promoteUnlabeledSetToMissingLetter(text) {
   return [intro2, nextList.trim(), tail.trim()].filter(Boolean).join('\n\n')
 }
 
+function separateInterleavedRomanLetters(src) {
+  const rows = ['I', 'II', 'III', 'IV']
+  const cols = ['P', 'Q', 'R', 'S', 'T']
+  const hits = []
+  for (const label of [...rows, ...cols]) {
+    const re = new RegExp(`(?:^|\\n)[ \\t]*\\(\\s*${label}\\s*\\)(?=[ \\t]*(?:\\n|$|\\S))`, 'g')
+    for (const m of src.matchAll(re)) {
+      if (m.index == null) continue
+      const leadLen = m[0].startsWith('\n') ? 1 : 0
+      const start = m.index + leadLen
+      const end = m.index + m[0].length
+      const before = src.slice(0, start)
+      if (((before.match(/\$/g) || []).length % 2) === 1) continue
+      const after = src.slice(end, end + 20)
+      if (/^\s*(?:\\rightarrow|→|->)/.test(after)) continue
+      hits.push({ letter: label, kind: rows.includes(label) ? 'row' : 'col', start, end })
+    }
+  }
+  hits.sort((a, b) => a.start - b.start)
+  const seen = new Set()
+  const uniq = []
+  for (const h of hits) {
+    if (seen.has(h.letter)) continue
+    seen.add(h.letter)
+    uniq.push(h)
+  }
+  const rowHits = uniq.filter((h) => h.kind === 'row')
+  const colHits = uniq.filter((h) => h.kind === 'col')
+  if (rowHits.length < 2 || colHits.length < 2) return null
+  const firstCol = Math.min(...colHits.map((h) => h.start))
+  const lastRow = Math.max(...rowHits.map((h) => h.start))
+  if (firstCol >= lastRow) return null
+  let gaps = 0
+  for (let i = 0; i < rowHits.length - 1; i += 1) {
+    if (colHits.some((c) => c.start > rowHits[i].start && c.start < rowHits[i + 1].start)) gaps += 1
+  }
+  if (gaps < 1) return null
+
+  const optAt = src.search(/(?:^|\n)[ \t]*(?:\\begin\{tabular\}|(?:\\item\s*\[\s*)?\(\s*A\s*\)\s*(?:\(?\s*I\b|P\b)|Which\s+one\s+of\s+the\s+following|The\s+correct\s+option)/i)
+  const limit = optAt > 40 ? optAt : src.length
+  const stream = uniq.filter((h) => h.start < limit).sort((a, b) => a.start - b.start)
+  if (stream.length < 4) return null
+
+  const items = stream.map((h, i) => {
+    const next = stream[i + 1]
+    const end = next && next.start < limit ? next.start : limit
+    const body = src.slice(h.end, end)
+      .replace(/(?:^|\n)[ \t]*(?:List|Column)[ \t]*[-–]?[ \t]*I{1,2}[ \t]*$/i, '')
+      .trim()
+    return { ...h, body }
+  })
+  const listI = items.filter((x) => x.kind === 'row' && x.body)
+  const listII = items.filter((x) => x.kind === 'col' && x.body)
+  if (listI.length < 2 || listII.length < 2) return null
+  const intro = src.slice(0, stream[0].start)
+    .replace(/(?:(?:^|\n)[ \t]*\**[ \t]*(?:List|Column)[ \t]*[-–]?[ \t]*I{1,2}[ \t]*\**[ \t]*)+$/i, '')
+    .trim()
+  const tail = src.slice(limit).trim()
+  return [
+    intro,
+    `List-I\n${listI.map((x) => `(${x.letter}) ${x.body}`).join('\n')}`,
+    `List-II\n${listII.map((x) => `(${x.letter}) ${x.body}`).join('\n')}`,
+    tail,
+  ].filter(Boolean).join('\n\n')
+}
+
 export function separateInterleavedMatchColumns(text) {
   const src = unwrapTextWrappedListNumbers(text)
   // Do not rebuild "(P) → (5), (Q) → (4)" into List-I (P)→(Q) and List-II (5)(4).
   if (looksLikeMatchAnswerKey(src)) return promoteUnlabeledSetToMissingLetter(src)
+  const romanSeparated = separateInterleavedRomanLetters(src)
+  if (romanSeparated) return promoteUnlabeledSetToMissingLetter(romanSeparated)
   const letters = ['P', 'Q', 'R', 'S']
   const nums = ['1', '2', '3', '4', '5']
   const hits = []
@@ -301,10 +369,19 @@ function splitTopLevelLatex(text, delimiter) {
       i = end
       continue
     }
-    if (t[i] === '\\' && (t[i + 1] === '{' || t[i + 1] === '}')) {
+    if (t[i] === '\\' && (t[i + 1] === '{' || t[i + 1] === '}' || t[i + 1] === '&')) {
       cur += t.slice(i, i + 2)
       i += 2
       continue
+    }
+    if (delimiter === '&' && t.startsWith('![', i)) {
+      const mid = t.indexOf('](', i + 2)
+      const close = mid > 0 ? t.indexOf(')', mid + 2) : -1
+      if (close > mid && !t.slice(i, close).includes('\n')) {
+        cur += t.slice(i, close + 1)
+        i = close + 1
+        continue
+      }
     }
     if (t[i] === '{') brace += 1
     else if (t[i] === '}') brace = Math.max(0, brace - 1)
@@ -558,8 +635,31 @@ export function flattenTabularMatchLists(text) {
     const afterM = rest.slice(endRel).match(TABULAR_END)
     after = rest.slice(endRel + (afterM?.[0]?.length ?? 0))
   }
-  const body = rest.slice(0, endRel)
+  let body = rest.slice(0, endRel)
   const intro = s.slice(0, beginAt).trim()
+
+  // Page breaks split one List-I/II table into two consecutive \begin{tabular} blocks (e.g. rows I-II then III-IV).
+  for (let extra = 0; extra < 3; extra += 1) {
+    const lead = after.match(/^(?:\s|---\s*page\s*---)*/i)?.[0] || ''
+    const nextRest = after.slice(lead.length)
+    const nextBegin = nextRest.match(new RegExp(`^${TABULAR_BEGIN.source}`, 'i'))
+    if (!nextBegin) break
+    const nextTail = nextRest.slice(nextBegin[0].length)
+    const nextEnd = nextTail.search(TABULAR_END)
+    if (nextEnd < 0) break
+    const nextBody = nextTail.slice(0, nextEnd)
+    const looksLikeContinuation =
+      /\(\s*(?:I{1,3}|IV|[PQRST]|[1-5])\s*\)/.test(nextBody) &&
+      !(
+        (nextBody.match(/\(\s*[A-D]\s*\)\s*&/gi) || []).length >= 2 &&
+        /(?:\\rightarrow|\\to\b|→|->)/.test(nextBody)
+      )
+    if (!looksLikeContinuation) break
+    const nextEndM = nextTail.slice(nextEnd).match(TABULAR_END)
+    body = `${body}\n\\\\\n${nextBody}`
+    after = nextTail.slice(nextEnd + (nextEndM?.[0]?.length ?? 0))
+  }
+  body = normalizeBrokenMathpixGraphics(body)
 
   // "Codes:" P/Q/R/S digit grids are the printed option key, not List-I/II columns.
   // Leave the tabular so peelGluedMcqOptions can drop the whole Codes block.

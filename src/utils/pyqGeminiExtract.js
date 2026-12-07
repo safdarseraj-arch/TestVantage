@@ -73,7 +73,12 @@ import {
   readPrintedAnswerKey,
   stripPrintedAnswerBoxes,
 } from './printedAnswerKey.js'
-import { applyEndAnswerSection, readEndAnswerSection } from './printedEndSolutions.js'
+import {
+  applyEndAnswerSection,
+  insertMissingEndKeyPlaceholders,
+  readEndAnswerSection,
+} from './printedEndSolutions.js'
+import { readInstituteSolutions } from './instituteSolutionsParse.js'
 import { assignUniqueOfficialPyqNumbers } from './officialPyqMissingSlots.js'
 
 export const PYQ_GEMINI_JSON_SCHEMA_HINT = `Return ONLY this JSON (no markdown fences, no extra commentary):
@@ -566,6 +571,15 @@ export function looksLikeWorkedSolutionStem(stem) {
   ) {
     return true
   }
+  // FIITJEE Sol. prose peeled mid-working ("If 0<y<3 then given equation…", "For the given equation of EMW…").
+  if (
+    /^(?:If\s+\$?0\s*[<≤]|If\s+-\d|For the given equation of|can be written as|magnetic field can be expressed)/i.test(
+      t,
+    ) &&
+    !/\b(?:which of the following|consider the following|match (?:the|each)|paragraph)\b/i.test(t)
+  ) {
+    return true
+  }
   return false
 }
 
@@ -732,8 +746,10 @@ export function trimOverCountPyqQuestions(questions, expected) {
     const stem = String(q?.text ?? q?.stem ?? '').trim()
     const opts = Array.isArray(q?.options) ? q.options.map((o) => String(o ?? '').trim()).filter(Boolean) : []
     let score = Math.min(stem.length, 400)
+    // Honest end-key / OCR-gap placeholders must survive trim — empty stems otherwise lose to Sol. junk.
+    if (q?.placeholder === true) score += 5000
     if (opts.length >= 3) score += 100
-    else if (opts.length === 0) score -= 50
+    else if (opts.length === 0 && q?.placeholder !== true) score -= 50
     if (looksLikeWorkedSolutionStem(stem)) score -= 600
     if (/\?|which of the following|consider the|let\s+|match (?:the|each)|paragraph/i.test(stem)) {
       score += 50
@@ -908,8 +924,15 @@ export function mathpixOcrNeedsGeminiPageRescue(exam, ocrText, questionCount = 0
   if (minKeep < 20) return false
   const raw = String(ocrText ?? '')
   const markers = countMathpixQuestionMarkers(raw)
-  const n = Math.max(Number(questionCount) || 0, markers)
+  let n = Math.max(Number(questionCount) || 0, markers)
   if (n >= minKeep) return false
+  // Rich FIITJEE/Allen inline solutions booklet already covers the sitting — do not run slow Gemini page rescue.
+  const solMarks = (raw.match(/(?:^|\n)[ \t]*(?:\\item\s*\[\s*\])?\s*Sol(?:ution)?\s*[.:=]/gi) || []).length
+  if (solMarks >= 12) {
+    const instCount = readInstituteSolutions(raw)?.entries?.size || 0
+    n = Math.max(n, instCount)
+    if (n >= minKeep) return false
+  }
   if (raw.length < 2500 && n >= Math.max(8, Math.floor(minKeep * 0.55))) return false
   return true
 }
@@ -967,17 +990,52 @@ export function localPyqTextLooksComplete(text, exam = '') {
  *   preparedTextLength: number
  * }} OfficialPyqExtractSummary
  */
+function hasMathpixStructure(text) {
+  const s = String(text ?? '')
+  return /cdn\.mathpix\.com|\\includegraphics|\\item\s*\[\s*(?:\*?\s*Q|\]\s*\*?\s*Q)|\\begin\{tabular\}|\\section\*?\{\s*(?:ANSWER\s*KEY|HINTS)/i.test(s)
+}
+
+/** Soft normalize so latex drift ($f:[1$ vs $f : [1$) still matches across OCR engines. */
+function ocrCombineNormalize(text) {
+  return String(text ?? '')
+    .replace(/\\[A-Za-z]+/g, ' ')
+    .replace(/[{}$^_]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .toLowerCase()
+}
+
 export function combinePyqPreparedOcrText(...parts) {
   const chunks = parts.map((p) => String(p ?? '').trim()).filter(Boolean)
   if (!chunks.length) return ''
   if (chunks.length === 1) return chunks[0]
-  const sorted = [...chunks].sort((a, b) => b.length - a.length)
+  // Keep Mathpix LaTeX/figures primary so a longer Gemini-only chunk never drops Mathpix crops or keys.
+  const sorted = [...chunks].sort((a, b) => {
+    const ma = hasMathpixStructure(a) ? 1 : 0
+    const mb = hasMathpixStructure(b) ? 1 : 0
+    if (ma !== mb) return mb - ma
+    return b.length - a.length
+  })
   let out = sorted[0]
   for (let i = 1; i < sorted.length; i += 1) {
     const extra = sorted[i]
     if (extra.length < 80) continue
-    const probe = extra.slice(0, 72).replace(/\s+/g, ' ')
-    if (probe.length >= 24 && !out.includes(probe.slice(0, 36))) {
+    const outNorm = ocrCombineNormalize(out)
+    const headProbe = ocrCombineNormalize(extra.slice(0, 120)).slice(0, 36)
+    const mid = Math.floor(extra.length / 2)
+    const midProbe = ocrCombineNormalize(extra.slice(mid, mid + 120)).slice(0, 36)
+    const duplicate =
+      headProbe.length >= 24 &&
+      outNorm.includes(headProbe) &&
+      (midProbe.length < 24 || outNorm.includes(midProbe))
+    // Primary already a full Sol.-dense paper + extra looks like another full sitting → skip
+    // (Mathpix + PDF text layer used to append "--- ocr supplement ---" and double 51→102).
+    const solPrimary = (out.match(/\bSol(?:ution)?\.?\b/gi) || []).length
+    const qPrimary = countMathpixQuestionMarkers(out)
+    const qExtra = countMathpixQuestionMarkers(extra)
+    const fullSittingDup =
+      solPrimary >= 12 && qPrimary >= 30 && qExtra >= Math.max(20, Math.floor(qPrimary * 0.55))
+    if (!duplicate && !fullSittingDup) {
       out += `\n\n--- ocr supplement ---\n\n${extra}`
     }
   }
@@ -990,6 +1048,11 @@ function filterInstructionQuestionsFromRows(questions, rejected) {
   const kept = []
   let instructionFiltered = 0
   for (const q of questions ?? []) {
+    // Honest OCR/end-key gap cards have empty stems — never drop them as "instructions".
+    if (q?.placeholder === true) {
+      kept.push(q)
+      continue
+    }
     const stem = String(q?.text ?? '').trim()
     if (!stem) continue
     const cleaned = stripPageBreakAndSectionGlue(stem)
@@ -1249,10 +1312,25 @@ export function questionsFromOfficialPyqExtract(extracted, paperMeta, opts = {})
   if (end) {
     const input = typeof extracted === 'string' ? end.questionText : { ...extracted, text: end.questionText, raw: undefined }
     const built = questionsFromOfficialPyqExtract(input, paperMeta, opts)
+    // Word/FIITJEE OCR often drops whole stems while the end key still names them.
+    // Insert honest empty placeholders (never invent stems), then stamp + fill keys —
+    // same contract as paperItemsFromMathpixOcr so Official / any-paper / book agree.
+    const ocrForStamp = String(built.preparedText ?? end.questionText ?? '')
+    const sectionMap = parsePaperSectionMap(ocrForStamp)
+    let questions = insertMissingEndKeyPlaceholders(built.questions ?? [], end).map((q, i) => ({
+      ...q,
+      pyqSlot: i + 1,
+      questionNumber: i + 1,
+    }))
+    questions = stampSubjectsFromPaper(questions, ocrForStamp, sectionMap)
+    questions = applyEndAnswerSection(questions, end, { fillOnly: true })
     return {
       ...built,
-      questions: applyEndAnswerSection(built.questions ?? [], end, { fillOnly: true }),
+      questions,
       preparedText: `${String(built.preparedText ?? '').trimEnd()}\n\n${end.sectionText}\n`,
+      summary: built.summary
+        ? { ...built.summary, found: questions.length, expected: Math.max(built.summary.expected || 0, questions.length) }
+        : built.summary,
     }
   }
   const fromText = readPrintedAnswerKey(raw)

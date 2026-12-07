@@ -140,6 +140,45 @@ export function parsedBulkToPyqItems(parsed, defaults, baseIndex = 0, slotMap = 
     try {
       const qNum = p.questionNumber ?? baseIndex + i + 1
       const slot = slotMap?.find((s) => s.questionNumber === qNum)
+      // End-key / OCR-gap placeholders have empty stems — normalizePyqItem would drop them.
+      // Keep the honest slot so Official / any-paper / book extract paths stay aligned.
+      if (p?.placeholder === true) {
+        out.push({
+          id: String(p.id ?? `pyq-ph-${Date.now()}-${baseIndex + i}`),
+          text: String(p.text ?? ''),
+          options: Array.isArray(p.options) ? p.options.slice() : ['', '', '', ''],
+          subject: p.subject ?? slot?.subject ?? defaults.subject ?? 'physics',
+          subjectSource: p.subjectSource || 'end_key_gap',
+          chapter: String(p.chapter ?? defaults.chapter ?? 'General'),
+          questionType: p.questionType || slot?.questionTypeId || 'single_correct',
+          printedNumber: p.printedNumber != null ? Number(p.printedNumber) : undefined,
+          placeholder: true,
+          pyqSlot: qNum,
+          questionNumber: qNum,
+          answerSource: p.answerSource || 'unknown',
+          ...(p.correctIndex != null ? { correctIndex: p.correctIndex } : {}),
+          ...(Array.isArray(p.correctIndices) && p.correctIndices.length
+            ? { correctIndices: p.correctIndices }
+            : {}),
+          ...(p.correctInteger != null ? { correctInteger: p.correctInteger } : {}),
+          ...(p.correctNumerical != null ? { correctNumerical: p.correctNumerical } : {}),
+          ...(p.numericalTolerance != null ? { numericalTolerance: p.numericalTolerance } : {}),
+          ...(Array.isArray(p.numericalAlternatives) && p.numericalAlternatives.length
+            ? { numericalAlternatives: p.numericalAlternatives }
+            : {}),
+          ...(p.bonusMarksToAll ? { bonusMarksToAll: true } : {}),
+          ...(p.zeroMarksToAll ? { zeroMarksToAll: true } : {}),
+          ...(String(p.solution ?? '').trim()
+            ? { solution: p.solution, solutionSource: p.solutionSource || 'from_paper' }
+            : {}),
+          pyqYear: Number(defaults.pyqYear ?? defaults.year) || undefined,
+          examPatternId: String(defaults.examPatternId ?? defaults.exam ?? 'jee-main'),
+          paperId: String(defaults.paperId ?? 'pending'),
+          paperLabel: String(defaults.paperLabel ?? ''),
+          imported: true,
+        })
+        return
+      }
       const q = normalizePyqItem(
         {
           ...defaults,
@@ -149,6 +188,12 @@ export function parsedBulkToPyqItems(parsed, defaults, baseIndex = 0, slotMap = 
           options: p.options,
           correctIndex: p.correctIndex,
           correctIndices: p.correctIndices,
+          correctInteger: p.correctInteger,
+          correctNumerical: p.correctNumerical,
+          numericalTolerance: p.numericalTolerance,
+          matrixRows: p.matrixRows,
+          matrixCols: p.matrixCols,
+          matrixAnswerKey: p.matrixAnswerKey,
           solution: p.solution,
           questionType: p.questionType ?? slot?.questionTypeId,
           toughnessLevel: p.toughnessLevel ?? p.toughness,
@@ -157,6 +202,17 @@ export function parsedBulkToPyqItems(parsed, defaults, baseIndex = 0, slotMap = 
         baseIndex + i,
       )
       if (q && p.correctIndex == null) delete q.correctIndex
+      if (q) {
+        if (p.printedNumber != null) q.printedNumber = Number(p.printedNumber)
+        if (p.answerSource) q.answerSource = p.answerSource
+        if (p.solutionSource) q.solutionSource = p.solutionSource
+        if (Array.isArray(p.numericalAlternatives) && p.numericalAlternatives.length) {
+          q.numericalAlternatives = p.numericalAlternatives
+        }
+        if (p.bonusMarksToAll) q.bonusMarksToAll = true
+        if (p.zeroMarksToAll) q.zeroMarksToAll = true
+        if (p.subjectSource) q.subjectSource = p.subjectSource
+      }
       if (q && String(p.passageText ?? '').trim()) {
         for (const key of ['passageText', 'passageGroup', 'passageId', 'passageRole', 'passageSource']) {
           if (p[key] != null) q[key] = p[key]

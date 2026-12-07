@@ -77,7 +77,9 @@ export function questionScanWindow(stem, rawSource) {
   }
   if (bestAt >= 0) {
     const slice = src.slice(Math.max(0, bestAt - 700), bestAt + 1800)
-    const cut = slice.search(/\n\s*(?:\\item\s*\[\s*Q\.?\s*\]\s*\$?\s*\d|Q\.\s*\d+)/)
+    const cut = slice.search(
+      /\n\s*(?:(?:\\item\s*\[\s*(?:Q\.?\s*)?\d|\\item\s*\[\s*\d{1,3}\s*\.?\s*\])|(?:\\item\s*\[\s*Q\.?\s*\]\s*\$?\s*\d)|Q\.\s*\d+|(?:\\item\s*\[\s*\]\s*)?\*?\s*\d{1,3}\s*\.)/,
+    )
     return cut > 80 ? slice.slice(0, cut) : slice
   }
   const head = stemText.split('$')[0].replace(/\s+/g, ' ').trim()
@@ -85,7 +87,9 @@ export function questionScanWindow(stem, rawSource) {
   const at = src.toLowerCase().indexOf(head.toLowerCase())
   if (at < 0) return direct || ''
   const slice = src.slice(at, at + 2400)
-  const cut = slice.search(/\n\s*(?:\\item\s*\[\s*Q\.?\s*\]\s*\$?\s*\d|Q\.\s*\d+)/)
+  const cut = slice.search(
+    /\n\s*(?:(?:\\item\s*\[\s*(?:Q\.?\s*)?\d|\\item\s*\[\s*\d{1,3}\s*\.?\s*\])|(?:\\item\s*\[\s*Q\.?\s*\]\s*\$?\s*\d)|Q\.\s*\d+|(?:\\item\s*\[\s*\]\s*)?\*?\s*\d{1,3}\s*\.)/,
+  )
   return cut > 80 ? slice.slice(0, cut) : slice
 }
 

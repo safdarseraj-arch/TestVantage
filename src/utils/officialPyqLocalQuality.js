@@ -1496,6 +1496,8 @@ export function localOfficialPyqQualityCheck(paper) {
     checkedAt: Date.now(),
     by: 'local',
     questionCount: questions.length,
+    filledCount: questions.filter((q) => q && !isOfficialPyqPlaceholder(q) && String(q?.text ?? q?.stem ?? '').trim())
+      .length,
     sameCheck: SAME_CHECK,
   }
 }

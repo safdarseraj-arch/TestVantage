@@ -35,6 +35,7 @@ import {
   stripPageBreakAndSectionGlue,
   stripTrailingPyqSectionHeader,
 } from './bulkExtractClean.js'
+import { stripEndAnswerSection } from './printedEndSolutions.js'
 import {
   hasIncompleteFrac,
   latexExtractionIncomplete,
@@ -1122,15 +1123,24 @@ function indexOfMathpixUrl(hay, url) {
   const t = String(hay ?? '')
   const u = String(url ?? '')
   if (!t || !u) return -1
-  const direct = t.indexOf(u)
-  if (direct >= 0) return direct
-  const file = u.split('?')[0]
+  const candidates = [u, u.replace(/\\&/g, '&'), u.replace(/&/g, '\\&')]
+  for (const cand of candidates) {
+    const direct = t.indexOf(cand)
+    if (direct >= 0) return direct
+  }
+  const file = u.split('?')[0].replace(/\\&/g, '&')
   if (file && file !== u) {
-    const at = t.indexOf(file)
-    if (at >= 0) return at
+    for (const cand of [file, file.replace(/&/g, '\\&')]) {
+      const at = t.indexOf(cand)
+      if (at >= 0) return at
+    }
   }
   const base = file.split('/').pop()
   return base && base.length >= 12 ? t.indexOf(base) : -1
+}
+
+function mathpixUrlInSpan(span, url) {
+  return indexOfMathpixUrl(span, url) >= 0
 }
 
 /**
@@ -1223,7 +1233,7 @@ function dropStolenFigures(stem, source, printedNumber, map, { passage = false }
     if (isOriginalCropUrl(url)) continue
     // Drop CDN figures that sit outside this card's OCR span — including when the span
     // itself has zero figures (Q77 pulled Q76's Sol drawing that ends just above *77.).
-    if (span && span.length >= 80 && spanUrls && !spanUrls.has(url)) {
+    if (span && span.length >= 80 && spanUrls && !mathpixUrlInSpan(span, url)) {
       next = stripUrlFromStem(next, url)
       continue
     }
@@ -1237,7 +1247,7 @@ function dropStolenFigures(stem, source, printedNumber, map, { passage = false }
   if (!kept.length) return next
   if (stemMentionsFigure(next)) return next
   /** The stem's math is rewritten ("\mathrm{C}" → "C"), so the probes below can miss; the card's own span already proves ownership (2012 P2 Q4). */
-  if (!passage && span && span.length >= 80 && spanUrls && kept.every((url) => spanUrls.has(url))) return next
+  if (!passage && span && span.length >= 80 && spanUrls && kept.every((url) => mathpixUrlInSpan(span, url))) return next
   if (kept.length >= 2 && mathpixFiguresSupplyListI(next)) return next
   if (src.length >= 40) {
     const probes = uniqueStemProbes(stripMathpixImageMarkup(next))
@@ -1643,7 +1653,8 @@ function spliceListIIIntoStem(stem, listIIBlock) {
 function questionMarkerReFor(n) {
   const num = Number(n)
   return new RegExp(
-    String.raw`(?:\\item\s*\[\s*Q[^\]]*\]\s*|(?:^|\n)\s*Q\s*\.?\s*)${num}\b` +
+    String.raw`\\item\s*\[\s*Q\s*\.?\s*${num}\s*\.?\s*\]|` +
+      String.raw`(?:\\item\s*\[\s*Q[^\]]*\]\s*|(?:^|\n)\s*Q\s*\.?\s*)${num}\b` +
       String.raw`|\\item\s*\[\s*${num}\s*\.?\s*\]` +
       String.raw`|(?:^|\n)\s*(?:\\item\s*\[\s*\]\s*)?\*?\s*${num}\s*\.`,
     'gi',
@@ -1679,7 +1690,7 @@ function questionMarkerIndexInSource(text, n, stemHint = '') {
 function nextQuestionMarkerAfter(text, from) {
   const t = String(text ?? '')
   const re =
-    /(?:\\item\s*\[\s*Q[^\]]*\]\s*|(?:^|\n)\s*Q\s*\.?\s*)\d{1,3}\b|\\item\s*\[\s*\d{1,3}\s*\.?\s*\]|(?:^|\n)\s*(?:\\item\s*\[\s*\]\s*)?\*?\s*\d{1,3}\s*\./gi
+    /\\item\s*\[\s*Q\s*\.?\s*\d{1,3}\s*\.?\s*\]|(?:\\item\s*\[\s*Q[^\]]*\]\s*|(?:^|\n)\s*Q\s*\.?\s*)\d{1,3}\b|\\item\s*\[\s*\d{1,3}\s*\.?\s*\]|(?:^|\n)\s*(?:\\item\s*\[\s*\]\s*)?\*?\s*\d{1,3}\s*\./gi
   re.lastIndex = Math.max(0, Number(from) || 0)
   const m = re.exec(t)
   return m && m.index != null ? m.index : -1
@@ -1691,7 +1702,9 @@ function nextQuestionMarkerAfter(text, from) {
  * When Q.n is reprinted (Math / Physics / Chemistry), stemHint picks the right copy.
  */
 function ocrSpanForCard(source, printedNumber, map, stemHint = '') {
-  const src = String(source ?? '')
+  const raw = String(source ?? '')
+  const stripped = stripEndAnswerSection(raw)
+  const src = stripped.length >= 80 ? stripped : raw
   const n = Number(printedNumber)
   if (!src || !Number.isFinite(n) || n <= 0) return ''
   const ranges = officialPyqPassageRanges(src, map)

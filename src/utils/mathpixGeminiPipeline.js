@@ -17,12 +17,14 @@ import { fetchCloudVisionStatus } from './cloudVisionClient.js'
 import {
   geminiStructureFailedSplit,
   mathpixSplitToBankDrafts,
+  paperItemsFromMathpixOcr,
   sanitizeMathpixOcrText,
 } from './mathpixQuestionSplit.js'
 import { healOfficialPyqPaperQuestions } from './extendTruncatedStem.js'
 import { applyUploadQualityGuards } from './uploadQualityGuards.js'
 import { localMathpixSplitGoodEnough } from './pyqGeminiExtract.js'
 import { readPrintedAnswerKey } from './printedAnswerKey.js'
+import { storedEndAnswerSectionText } from './printedEndSolutions.js'
 import {
   localBankSplitGoodEnough,
   GEMINI_LIGHT_MODEL,
@@ -201,7 +203,9 @@ export async function structureTextThenMaybeSave(rawText, opts = {}) {
   const progress = opts.progress || (() => {})
   const format = opts.format === 'word' || opts.format === 'latex' ? opts.format : 'latex'
   const engine = opts.engine || 'mathpix'
+  const endAnswerSection = storedEndAnswerSectionText(rawText)
   const text = sanitizeMathpixOcrText(rawText)
+  const fullText = endAnswerSection ? `${text}${endAnswerSection}` : text
   if (!text) {
     progress(100)
     return emptyPipelineResult({
@@ -213,7 +217,15 @@ export async function structureTextThenMaybeSave(rawText, opts = {}) {
   }
 
   progress(70)
-  const backup = mathpixSplitToBankDrafts(text, { paperMeta: opts.paperMeta })
+  // Same local spine as Official PYQ / book: end-key placeholders, subject stamps, printed keys.
+  // Prefer the full OCR (sanitized + preserved end section) so gap cards and answers survive.
+  const splitSource = endAnswerSection ? `${text}${endAnswerSection}` : text
+  const itemCards = paperItemsFromMathpixOcr(splitSource, { paperMeta: opts.paperMeta })
+  const markerSplit = mathpixSplitToBankDrafts(text, { paperMeta: opts.paperMeta })
+  const backup = {
+    drafts: itemCards.length >= markerSplit.drafts.length ? itemCards : markerSplit.drafts,
+    instructionText: markerSplit.instructionText,
+  }
   progress(78)
   const paperMeta = opts.paperMeta && typeof opts.paperMeta === 'object' ? opts.paperMeta : {}
   const healedLocal = opts.officialPyq === true
@@ -246,7 +258,7 @@ export async function structureTextThenMaybeSave(rawText, opts = {}) {
     }
     progress(100)
     return {
-      text,
+      text: fullText,
       questions,
       engine,
       format,
@@ -375,7 +387,7 @@ export async function structureTextThenMaybeSave(rawText, opts = {}) {
 
   progress(100)
   return {
-    text,
+    text: fullText,
     questions: mapped.drafts,
     engine,
     format,
@@ -426,8 +438,9 @@ export async function runMathpixThenGemini(file, opts = {}) {
       signal: opts.signal,
       onProgress: (p) => progress(Math.max(6, Math.round(6 + Number(p) * 0.56))),
     })
-    // Cleaning cuts the printed "Ans for Q.N" boxes out, so read the key from the raw text first.
+    // Cleaning cuts the printed "Ans for Q.N" boxes and end-of-paper Answer Key / Solutions out, so read them from raw OCR first.
     const printedAnswerKey = readPrintedAnswerKey(ocr.text)
+    const endAnswerSection = storedEndAnswerSectionText(ocr.text)
     const text = sanitizeMathpixOcrText(ocr.text)
     if (!text) {
       progress(100)
@@ -450,7 +463,8 @@ export async function runMathpixThenGemini(file, opts = {}) {
       engine: 'mathpix',
       docxBase64: ocr.docxBase64,
     })
-    return printedAnswerKey.size ? { ...structured, printedAnswerKey } : structured
+    const withEnd = endAnswerSection ? { ...structured, text: `${structured.text}${endAnswerSection}` } : structured
+    return printedAnswerKey.size ? { ...withEnd, printedAnswerKey } : withEnd
   } catch (err) {
     progress(100)
     throw err

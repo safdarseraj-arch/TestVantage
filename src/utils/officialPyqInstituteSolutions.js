@@ -772,15 +772,16 @@ export function ocrLooksLikeInstituteSolutionsBooklet(ocr) {
   if (s.length < 400) return false
   const ans = (s.match(/\bAns\.?\b/gi) || []).length
   const sol = (s.match(/\bSol(?:ution)?\.?\b/gi) || []).length
+  // FIITJEE Advanced solutions often print only "Sol. C" / "Sol. 16" (no Ans. lines).
+  const solKeys = (s.match(/\bSol\.\s*(?:\(?[A-D](?:\s*,\s*[A-D])*\)?|-?\d+(?:\.\d+)?)\b/gi) || []).length
+  // OCR sometimes splits the brand: "FIITJ EE".
+  const instituteBrand = /\bFIITJ\s*EE\b|\bALLEN\b|\bRESONANCE\b/i.test(s)
   // Full FIITJEE / Allen booklets usually exceed these; thin Mathpix samples still count.
   if (ans >= 20 && sol >= 15) return true
   if (ans >= 10 && sol >= 12 && ans + sol >= 28) return true
-  if (
-    /\bFIITJEE\b|\bALLEN\b|\bRESONANCE\b/i.test(s) &&
-    ans >= 8 &&
-    sol >= 10 &&
-    ans + sol >= 22
-  ) {
+  if (solKeys >= 15 && sol >= 20) return true
+  if (instituteBrand && solKeys >= 10 && sol >= 12) return true
+  if (instituteBrand && ans >= 8 && sol >= 10 && ans + sol >= 22) {
     return true
   }
   return false

@@ -120,7 +120,7 @@ function solutionHasFigure(solution) {
 
 /** Where one question's scan text ends: the next Q number, a section heading, the next stem/paragraph, the printed "Answer: [0.7 to 0.8]" / "Ans. +1" key, Sol., or a starred next item (*86.). */
 const QUESTION_END =
-  /\b[Qq]\s*\.?\s*\d{1,2}\b|\\item\s*\[\s*[Qq]|\\section\*?\{|\bQuestion Stem\b|\b(?:Paragraph|PARAGRAPH)\b|\b(?:Answer|Ans)\.?\s*[:.]?\s*(?:\[|\(|\$|[+\u2212\uFF0B-]?\s*\d|[A-D]\b)|\bSol\.\s|\*\s*\d{1,2}\./i
+  /\b[Qq]\s*\.?\s*\d{1,2}\b|\\item\s*\[\s*(?:\*?\s*[Qq]|\]\s*\*?\s*[Qq]\s*\.?\s*\d)|\\section\*?\{|\bSECTION\s*[-–]?\s*\d+\b|\bQuestion Stem\b|\b(?:Paragraph|PARAGRAPH)\b|\b(?:Answer|Ans)\.?\s*[:.]?\s*(?:\[|\(|\$|[+\u2212\uFF0B-]?\s*\d|[A-D]\b)|\bSol\.\s|\*\s*\d{1,2}\./i
 
 /**
  * Two questions can open with the same words ("One mole of a monatomic ideal gas undergoes…"),

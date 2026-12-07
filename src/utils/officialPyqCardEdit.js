@@ -6,11 +6,13 @@
  */
 
 import {
+  countFilledOfficialPyqQuestions,
   getOfficialPyqPendingOcrText,
   getOfficialPyqPendingPaper,
   officialPyqCardIsAdminEdited,
   updateOfficialPyqPendingPaper,
 } from './officialPyqPendingStore.js'
+import { isOfficialPyqPlaceholder } from './officialPyqMissingSlots.js'
 import {
   LOCAL_QUALITY_REVISION,
   localOfficialPyqQualityCheck,
@@ -1056,8 +1058,14 @@ export function recheckOfficialPyqCardQuality(paperId, index) {
     )
   }
   let prior = full.localQuality
+  const filledNow = countFilledOfficialPyqQuestions(questions)
+  const priorFilled = Number(prior?.filledCount)
   // A check made on a different card list (a question lost or added since) cannot be patched one card at a time.
-  const countMoved = Number.isFinite(Number(prior?.questionCount)) && Number(prior.questionCount) !== questions.length
+  // Slot padding keeps questions.length stable while a placeholder replaces a lost stem — compare filled counts too.
+  const countMoved =
+    (Number.isFinite(Number(prior?.questionCount)) && Number(prior.questionCount) !== questions.length) ||
+    (Number.isFinite(priorFilled) && priorFilled !== filledNow) ||
+    questions.some((q) => isOfficialPyqPlaceholder(q))
   if (!prior || prior.revision !== LOCAL_QUALITY_REVISION || countMoved) {
     prior = localOfficialPyqQualityCheck({ ...full, preparedText: paperOcr })
     const failed = new Set(prior.failedGoTo)
@@ -1091,6 +1099,7 @@ export function recheckOfficialPyqCardQuality(paperId, index) {
       lines,
       checkedAt: Date.now(),
       questionCount: questions.length,
+      filledCount: filledNow,
     },
   })
 }

@@ -449,7 +449,7 @@ export function cleanInstituteSolutionBody(text) {
   // `$\\end{itemize}$` / `$\\item[…]$` — drop the whole dollar wrap so we do not leave `$$`.
   s = s.replace(/\$\s*\\item\s*\[[^\]]*\]\s*\$/g, '')
   s = s.replace(/\$\s*\\(?:begin|end)\{(?:itemize|enumerate)\}\s*\$/g, '')
-  s = s.replace(/\\item\s*\[[^\]]*\]\s*/g, '')
+  s = s.replace(/(?:^|\n)[ \t]*\\item\s*\[[^\]]*\][ \t]*/g, '\n')
   s = s.replace(/\\(?:begin|end)\{(?:itemize|enumerate)\}/g, '')
   // Keep $$ around aligned — stripping them leaves raw \\mathrm as “code” on screen.
   s = healInstituteSolutionMath(s)
@@ -488,7 +488,7 @@ export function healInstituteSolutionMath(text) {
   // `$IF=…$$\Rightarrow …$$` (odd dollars) → one display block.
   s = s.replace(/\$([^$\n]{1,240}?)\$\$(\\Rightarrow[^$]{0,500}?)\$\$/g, (_, a, b) => `$$${a}${b}$$`)
   // `$IF=…$ $\Rightarrow …$` / `$$` left by a bad wrapBareLatexRuns pass → one display.
-  s = s.replace(/\$([^$\n]{1,240}?)\$\s+\$(\\Rightarrow[^$]{0,500}?)\$\$?/g, (_, a, b) => `$$${a}${b}$$`)
+  s = s.replace(/\$([^$\n]{1,240}?)\$[ \t]+\$(\\Rightarrow[^$]{0,500}?)\$\$?/g, (_, a, b) => `$$${a}${b}$$`)
   // Other `$…$$` glued to a following command — close inline then open display.
   // Skip the second `$` of a finished `$$…$$` so prose between two displays is kept (S1 Q66).
   s = s.replace(/(^|[^$])\$([^$\n]{1,240}?)\$\$(?=\\|(?:\s*\\Rightarrow)|\$\$)/g, (_, lead, inner) => `${lead}$${inner}$ $$`)

@@ -802,7 +802,10 @@ function extractListIIBlockFromWindow(window) {
  * Also cut at a new full paper stem glued without a Q. N marker.
  */
 const OCR_STEM_BOUNDARY_RE =
-  /(?:\\item\s*\[\s*Q\s*\.?\s*(?:\d{1,3}\s*\]|\]\s*\$?\s*\d)|(?:\\section\*?\{\s*)?Question\s+Stem\s+for\s+Question\s+Nos?\.?|(?:^|\n)Q\s*\.?\s*\d{1,2}\b|\b(?:Four identical|A light ray is incident|A thin uniform rod|A source\s*\(\s*S\s*\)|One mole of a|The circuit shown in the figure|A parallel plate|Two identical thin|Based on VSEPR|List-I contains various|Among the following phenolic|In a conductometric|The option\(s\) with correct sequence|A particle of charge|PARAGRAPH|Question\s+Stem\s+for\s+Question\s+Nos?)\b)/gi
+  /(?:\\item\s*\[\s*Q\s*\.?\s*(?:\d{1,3}\s*\]|\]\s*\$?\s*\d)|\\item\s*\[\s*\]\s*\*?\s*Q\s*\.?\s*\d{1,3}\b|(?:\\section\*?\{\s*)?Question\s+Stem\s+for\s+Question\s+Nos?\.?|(?:^|\n)\s*\*?\s*Q\s*\.?\s*\d{1,2}\b|\b(?:Four identical|A light ray is incident|A thin uniform rod|A source\s*\(\s*S\s*\)|One mole of a|The circuit shown in the figure|A parallel plate|Two identical thin|Based on VSEPR|List-I contains various|Among the following phenolic|In a conductometric|The option\(s\) with correct sequence|A particle of charge|PARAGRAPH|Question\s+Stem\s+for\s+Question\s+Nos?)\b)/gi
+/** Generic MCQ closers match many cards — never use them alone to pick an OCR window. */
+const OCR_GENERIC_NEEDLE_RE =
+  /^(?:then[, ]+)?(?:which|what)\s+of\s+the\s+following\b|^select\s+the\s+correct\b|^the\s+correct\s+(?:option|statement|answer)s?\b/i
 
 function clipOcrWindowToQuestion(window, probeAt) {
   const t = String(window ?? '')
@@ -834,6 +837,29 @@ function clipOcrWindowToQuestion(window, probeAt) {
  * @param {unknown} stem
  * @param {unknown} source
  */
+function stemOpeningWords(text) {
+  return String(text ?? '')
+    .replace(/\\begin\{tabular\}[\s\S]*?\\end\{tabular\}/gi, ' ')
+    .replace(/\\includegraphics(?:\[[^\]]*\])?\{[^}]*\}/gi, ' ')
+    .replace(/\\item\s*\[[^\]]*\]/gi, ' ')
+    .replace(/\$+/g, ' ')
+    .replace(/\\[a-zA-Z]+/g, ' ')
+    .replace(/[{}\\]/g, ' ')
+    .toLowerCase()
+    .match(/[a-z]{2,}/g) || []
+}
+
+/** True when the OCR slice still opens as the same question the card already has. */
+export function ocrBodyMatchesStoredStem(body, stem) {
+  const open = stemOpeningWords(stem).slice(0, 4)
+  if (open.length < 3) return true
+  const run = ` ${stemOpeningWords(body).join(' ')} `
+  if (run.includes(` ${open.join(' ')} `)) return true
+  // Math-heavy openers may drop the first word after stripping commands.
+  if (open.length >= 4 && run.includes(` ${open.slice(1, 4).join(' ')} `)) return true
+  return false
+}
+
 export function ocrQuestionBodyForCard(stem, source) {
   const src = String(source ?? '')
   if (src.length < 80) return ''
@@ -863,6 +889,7 @@ export function ocrQuestionBodyForCard(stem, source) {
   for (const candidate of needles) {
     if (candidate.length < 24) continue
     if (/^match each entry in list/i.test(candidate)) continue
+    if (OCR_GENERIC_NEEDLE_RE.test(candidate)) continue
     const needle = candidate.toLowerCase()
     let from = 0
     for (let hop = 0; hop < 4; hop += 1) {
@@ -877,6 +904,7 @@ export function ocrQuestionBodyForCard(stem, source) {
         .replace(/\n{3,}/g, '\n\n')
         .trim()
       if (clipped.length < 60) continue
+      if (!ocrBodyMatchesStoredStem(clipped, stem)) continue
       const clipTokens = new Set(
         clipped
           .toLowerCase()
@@ -900,11 +928,12 @@ export function ocrQuestionBodyForCard(stem, source) {
 function stemMentionsFigure(text) {
   const t = stripMathpixImageMarkup(String(text ?? ''))
   return (
-    /\b(?:as shown|is shown|are shown|shown in|shown below|in the (?:following )?(?:figure|graph|diagram)|(?:figure|graph|diagram) below|the (?:figure|graph|diagram) shows|refer(?:ring)? to (?:the )?(?:figure|graph|diagram)|see (?:the )?(?:figure|graph|diagram)|the (?:given|following )?(?:figure|graph|diagram)|pictogram|the structure of)\b/i.test(
+    /\b(?:as shown|is shown|are shown|shown in|shown below|in the (?:following )?(?:figures?|graphs?|diagrams?)|(?:figures?|graphs?|diagrams?) below|the (?:figures?|graphs?|diagrams?) shows?|refer(?:ring)? to (?:the )?(?:figures?|graphs?|diagrams?)|see (?:the )?(?:figures?|graphs?|diagrams?)|the (?:given|following )?(?:figures?|graphs?|diagrams?)|pictogram|the structure of)\b/i.test(
       t,
     ) ||
-    /\bfigure\b/i.test(t) ||
-    /conversion of P to Q|sequence of reagents/i.test(t) ||
+    // Plural "figures" must match — Q36 "indicated in the figures".
+    /\bfigures?\b/i.test(t) ||
+    /conversion of P to Q|sequence of reagents|(?:following|multistep)\s+reaction\s+sequence/i.test(t) ||
     // JEE Main stems that point at a drawing without saying "figure"
     /\bfollowing (?:compound|circuit|structure|organic compounds?)\b/i.test(t) ||
     /\bin the given circuit\b/i.test(t) ||
@@ -988,6 +1017,27 @@ function ocrWindowForStem(stem, source) {
 }
 
 /** A figure that sits after the next question marker is not this card's option. */
+/** True when url is a vertical half/slice of a taller crop that already sits in the OCR window. */
+function isMathpixSubcropOfWindow(url, winUrls) {
+  const u = String(url || '')
+  const base = u.split('?')[0]
+  if (!base) return false
+  const num = (s, k) => Number(String(s).match(new RegExp(k + '=(\\d+)', 'i'))?.[1] || 0)
+  const cy = num(u, 'top_left_y')
+  const ch = num(u, 'height')
+  const cx = num(u, 'top_left_x')
+  if (!(ch > 0 && cx > 0)) return false
+  for (const w of winUrls) {
+    if (String(w).split('?')[0] !== base) continue
+    const py = num(w, 'top_left_y')
+    const ph = num(w, 'height')
+    const px = num(w, 'top_left_x')
+    if (!(ph > ch && px === cx)) continue
+    if (cy >= py && cy + ch <= py + ph + 2) return true
+  }
+  return false
+}
+
 function dropForeignOptionFigures(options, stem, source) {
   const window = ocrWindowForStem(stem, source)
   if (!window) return options
@@ -1003,7 +1053,7 @@ function dropForeignOptionFigures(options, stem, source) {
       .trim()
     if (prose.length > 12) return o
     // A crop cut from the original page is never in the scan text.
-    if (urls.every((u) => winUrls.has(u) || isOriginalCropUrl(u))) return o
+    if (urls.every((u) => winUrls.has(u) || isOriginalCropUrl(u) || isMathpixSubcropOfWindow(u, winUrls))) return o
     return ''
   })
 }
@@ -1167,37 +1217,52 @@ function mathpixMarkupEnd(hay, at) {
  * sits after this Sol. body and immediately before `\item[N+1.]` / next Q. Drop those.
  * Also drop CDN urls that never appear in this card's OCR span.
  */
-function dropStolenSolutionFiguresBySpan(solution, source, printedNumber, map) {
+function dropStolenSolutionFiguresBySpan(solution, source, printedNumber, map, stemProbe = '') {
   const t = String(solution ?? '').trim()
   if (!t) return t
   const urls = extractMathpixImageUrls(t)
   if (!urls.length) return t
   const src = String(source ?? '')
   if (src.length < 40) return t
-  const span = ocrSpanForCard(src, printedNumber, map)
+  // Stem probe disambiguates restart papers (Chem Q14 vs Math Q14).
+  const span = ocrSpanForCard(src, printedNumber, map, stemProbe || t.slice(0, 120))
   const hay = span.length >= 80 ? span : src
   let next = t
   for (const url of urls) {
     if (isOriginalCropUrl(url)) continue
+    if (solutionLocallyOwnsUrl(t, url)) continue
     const atInSpan = span.length >= 80 ? indexOfMathpixUrl(span, url) : 0
-    if (span.length >= 80 && atInSpan < 0) {
+    // End-section Sol. crops are often outside the stem span — only drop when
+    // they are also missing from the full OCR (or glued to another Q below).
+    if (span.length >= 80 && atInSpan < 0 && indexOfMathpixUrl(src, url) < 0) {
       next = stripUrlFromStem(next, url)
       continue
     }
     const at = indexOfMathpixUrl(hay, url)
-    if (at < 0) continue
+    const atSrc = at >= 0 ? at : indexOfMathpixUrl(src, url)
+    const region = at >= 0 ? hay : src
+    if (atSrc < 0) continue
     // Stem drawing copied into Sol.: figure sits before this card's Sol. marker.
-    const solAt = hay.search(/(?:^|\n)\s*(?:\\\\?item\s*\[\s*\]\s*)?(?:Sol\.|Solution\s*:)/i)
-    if (solAt >= 0 && at < solAt) {
+    const solAt = region.search(/(?:^|\n)\s*(?:\\\\?item\s*\[\s*\]\s*)?(?:Sol\.|Solution\s*:)/i)
+    if (solAt >= 0 && atSrc < solAt && at >= 0) {
       next = stripUrlFromStem(next, url)
       continue
     }
-    const afterAt = mathpixMarkupEnd(hay, at)
-    const between = hay.slice(afterAt, afterAt + 480)
+    const afterAt = mathpixMarkupEnd(region, atSrc)
+    const between = region.slice(afterAt, afterAt + 480)
     const nextQ = between.search(
       /\\item\s*\[\s*(?:\d{1,3}\s*\.?|Q[^\]]*)\]|(?:^|\n)\s*(?:\\item\s*\[\s*\]\s*)?\*?\s*Q\s*\.?\s*\d{1,3}\b|(?:^|\n)\s*\*?\s*\d{1,3}\s*\./i,
     )
     if (nextQ < 0 || nextQ > 160) continue
+    // End-key rows look like "\item[9.] C, D" — not a new question stem (2022 P1 Q8
+    // circle figure sat before the Q9 answer letters and was wrongly stripped).
+    const nextLine = between.slice(nextQ).split(/\n/)[0] || ''
+    if (
+      /\\item\s*\[\s*\d{1,3}\s*\.?\s*\]\s*(?:\(?\s*[A-DORS]\s*\)?\s*[,\s]*)+\s*$/i.test(nextLine.trim()) ||
+      /(?:^|\n)\s*\d{1,3}\s*\.\s*(?:\(?\s*[A-DORS]\s*\)?\s*[,\s]*)+\s*$/i.test(nextLine.trim())
+    ) {
+      continue
+    }
     const prose = between
       .slice(0, nextQ)
       .replace(/!\[[^\]]*\]\([^)]*\)/g, ' ')
@@ -1208,9 +1273,30 @@ function dropStolenSolutionFiguresBySpan(solution, source, printedNumber, map) {
       .replace(/[{}&]/g, ' ')
       .replace(/\s+/g, '')
     // No real Sol. prose between the crop and the next Q → crop belongs to that stem.
-    if (prose.length < 20) next = stripUrlFromStem(next, url)
+    if (prose.length < 20) {
+      const solClaimsFig = /\b(?:figure|diagram|graph|shown below|as shown)/i.test(t)
+      if (!(solClaimsFig && solAt >= 0 && atSrc > solAt)) next = stripUrlFromStem(next, url)
+    }
   }
   return next.replace(/\n{3,}/g, '\n\n').trim()
+}
+
+/** Drop stem CDN crops that are already stored as A–D option pictures. */
+function stemWithoutOptionPanelFigures(q) {
+  const body = String(q?.text ?? '')
+  if (!body || stemMentionsFigure(body)) return ''
+  const optionUrls = new Set(
+    (Array.isArray(q?.options) ? q.options : []).flatMap((o) => extractMathpixImageUrls(o)),
+  )
+  if (!optionUrls.size) return ''
+  let next = body
+  let dropped = false
+  for (const url of extractMathpixImageUrls(body)) {
+    if (!optionUrls.has(url)) continue
+    next = stripUrlFromStem(next, url)
+    dropped = true
+  }
+  return dropped ? next.replace(/\n{3,}/g, '\n\n').trim() : ''
 }
 
 /** Wrong-question drawings: drop URLs that are not in this card's OCR span. */
@@ -1233,16 +1319,39 @@ function dropStolenFigures(stem, source, printedNumber, map, { passage = false }
     if (isOriginalCropUrl(url)) continue
     // Drop CDN figures that sit outside this card's OCR span — including when the span
     // itself has zero figures (Q77 pulled Q76's Sol drawing that ends just above *77.).
-    if (span && span.length >= 80 && spanUrls && !mathpixUrlInSpan(span, url)) {
+    // Exception: stem says a figure is shown, but OCR has no image links / wrong-subject
+    // Q-number span (Physics Q6 vs Math Q6). Keep the card crop unless OCR context is
+    // clearly another subject (2022 P1 Q24/Q29–Q34).
+    // Prefer OCR context around the URL (other Q's stem), not the glued stem text —
+    // contextAroundUrl(stem) only sees this card's chemistry words beside a physics crop.
+    const ocrCtx = contextAroundUrl(src, url)
+    const spanHas = Boolean(span && span.length >= 80 && spanUrls && mathpixUrlInSpan(span, url))
+    if (span && span.length >= 80 && spanUrls && !spanHas) {
+      if (stemMentionsFigure(t)) {
+        const ctx = ocrCtx || contextAroundUrl(span, url) || contextAroundUrl(t, url)
+        if (figureSubjectConflictsStem(t, ctx)) next = stripUrlFromStem(next, url)
+        continue
+      }
       next = stripUrlFromStem(next, url)
       continue
     }
-    const ctx = contextAroundUrl(span || src, url) || contextAroundUrl(t, url)
+    const ctx = ocrCtx || contextAroundUrl(span || '', url) || contextAroundUrl(t, url)
     if (figureSubjectConflictsStem(t, ctx)) next = stripUrlFromStem(next, url)
   }
   next = next.replace(/\n{3,}/g, '\n\n').trim()
   // Without a scan nothing shows a picture belongs to another question (a hand-edited card is checked this way).
   if (!src.trim()) return next
+  // Sol. drawings that sit after this card's Sol. marker are not stem figures (2023 P2 Phys Q7).
+  if (!passage && !stemMentionsFigure(next) && span && span.length >= 80) {
+    const solRel = span.search(/(?:^|\n)\s*(?:\\item\s*\[\s*\]\s*)?(?:Sol\.|Solution\s*:)/i)
+    if (solRel >= 0) {
+      for (const url of extractMathpixImageUrls(next).filter((u) => !isOriginalCropUrl(u))) {
+        const at = indexOfMathpixUrl(span, url)
+        if (at >= solRel) next = stripUrlFromStem(next, url)
+      }
+      next = next.replace(/\n{3,}/g, '\n\n').trim()
+    }
+  }
   const kept = extractMathpixImageUrls(next).filter((url) => !isOriginalCropUrl(url))
   if (!kept.length) return next
   if (stemMentionsFigure(next)) return next
@@ -1315,19 +1424,24 @@ function mathpixUrlOwnedByNextQuestion(src, url, printedNumber) {
   if (atInSrc < 0) return false
   const cardAt = questionMarkerIndexInSource(t, n)
   if (cardAt < 0 || atInSrc < cardAt) return false
+  // Two-column glue is local to the stem block. End-booklet Sol. crops sit far
+  // past every paper Q marker (2022 P1 Q8 circle after Q9's stem) — skip those.
+  const local = t.slice(cardAt, Math.min(t.length, cardAt + 9000))
+  const localUrlAt = indexOfMathpixUrl(local, url)
+  if (localUrlAt < 0) return false
   const nextQAt = nextQuestionMarkerAfter(t, cardAt + 2)
   const solRe = /(?:^|\n)\s*(?:\\item\s*\[\s*\]\s*)?(?:Sol\.|Solution\s*:)/i
   const afterCard = t.slice(cardAt)
   const solRel = afterCard.search(solRe)
   const solAt = solRel >= 0 ? cardAt + solRel : -1
   // URL sits after the next question marker → belongs to that stem (or later).
-  if (nextQAt >= 0 && atInSrc >= nextQAt) return true
+  if (nextQAt >= 0 && atInSrc >= nextQAt && atInSrc <= cardAt + 9000) return true
   // Next-Q marker closer to the URL than this card's Sol. → glued next-stem crop.
   if (nextQAt >= 0 && solAt >= 0 && Math.abs(atInSrc - nextQAt) < Math.abs(atInSrc - solAt)) {
     return true
   }
   // URL in next card's stem window (before that card's Sol.).
-  if (nextQAt >= 0 && atInSrc > nextQAt) {
+  if (nextQAt >= 0 && atInSrc > nextQAt && atInSrc <= cardAt + 9000) {
     const nextSolRel = t.slice(nextQAt).search(solRe)
     const nextSolAt = nextSolRel >= 0 ? nextQAt + nextSolRel : -1
     if (nextSolAt < 0 || atInSrc < nextSolAt) return true
@@ -1336,42 +1450,64 @@ function mathpixUrlOwnedByNextQuestion(src, url, printedNumber) {
 }
 
 /**
+ * True when this Sol. text itself ties the crop to a figure/diagram/graph claim
+ * ("If we make the Venn diagram ![](…)", "as shown in graph ![](…)"). End-booklet
+ * Sol. crops sit far past the stem's next-Q marker, so span/next-Q heuristics
+ * must not strip those.
+ */
+function solutionLocallyOwnsUrl(solution, url) {
+  const t = String(solution ?? '')
+  const at = indexOfMathpixUrl(t, url)
+  if (at < 0) return false
+  const before = t.slice(Math.max(0, at - 500), at)
+  return /\b(?:figure|diagram|graph|shown below|as shown|refer to figure|see (?:the )?(?:fig|figure))\b/i.test(
+    before,
+  )
+}
+
+/**
  * Sol. figure ownership: drop Mathpix CDN crops that belong to another question.
  * Two-column FIITJEE scans often glue the next stem's circuit/structure onto this Sol.
  * Original-page crops are never stolen.
  */
-function dropStolenSolutionFigures(solution, source, printedNumber, map) {
+function dropStolenSolutionFigures(solution, source, printedNumber, map, stemProbe = '') {
   const t = String(solution ?? '').trim()
   if (!t) return t
   const urls = extractMathpixImageUrls(t)
   if (!urls.length) return t
   const src = String(source ?? '')
   if (!src.trim()) return t
-  const span = ocrSpanForCard(src, printedNumber, map)
+  const probe = String(stemProbe || '').trim() || t.slice(0, 120)
+  const span = ocrSpanForCard(src, printedNumber, map, probe)
   const hay = span.length >= 80 ? span : src
   const solAt = hay.search(/(?:^|\n)\s*(?:\\item\s*\[\s*\]\s*)?(?:Sol\.|Solution\s*:)/i)
   const solRegion = solAt >= 0 ? hay.slice(solAt) : hay
   let next = t
   for (const url of urls) {
     if (isOriginalCropUrl(url)) continue
+    // Worked Sol. that names the drawing keeps its own crop (2022 P1 Q3 Venn, Q51 graphs).
+    if (solutionLocallyOwnsUrl(t, url)) continue
     const inSpan = span.length >= 80 ? indexOfMathpixUrl(span, url) >= 0 : true
-    if (!inSpan) {
+    const atInSrc = indexOfMathpixUrl(src, url)
+    // Sol. figures usually sit in HINTS AND SOLUTIONS, not the stem span.
+    if (!inSpan && atInSrc < 0) {
       next = stripUrlFromStem(next, url)
       continue
     }
     const atInHay = indexOfMathpixUrl(hay, url)
-    // Stem crop copied into Sol. (appears before this card's Sol. marker).
-    if (solAt >= 0 && atInHay >= 0 && atInHay < solAt) {
+    // Stem drawing copied into Sol. (appears before this card's Sol. marker in the stem span).
+    if (inSpan && solAt >= 0 && atInHay >= 0 && atInHay < solAt) {
       next = stripUrlFromStem(next, url)
       continue
     }
-    const atInSol = indexOfMathpixUrl(solRegion, url)
-    if (atInSol >= 0 && mathpixUrlGluedBeforeNextQuestion(solRegion, atInSol)) {
-      next = stripUrlFromStem(next, url)
-      continue
+    if (inSpan) {
+      const atInSol = indexOfMathpixUrl(solRegion, url)
+      if (atInSol >= 0 && mathpixUrlGluedBeforeNextQuestion(solRegion, atInSol)) {
+        next = stripUrlFromStem(next, url)
+        continue
+      }
     }
     // Full-source fallback when the card span cut the next-Q marker off.
-    const atInSrc = indexOfMathpixUrl(src, url)
     if (atInSrc >= 0 && mathpixUrlGluedBeforeNextQuestion(src, atInSrc)) {
       next = stripUrlFromStem(next, url)
       continue
@@ -1381,15 +1517,35 @@ function dropStolenSolutionFigures(solution, source, printedNumber, map) {
       next = stripUrlFromStem(next, url)
     }
   }
-  return dropStolenSolutionFiguresBySpan(next.replace(/\n{3,}/g, '\n\n').trim(), src, printedNumber, map)
+  const cleaned = dropStolenSolutionFiguresBySpan(
+    next.replace(/\n{3,}/g, '\n\n').trim(),
+    src,
+    printedNumber,
+    map,
+    probe,
+  )
+  // Never collapse a figure Sol. to item-letter scraps / bare "(S)".
+  if (extractMathpixImageUrls(t).length && !extractMathpixImageUrls(cleaned).length) {
+    // Sol. still says figure/diagram/graph — keeping the crops beats a false "stolen" drop
+    // from end-booklet layout (stem next-Q is far above the Sol. section).
+    if (/\b(?:figure|diagram|graph|shown below|as shown|refer to figure)\b/i.test(t)) return t
+    const leftover = cleaned
+      .replace(/\\item\s*\[\s*\(?\s*[A-DORS]\s*\)?\s*\]/gi, ' ')
+      .replace(/\\(?:begin|end)\{figure\}/gi, ' ')
+      .replace(/\\caption(?:setup)?\s*\{[^}]*\}/gi, ' ')
+      .replace(/\s+/g, ' ')
+      .trim()
+    if (!leftover || /^\(?\s*[A-DORS]\s*\)?$/i.test(leftover)) return t
+  }
+  return cleaned
 }
 
 /** Apply Sol. empty-shell cleanup + stolen-figure ownership. */
-function healSolutionFigureOwnership(solution, source, printedNumber, map) {
+function healSolutionFigureOwnership(solution, source, printedNumber, map, stemProbe = '') {
   const raw = String(solution ?? '')
   if (!raw.trim()) return raw
   const cleaned = stripEmptyFigureShells(stripEmptyImageMarkdown(raw)).replace(/[ \t]{2,}/g, ' ').trim()
-  return dropStolenSolutionFigures(cleaned, source, printedNumber, map)
+  return dropStolenSolutionFigures(cleaned, source, printedNumber, map, stemProbe)
 }
 
 function spliceListIIntoStem(stem, listIBlock) {
@@ -1654,13 +1810,14 @@ function questionMarkerReFor(n) {
   const num = Number(n)
   return new RegExp(
     String.raw`\\item\s*\[\s*Q\s*\.?\s*${num}\s*\.?\s*\]|` +
-      String.raw`(?:\\item\s*\[\s*Q[^\]]*\]\s*|(?:^|\n)\s*Q\s*\.?\s*)${num}\b` +
+      // FIITJEE often prints "\\item[] *Q. 6 …" (empty brackets + starred Q).
+      String.raw`\\item\s*\[\s*\]\s*\*?\s*Q\s*\.?\s*${num}\b|` +
+      String.raw`(?:\\item\s*\[\s*Q[^\]]*\]\s*|(?:^|\n)\s*\*?\s*Q\s*\.?\s*)${num}\b` +
       String.raw`|\\item\s*\[\s*${num}\s*\.?\s*\]` +
       String.raw`|(?:^|\n)\s*(?:\\item\s*\[\s*\]\s*)?\*?\s*${num}\s*\.`,
     'gi',
   )
 }
-
 function questionMarkerIndicesInSource(text, n) {
   const t = String(text ?? '')
   const num = Number(n)
@@ -1687,13 +1844,30 @@ function questionMarkerIndexInSource(text, n, stemHint = '') {
   return indices[0]
 }
 
+/** End-key scrap "\item[9.] C, D" / "9. A, B" — not a new question stem. */
+function isAnswerKeyMarkerLine(line) {
+  const s = String(line ?? '').trim()
+  if (!s) return false
+  return (
+    /^(?:\\item\s*\[\s*\d{1,3}\s*\.?\s*\]|\d{1,3}\s*\.)\s*(?:\(?\s*[A-DORS]\s*\)?\s*[,\s]*)+\s*$/i.test(s) ||
+    /^(?:\\item\s*\[\s*\d{1,3}\s*\.?\s*\]|\d{1,3}\s*\.)\s*[A-DORS](?:\s*,\s*[A-DORS])+\s*$/i.test(s)
+  )
+}
+
 function nextQuestionMarkerAfter(text, from) {
   const t = String(text ?? '')
   const re =
-    /\\item\s*\[\s*Q\s*\.?\s*\d{1,3}\s*\.?\s*\]|(?:\\item\s*\[\s*Q[^\]]*\]\s*|(?:^|\n)\s*Q\s*\.?\s*)\d{1,3}\b|\\item\s*\[\s*\d{1,3}\s*\.?\s*\]|(?:^|\n)\s*(?:\\item\s*\[\s*\]\s*)?\*?\s*\d{1,3}\s*\./gi
+    /\\item\s*\[\s*Q\s*\.?\s*\d{1,3}\s*\.?\s*\]|\\item\s*\[\s*\]\s*\*?\s*Q\s*\.?\s*\d{1,3}\b|(?:\\item\s*\[\s*Q[^\]]*\]\s*|(?:^|\n)\s*\*?\s*Q\s*\.?\s*)\d{1,3}\b|\\item\s*\[\s*\d{1,3}\s*\.?\s*\]|(?:^|\n)\s*(?:\\item\s*\[\s*\]\s*)?\*?\s*\d{1,3}\s*\./gi
   re.lastIndex = Math.max(0, Number(from) || 0)
-  const m = re.exec(t)
-  return m && m.index != null ? m.index : -1
+  let m
+  while ((m = re.exec(t))) {
+    if (m.index == null) continue
+    const line = t.slice(m.index).split(/\n/)[0] || ''
+    // Skip answer-key rows so Sol. figures before "\item[9.] C, D" stay (2022 P1 Q8).
+    if (isAnswerKeyMarkerLine(line)) continue
+    return m.index
+  }
+  return -1
 }
 
 /**
@@ -1749,11 +1923,38 @@ function clipOcrWindowBeforeAnswerKey(window, afterIndex = 0) {
   const t = String(window ?? '')
   const from = Math.max(0, Math.min(t.length, Number(afterIndex) || 0))
   const tail = t.slice(from)
-  const m = tail.match(/\n\s*(?:Ans\.|Answer\s*:|Sol\.|Solution\s*:)/i)
+  // FIITJEE often prints "\\item[] Sol. A, D" after the option list.
+  const m = tail.match(/\n\s*(?:\\item\s*\[\s*\]\s*)?(?:Ans\.|Answer\s*:|Sol\.|Solution\s*:)/i)
   if (!m || m.index == null) return t
   // Keep a little stem body before Ans; ignore a match glued to the probe.
   if (m.index < 24) return t
   return t.slice(0, from + m.index)
+}
+
+/**
+ * Q36-style List-I uses (I)–(IV) with only drawings. When heal drops stale CDN
+ * crops, restore must put OCR figures back on those empty roman rows — not only
+ * dump them after List-II.
+ */
+function spliceFiguresIntoEmptyRomanListI(stem, urls) {
+  const text = String(stem ?? '')
+  const figs = (Array.isArray(urls) ? urls : []).map((u) => String(u || '').trim()).filter(Boolean)
+  if (!figs.length || !/\(\s*I\s*\)/.test(text)) return ''
+  const emptyRomans = ['I', 'II', 'III', 'IV'].filter((R) => {
+    const row = text.match(new RegExp(`\\(\\s*${R}\\s*\\)([^\\n]*)`, 'i'))
+    if (!row) return false
+    return !String(row[1] ?? '').trim()
+  })
+  if (emptyRomans.length < 2 || figs.length < 2) return ''
+  let ui = 0
+  let next = text
+  for (const R of emptyRomans) {
+    if (ui >= figs.length) break
+    const re = new RegExp(`(\\(\\s*${R}\\s*\\))([ \\t]*)(?=\\n|$)`, 'i')
+    if (!re.test(next)) continue
+    next = next.replace(re, `$1\n\\includegraphics{${figs[ui++]}}\n`)
+  }
+  return ui >= 2 ? next.replace(/\n{3,}/g, '\n\n').trim() : ''
 }
 
 export function restoreMissingFiguresFromSource(stem, source, printedNumber, map) {
@@ -1761,9 +1962,21 @@ export function restoreMissingFiguresFromSource(stem, source, printedNumber, map
   const src = String(source ?? '')
   if (!text || src.length < 40) return text
   if (extractMathpixImageUrls(text).length) return text
-  const span = ocrSpanForCard(src, printedNumber, map, text)
-  const hay = span || src
+  let span = ocrSpanForCard(src, printedNumber, map, text)
   const wantsFigure = stemMentionsFigure(text)
+  // Restart papers reuse Q.1…Q.n per subject. A bare printed "13" can land on
+  // Math's Q.13 while Physics Q.13 holds the drawing. When the numeric span has
+  // no crops but the stem asks for a figure, search the full OCR with stem probes.
+  if (
+    wantsFigure &&
+    span &&
+    span.length >= 80 &&
+    !extractMathpixImageUrls(span).length &&
+    /cdn\.mathpix\.com|\\includegraphics/i.test(src)
+  ) {
+    span = ''
+  }
+  const hay = span || src
   const probes = uniqueStemProbes(text)
   for (const probe of probes) {
     const short = String(probe).replace(/\$+/g, '').replace(/\s+/g, ' ').trim()
@@ -1790,7 +2003,10 @@ export function restoreMissingFiguresFromSource(stem, source, printedNumber, map
         return !/\(\s*[A-D]\s*\)\s*(?:\\?&)?\s*(?:!\[[^\]]*\]\(\s*)?$/i.test(before)
       })
       if (!urls.length) continue
-      if (!wantsFigure && short.length < 20) continue
+      // Do not paste Sol./option-panel crops onto a stem that never asks for a figure.
+      if (!wantsFigure) continue
+      const intoList = spliceFiguresIntoEmptyRomanListI(text, urls)
+      if (intoList) return intoList
       const extra = urls.map((u) => `\\includegraphics{${u}}`).join('\n')
       return `${text}\n${extra}`
     }
@@ -1969,7 +2185,12 @@ function prevAcceptsMatchContinuation(q) {
 
 function foldStem(text) {
   return String(text ?? '')
+    .replace(/\\includegraphics(?:\[[^\]]*\])?\{[^}]+\}/gi, ' ')
+    .replace(/!\[[^\]]*\]\([^)]+\)/g, ' ')
+    .replace(/\\(?:mathrm|mathbf|text|operatorname|mathsf|textbf)\s*\{([^{}]*)\}/gi, '$1')
     .replace(/\$+/g, '')
+    .replace(/\\[a-zA-Z]+/g, ' ')
+    .replace(/[{}]/g, '')
     .replace(/\s+/g, ' ')
     .trim()
     .toLowerCase()
@@ -2571,6 +2792,10 @@ function cardNeedsFullHeal(q, text, passage, options, source, map) {
 export function healUploadQuestionCard(q, source, map) {
   if (!q || typeof q !== 'object' || q.placeholder === true || isMatrixGridCard(q)) return q
   q = restoreLabelledFigureOptions(q, source)
+  {
+    const withoutOpts = stemWithoutOptionPanelFigures(q)
+    if (withoutOpts) q = { ...q, text: withoutOpts }
+  }
   const textFixed = repairScanStructureCodes(restoreDroppedMsOnGivenLine(String(q.text ?? '')))
   const passageFixed = restoreDroppedMsOnGivenLine(String(q.passageText ?? ''))
   if (textFixed !== String(q.text ?? '') || (q.passageText != null && passageFixed !== String(q.passageText))) {
@@ -2619,6 +2844,10 @@ export function healUploadQuestionCard(q, source, map) {
     text = restoreMissingListIIFromSource(text, q.options, src)
   }
   text = restoreMissingFiguresFromSource(text, src, printedN, map)
+  {
+    const withoutOpts = stemWithoutOptionPanelFigures({ ...q, text, options: q.options })
+    if (withoutOpts) text = withoutOpts
+  }
   text = restoreTruncatedMathpixCropsFromSource(text, src)
   text = restoreListTwoSmilesFromSource(text, src)
   text = restoreSmashedTabularFromSource(text, src)
@@ -2701,13 +2930,14 @@ export function healUploadQuestionCard(q, source, map) {
 export function healCardSolutionFigures(q, source, map) {
   if (!q || typeof q !== 'object') return q
   const printedN = printedQuestionNumber(q)
+  const stemProbe = String(q.text ?? q.stem ?? '').slice(0, 160)
   const rawSolution = String(q.solution ?? '')
   const rawInst = String(q.solutionInstitute ?? '')
   const solution = rawSolution.trim()
-    ? healSolutionFigureOwnership(rawSolution, source, printedN, map)
+    ? healSolutionFigureOwnership(rawSolution, source, printedN, map, stemProbe)
     : rawSolution
   const solutionInstitute = rawInst.trim()
-    ? healSolutionFigureOwnership(rawInst, source, printedN, map)
+    ? healSolutionFigureOwnership(rawInst, source, printedN, map, stemProbe)
     : rawInst
   const sameSol = solution === rawSolution
   const sameInst = solutionInstitute === rawInst

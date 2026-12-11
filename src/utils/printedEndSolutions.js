@@ -396,6 +396,18 @@ export function endSectionEntriesForCards(questions, end) {
  * @param {Array<Record<string, any>>} questions
  * @param {{ entries: Map<string, { answer?: string, solution?: string }>, subjects: string[] } | null} end
  */
+
+function guessGapQuestionType(end, subject, n) {
+  const entry = end?.entries?.get(`${subject}:${n}`)
+  const ans = String(entry?.answer ?? '').trim()
+  if (/^-?\d+(?:\.\d+)?(?:\s*or\s*-?\d+(?:\.\d+)?)?$/i.test(ans)) return 'numerical'
+  if (/^none$/i.test(ans)) return 'matrix_match'
+  if (/^[A-D](?:\s*,\s*[A-D])*$/i.test(ans.replace(/\s+/g, ''))) {
+    return ans.replace(/\s+/g, '').includes(',') ? 'multiple_correct' : 'single_correct'
+  }
+  return 'numerical'
+}
+
 export function insertMissingEndKeyPlaceholders(questions, end) {
   const list = Array.isArray(questions) ? questions.slice() : []
   if (!end?.entries?.size || (end.subjects || []).length < 2 || list.length < 2) return list
@@ -472,7 +484,7 @@ export function insertMissingEndKeyPlaceholders(questions, end) {
           subject,
           subjectSource: 'end_key_gap',
           placeholder: true,
-          questionType: 'single_correct',
+          questionType: guessGapQuestionType(end, subject, n),
           chapter: 'General',
           answerSource: 'unknown',
         })

@@ -853,6 +853,7 @@ assert.ok(persisted.count < 2, 'instruction-only extra must drop on persist heal
 const {
   listOfficialPyqMissingSlots,
   reserveOfficialPyqMissingSlots,
+  packOfficialPyqToExpected,
   isOfficialPyqPlaceholder,
   mergeOfficialPyqQuestionsBySlot,
   officialPyqSlotNumber,
@@ -896,10 +897,41 @@ assert.equal(short50Check.ok, false, '50 filled vs 51 expected must not approve'
 assert.match(short50Check.errors.join(' '), /50|51|missing|do not approve/i)
 const missing51 = listOfficialPyqMissingSlots(getOfficialPyqPendingPaper(short50.id)?.questions, 51)
 assert.deepEqual(missing51, [51])
+const full51CollidedSlots = Array.from({ length: 51 }, (_, i) => ({
+  text: `Let $f_${i + 1}(x)=x+${i}$. Then the value is`,
+  options: ['$1$', '$2$', '$3$', '$4$'],
+  pyqSlot: i < 46 ? i + 1 : ((i - 46) % 17) + 1,
+  questionNumber: i < 46 ? i + 1 : ((i - 46) % 17) + 1,
+}))
+assert.deepEqual(
+  listOfficialPyqMissingSlots(full51CollidedSlots, 51),
+  [],
+  '51 unique filled cards are not missing Q47–Q51 just because printed slots restarted',
+)
 const reserved51 = reserveOfficialPyqMissingSlots(
   getOfficialPyqPendingPaper(short50.id)?.questions,
   51,
   short50.id,
+)
+const midHoles = [19, 20, 21, 22, 32, 35]
+const midFilled = Array.from({ length: 48 }, (_, i) => ({
+  text: `Stem for filled card ${i + 1} with enough words here`,
+  options: ['a', 'b', 'c', 'd'],
+}))
+const midPaper = []
+let midFi = 0
+for (let s = 1; s <= 54; s += 1) {
+  if (midHoles.includes(s)) {
+    midPaper.push({ text: '', options: ['', '', '', ''], placeholder: true, pyqSlot: s, questionNumber: s })
+  } else {
+    midPaper.push({ ...midFilled[midFi++], pyqSlot: s, questionNumber: s })
+  }
+}
+assert.deepEqual(listOfficialPyqMissingSlots(midPaper, 54), midHoles)
+assert.deepEqual(
+  listOfficialPyqMissingSlots(packOfficialPyqToExpected(midPaper, 54, 'mid-ocr'), 54),
+  midHoles,
+  'quality pack must keep mid-paper OCR gaps, not invent trailing Q49–54',
 )
 assert.equal(reserved51.filter(isOfficialPyqPlaceholder).length, 1)
 updateOfficialPyqPendingPaper(short50.id, { questions: reserved51, expectedQuestionCount: 51 })

@@ -1610,6 +1610,16 @@ assert.match(
   /official-pyq-institute-mathpix-reread|Re-read institute with Mathpix/,
   'Mathpix institute re-read is a separate button, not the quality check',
 )
+assert.match(
+  pendingSrc,
+  /official-pyq-fix-from-saved-pdf|Fix gaps from saved PDF/,
+  'saved original PDF can be Mathpix-re-read to fill empty stems / figures only',
+)
+assert.match(
+  pendingSrc,
+  /cannot invent Physics pages|Re-parse stored OCR/,
+  'UI explains Re-parse cannot invent Mathpix misses',
+)
 const qualityHandlerChunk = pendingSrc.match(/onQualityFix=\{\(summary\) => \{[\s\S]*?\}\s*\}/)?.[0] || ''
 assert.equal(
   /rereadStoredInstituteSolutions/.test(qualityHandlerChunk),

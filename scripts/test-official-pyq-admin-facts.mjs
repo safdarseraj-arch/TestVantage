@@ -814,6 +814,106 @@ test('scrambled cards realign to integer vs match vs MCQ slots', () => {
   assert.ok(contentAffinityForFactType(matchCard, 'matrix_match') > contentAffinityForFactType(mcqCard, 'matrix_match'))
 })
 
+test('align does not wipe Physics thermo into an empty slot (ideal-gas guess)', () => {
+  const physEarly = {
+    text: 'A rod of length 2 cm makes an angle with the positive x-axis.',
+    options: ['A', 'B', 'C', 'D'],
+    subject: 'physics',
+    subjectSource: 'admin_facts',
+    printedNumber: 4,
+    questionType: 'single_correct',
+  }
+  const physThermo = {
+    text:
+      'List I describes thermodynamic processes in four different systems. List II gives internal energy changes. (II) 0.2 moles of a rigid diatomic ideal gas undergoes an isobaric expansion. Latent heat of water is given.',
+    options: ['A', 'B', 'C', 'D'],
+    subject: 'physics',
+    subjectSource: 'admin_facts',
+    printedNumber: 17,
+    questionType: 'matrix_match',
+  }
+  const chem = {
+    text: 'Which statement about phenol is correct?',
+    options: ['A', 'B', 'C', 'D'],
+    subject: 'chemistry',
+    subjectSource: 'admin_facts',
+    printedNumber: 1,
+    questionType: 'single_correct',
+  }
+  const admin = {
+    version: 1,
+    totalQuestions: 3,
+    subjectOrder: ['physics', 'chemistry'],
+    numbering: 'restart',
+    samePattern: false,
+    bySubject: {
+      physics: {
+        rows: [
+          { from: 4, to: 4, type: 'single_correct', options: 4 },
+          { from: 17, to: 17, type: 'matrix_match', options: 4 },
+        ],
+        passages: '',
+      },
+      chemistry: {
+        rows: [{ from: 1, to: 1, type: 'single_correct', options: 4 }],
+        passages: '',
+      },
+    },
+    confirmedAt: Date.now(),
+    confirmedBy: 'admin',
+  }
+  const aligned = alignQuestionsToAdminFactSlots([physEarly, physThermo, chem], admin, '')
+  assert.equal(aligned.length, 3)
+  assert.equal(aligned.filter((q) => q?.placeholder).length, 0, 'must not invent empty Physics holes')
+  assert.ok(
+    aligned.some((q) => /thermodynamic processes/i.test(String(q?.text ?? ''))),
+    'Physics thermo stem must survive align',
+  )
+})
+
+test('Pass 1b keeps Physics Q.17 thermo on its printed slot when earlier OCR gaps are empty (2022 P1 Q35)', () => {
+  // Continuous Math/Phys/Chem × 18. Physics restart Q.14 empty in OCR, Q.17 = thermo.
+  // Dense left-pack used to slide thermo into an earlier Physics slot and leave Q35 empty.
+  const mk = (printed, text, extra = {}) => ({
+    text,
+    options: text ? ['A', 'B', 'C', 'D'] : ['', '', '', ''],
+    subject: 'physics',
+    subjectSource: 'printed_reset',
+    printedNumber: printed,
+    questionType: 'matrix_match',
+    placeholder: !text,
+    ...extra,
+  })
+  const cards = []
+  for (let i = 1; i <= 18; i += 1) cards.push({ text: `Math Q${i}`, options: ['A', 'B', 'C', 'D'], subject: 'mathematics', printedNumber: i, questionType: 'numerical' })
+  for (let i = 1; i <= 18; i += 1) {
+    if (i === 14) cards.push(mk(14, ''))
+    else if (i === 17) cards.push(mk(17, 'List I describes thermodynamic processes in four different systems.'))
+    else cards.push(mk(i, `Physics body for printed ${i}.`))
+  }
+  for (let i = 1; i <= 18; i += 1) cards.push({ text: `Chem Q${i}`, options: ['A', 'B', 'C', 'D'], subject: 'chemistry', printedNumber: i, questionType: 'numerical' })
+  const admin = {
+    version: 1,
+    totalQuestions: 54,
+    subjectOrder: ['mathematics', 'physics', 'chemistry'],
+    numbering: 'continuous',
+    samePattern: true,
+    pattern: {
+      rows: [
+        { from: 1, to: 18, type: 'matrix_match', options: 4 },
+      ],
+      passages: '',
+    },
+    confirmedAt: Date.now(),
+    confirmedBy: 'admin',
+  }
+  const aligned = alignQuestionsToAdminFactSlots(cards, admin, '')
+  assert.equal(aligned.length, 54)
+  assert.match(String(aligned[34]?.text ?? ''), /thermodynamic processes/i, 'thermo must sit on continuous Q35')
+  assert.equal(Boolean(aligned[34]?.placeholder), false)
+  assert.equal(Boolean(aligned[31]?.placeholder) || !String(aligned[31]?.text ?? '').trim(), true, 'Physics Q14 OCR gap stays empty at Q32')
+})
+
 test('align keeps match cards inside their subject block (no chem→math steal)', () => {
   const mathMatch = {
     text: 'List-I has intervals. List-II has values. Match List-I with List-II.',

@@ -57,10 +57,47 @@ export function officialPyqExpectedTotal(paper) {
  * @param {unknown[]} questions
  * @param {number} expected
  */
+function filledStemCount(questions) {
+  return (Array.isArray(questions) ? questions : []).filter(
+    (q) => !isOfficialPyqPlaceholder(q) && String(q?.text ?? q?.stem ?? '').trim(),
+  ).length
+}
+
+function uniqueFilledStemCount(questions) {
+  const seen = new Set()
+  for (const q of Array.isArray(questions) ? questions : []) {
+    if (isOfficialPyqPlaceholder(q)) continue
+    const stem = String(q?.text ?? q?.stem ?? '')
+      .replace(/\$+/g, '')
+      .replace(/\\[A-Za-z]+/g, ' ')
+      .replace(/\s+/g, ' ')
+      .trim()
+      .slice(0, 96)
+      .toLowerCase()
+    if (stem.length >= 12) seen.add(stem)
+  }
+  return seen.size
+}
+
 export function listOfficialPyqMissingSlots(questions, expected) {
   const target = Number(expected) || 0
   if (target < 2) return []
   const list = Array.isArray(questions) ? questions : []
+  // Full paper of real cards: slot labels can collide after a restart reprint,
+  // but that is not a short count. Do not invent holes such as Q47–Q54 on a 51-card sitting.
+  if (filledStemCount(list) >= target && uniqueFilledStemCount(list) >= target) return []
+  // Honest OCR-gap placeholders already mark the real holes (e.g. Physics Q1–4).
+  // Prefer those slots over inventing trailing Q47–Q54 when the paper is padded to expected.
+  const placeholderSlots = []
+  list.forEach((q, i) => {
+    if (!isOfficialPyqPlaceholder(q)) return
+    if (String(q?.text ?? q?.stem ?? '').trim()) return
+    const n = officialPyqSlotNumber(q, i)
+    if (n >= 1 && n <= Math.max(target, list.length)) placeholderSlots.push(n)
+  })
+  if (list.length >= target && placeholderSlots.length) {
+    return [...new Set(placeholderSlots)].sort((a, b) => a - b)
+  }
   const filled = new Set()
   list.forEach((q, i) => {
     if (isOfficialPyqPlaceholder(q) && !String(q?.text ?? '').trim()) return
@@ -98,10 +135,28 @@ export function makeOfficialPyqPlaceholder(slot, paperId = '') {
  * @param {unknown[]} questions
  * @param {number} expected
  * @param {string} [paperId]
+ * @param {number[]} [preferredMissing] known OCR-gap slots to keep (e.g. Phys Q19–22)
  */
-export function reserveOfficialPyqMissingSlots(questions, expected, paperId = '') {
+export function reserveOfficialPyqMissingSlots(questions, expected, paperId = '', preferredMissing = []) {
   const list = Array.isArray(questions) ? questions.slice() : []
-  const missing = listOfficialPyqMissingSlots(list, expected)
+  let missing = listOfficialPyqMissingSlots(list, expected)
+  const target = Number(expected) || 0
+  const preferred = [...new Set(
+    (Array.isArray(preferredMissing) ? preferredMissing : [])
+      .map(Number)
+      .filter((n) => Number.isFinite(n) && n >= 1 && n <= target),
+  )].sort((a, b) => a - b)
+  // Quality often drops placeholders then renumbers 1..filled — naive missing becomes
+  // trailing Q49–54. Prefer the real OCR-gap slots when the counts match.
+  if (
+    preferred.length &&
+    missing.length &&
+    preferred.length === missing.length &&
+    missing[0] === target - missing.length + 1 &&
+    missing.every((n, i) => n === missing[0] + i)
+  ) {
+    missing = preferred
+  }
   if (!missing.length) return list
   const have = new Set(list.map((q, i) => officialPyqSlotNumber(q, i)))
   for (const slot of missing) {
@@ -111,6 +166,62 @@ export function reserveOfficialPyqMissingSlots(questions, expected, paperId = ''
     }
   }
   return list.sort((a, b) => officialPyqSlotNumber(a) - officialPyqSlotNumber(b))
+}
+
+/**
+ * Trim / renumber filled cards to `expected`, keeping known placeholder slot
+ * numbers (honest OCR gaps) instead of inventing trailing Q49–54.
+ * @param {unknown[]} questions
+ * @param {number} expected
+ * @param {string} [paperId]
+ * @param {(qs: unknown[], cap: number) => unknown[]} [trimFn]
+ */
+export function packOfficialPyqToExpected(questions, expected, paperId = '', trimFn = null) {
+  const target = Number(expected) || 0
+  const list = Array.isArray(questions) ? questions : []
+  if (target < 8) return list.slice()
+  const knownHoles = [
+    ...new Set(
+      list
+        .map((q, i) => (isOfficialPyqPlaceholder(q) ? officialPyqSlotNumber(q, i) : 0))
+        .filter((n) => n >= 1 && n <= target),
+    ),
+  ].sort((a, b) => a - b)
+  let filled = list.filter((q) => q && !isOfficialPyqPlaceholder(q))
+  if (typeof trimFn === 'function') filled = trimFn(filled, target)
+  if (filled.length > target) filled = filled.slice(0, target)
+  if (filled.length >= target) {
+    return assignUniqueOfficialPyqNumbers(filled.slice(0, target))
+  }
+  const deficit = target - filled.length
+  const holes =
+    knownHoles.length === deficit
+      ? knownHoles
+      : Array.from({ length: deficit }, (_, i) => target - deficit + 1 + i)
+  const holeSet = new Set(holes)
+  let fi = 0
+  /** @type {object[]} */
+  const out = []
+  for (let slot = 1; slot <= target; slot += 1) {
+    if (holeSet.has(slot)) {
+      out.push(makeOfficialPyqPlaceholder(slot, paperId))
+      continue
+    }
+    const q = filled[fi++]
+    if (!q) {
+      out.push(makeOfficialPyqPlaceholder(slot, paperId))
+      continue
+    }
+    const printed = Number(q.printedNumber ?? q.questionNumber ?? q.pyqSlot)
+    out.push({
+      ...q,
+      pyqSlot: slot,
+      questionNumber: slot,
+      printedNumber: Number.isFinite(printed) && printed > 0 ? printed : slot,
+      placeholder: false,
+    })
+  }
+  return out
 }
 
 /**

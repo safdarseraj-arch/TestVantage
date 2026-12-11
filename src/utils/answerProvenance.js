@@ -242,8 +242,15 @@ const ANS_MARK_SRC = String.raw`(?:Ans(?:wer)?s?|ANS(?:WER)?S?)\s*(?:[.:\-=]|\(\
 const SOL_MARK_SRC = String.raw`(?:Sol(?:ution)?|SOL(?:UTION)?|Explanation|EXPLANATION|Hints?|HINTS?)\s*[.:\-\u2013]`
 /** "Solution" / "\section*{Explanation}" alone on its line also opens a printed solution. */
 const SOL_LINE_ALONE_SRC = String.raw`(?:\\section\*?\{\s*)?(?:Sol(?:ution)?|SOL(?:UTION)?|Explanation|EXPLANATION|Hints?|HINTS?)\s*\}?[ \t]*(?=\n|$)`
-const TAIL_START_RE = new RegExp(String.raw`(^|[ \t]+|\n[ \t]*)(?=${ANS_MARK_SRC}|${SOL_MARK_SRC}|${SOL_LINE_ALONE_SRC})`, 'g')
-const SOL_START_RE = new RegExp(String.raw`(?:^|[ \t]|\n[ \t]*)(?:${SOL_MARK_SRC}|${SOL_LINE_ALONE_SRC})`)
+/** FIITJEE often prints "\\item[] Sol. A, D" / "\\item[] Ans. (B)" after the option list. */
+const ITEM_EMPTY_PREFIX = String.raw`(?:\\item\s*\[\s*\]\s*)?`
+const TAIL_START_RE = new RegExp(
+  String.raw`(^|[ \t]+|\n[ \t]*${ITEM_EMPTY_PREFIX})(?=${ANS_MARK_SRC}|${SOL_MARK_SRC}|${SOL_LINE_ALONE_SRC})`,
+  'g',
+)
+const SOL_START_RE = new RegExp(
+  String.raw`(?:^|[ \t]|\n[ \t]*${ITEM_EMPTY_PREFIX})(?:${SOL_MARK_SRC}|${SOL_LINE_ALONE_SRC})`,
+)
 const ANS_START_LINE_RE = new RegExp(String.raw`^(?:\\section\*?\{\s*)?${ANS_MARK_SRC}`)
 const SOL_START_LINE_RE = new RegExp(String.raw`^(?:${SOL_MARK_SRC}|${SOL_LINE_ALONE_SRC})`)
 
@@ -258,7 +265,8 @@ export function cutPrintedSolutionTail(block) {
   const text = String(block ?? '').replace(/\r\n/g, '\n')
   for (const m of text.matchAll(TAIL_START_RE)) {
     const at = m.index + m[1].length
-    if (!SOL_START_RE.test(text.slice(at - (at > 0 ? 1 : 0)))) return null
+    // Skip Ans./Answer false hits (or mid-prose "solution") and keep scanning for a real Sol.
+    if (!SOL_START_RE.test(text.slice(Math.max(0, at - 1)))) continue
     if (at === 0) continue
     return { head: text.slice(0, at).trimEnd(), tail: text.slice(at).trim() }
   }

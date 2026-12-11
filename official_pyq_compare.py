@@ -566,6 +566,21 @@ def institute_pdf_bytes(paper_id: str) -> tuple[bytes, str]:
     return path.read_bytes(), name
 
 
+def original_pdf_bytes(paper_id: str) -> tuple[bytes, str]:
+    """Raw stored original paper PDF (prefer unwashed upload) for a Mathpix re-read."""
+    path = _raw_original_file(paper_id) or _original_file(paper_id)
+    if path is None:
+        raise OriginalMissingError(ORIGINAL_MISSING_MESSAGE)
+    if path.suffix.lower() != ".pdf" and not path.name.lower().endswith(".pdf"):
+        # Single page images are not useful for a full-paper Mathpix re-read.
+        raise ValueError("The stored original is an image, not a PDF. Attach the full paper PDF first.")
+    meta = _read_meta(paper_id)
+    name = str(meta.get("file_name") or f"{_safe_id(paper_id)}-original.pdf")
+    if not name.lower().endswith(".pdf"):
+        name = f"{name}.pdf"
+    return path.read_bytes(), name
+
+
 def _institute_picture_ids(paper_id: str) -> set[str]:
     ids = _read_institute_meta(paper_id).get("picture_ids")
     return {str(i) for i in ids} if isinstance(ids, list) else set()

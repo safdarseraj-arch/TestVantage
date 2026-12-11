@@ -299,7 +299,8 @@ export default function OfficialPyqOriginalComparePanel({ paperId, flaggedGoTo =
       </p>
       <p className="form-hint">
         Attaching a PDF is optional. Use it when an official NTA (or clear source) PDF is available — for your
-        record and for Compare / Auto-fix against the pages.
+        record and for Compare / Auto-fix against the pages. The same stored PDF powers{' '}
+        <strong>Fix gaps from saved PDF</strong> (Mathpix re-read for empty stems / missing figures only).
       </p>
       <div className="official-pyq-actions">
         <button

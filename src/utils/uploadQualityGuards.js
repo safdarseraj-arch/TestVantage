@@ -44,9 +44,28 @@ import {
   preferOcrSmilesOverBadStemCrops,
   restoreRankingOptionsFromSource,
 } from './restorePyqOptionFiguresFromOcr.js'
-import { cleanInstituteSolutionBody } from './instituteSolutionsParse.js'
+import { cleanInstituteSolutionBody, healInstituteSolutionMath } from './instituteSolutionsParse.js'
+import { wrapBareLatexRuns } from './wrapBareLatexRuns.js'
+import { mathDrawFailure } from './mathDrawCheck.js'
+import { visibleLatexSourceHits } from './visibleLatexSource.js'
 import { stripTrailingPyqSectionHeader } from './bulkExtractClean.js'
 import { restoreLabelledFigureOptions } from './labelledFigureOptions.js'
+
+/** Close leftover aligned / nested-$ Sol. so Quality does not re-flag after heal. */
+function healSolutionMathSource(text) {
+  const raw = String(text ?? '')
+  if (!raw.trim()) return raw
+  if (!mathDrawFailure(raw) && visibleLatexSourceHits(raw).length === 0) return raw
+  try {
+    return healInstituteSolutionMath(wrapBareLatexRuns(healInstituteSolutionMath(raw)))
+  } catch {
+    try {
+      return wrapBareLatexRuns(raw)
+    } catch {
+      return raw
+    }
+  }
+}
 
 export { matchQuestionMissingListI }
 
@@ -214,8 +233,8 @@ export function applyStoredOcrCardFixes(q, source) {
     { ...withStatements, solution: cleanedSol, solutionInstitute: cleanedInst },
     source,
   )
-  const solution = String(withSolFigs?.solution ?? cleanedSol)
-  const solutionInstitute = String(withSolFigs?.solutionInstitute ?? cleanedInst)
+  const solution = healSolutionMathSource(String(withSolFigs?.solution ?? cleanedSol))
+  const solutionInstitute = healSolutionMathSource(String(withSolFigs?.solutionInstitute ?? cleanedInst))
   const sameText = text === String(q?.text ?? '')
   const sameOpts = options === q?.options || JSON.stringify(options) === JSON.stringify(q?.options ?? [])
   const sameSol = solution === String(q?.solution ?? '')

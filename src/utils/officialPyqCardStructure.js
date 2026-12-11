@@ -100,8 +100,13 @@ function duplicateOf(questions, labelled) {
     const fullA = openingKey(first?.text, 600)
     const fullB = openingKey(q?.text, 600)
     const exactSameFullStem = Boolean(fullA && fullA === fullB)
+    // Near-twin stems (2022 P1 Q49/Q50 reaction sequences) share a short opening
+    // but diverge before 600 chars — never treat those as reprints.
+    const distinctFullStem = Boolean(fullA && fullB && fullA !== fullB)
     const distinctMcq =
-      !exactSameFullStem && a.length >= 2 && b.length >= 2 && optOverlap < Math.min(2, a.length, b.length)
+      !exactSameFullStem &&
+      ((a.length >= 2 && b.length >= 2 && optOverlap < Math.min(2, a.length, b.length)) ||
+        distinctFullStem)
     // Only short Match/List template lines may repeat across subjects / far slots.
     // Real stems reprinted under another subject (institute booklet) stay duplicates.
     const templateOpening = /matchthe(?:entries|lists|following)|colum[ni]|list[-–]?i(?!i)/i.test(key)

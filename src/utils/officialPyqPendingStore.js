@@ -1593,11 +1593,28 @@ export function updateOfficialPyqPendingPaper(id, updates) {
     ? String(safeUpdates.preparedText ?? '')
     : String(prev.preparedText ?? '')
   const prevPrepared = String(prev.preparedText ?? '')
+  // Never shrink a real Mathpix OCR blob to shorter pdf-text / notes fallback
+  // (that scramble figures and end-section Sol. crops). A re-import that also
+  // sends questions may intentionally replace OCR with a shorter scan.
+  const forceOcrReplace = safeUpdates.replacePreparedText === true
+  const reimportWithQuestions =
+    Object.prototype.hasOwnProperty.call(safeUpdates, 'preparedText') &&
+    Object.prototype.hasOwnProperty.call(updates || {}, 'questions') &&
+    Array.isArray(updates?.questions) &&
+    updates.questions.length >= 8
   const keepPrepared =
-    prevPrepared.length >= 80 && nextPrepared.length < 80 ? prevPrepared : nextPrepared || prevPrepared
+    forceOcrReplace || reimportWithQuestions
+      ? nextPrepared || prevPrepared
+      : prevPrepared.length >= 80 && nextPrepared.length > 0 && nextPrepared.length < prevPrepared.length
+        ? prevPrepared
+        : nextPrepared || prevPrepared
+  const {
+    replacePreparedText: _replacePreparedText,
+    ...safeUpdatesWithoutOcrForce
+  } = safeUpdates
   root.papers[idx] = {
     ...prev,
-    ...safeUpdates,
+    ...safeUpdatesWithoutOcrForce,
     questions: nextQuestions,
     id: prev.id,
     notes: keepNotes,

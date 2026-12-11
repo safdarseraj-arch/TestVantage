@@ -29,11 +29,20 @@ export function mathDrawFailure(text) {
   // MathText draws its own reaction-align blocks; "2<P<8" in math is not a <p> tag.
   const htmlLeft = raw.replace(/<div class="reaction-align"[\s\S]*?<\/div>/gi, ' ')
   if (/<(?:div|table|span|br|p|td|tr)(?:\s[^<>]*)?\/?>/i.test(htmlLeft)) return 'raw HTML'
+  const source = raw
   try {
-    raw = prepareTextForMathTextDisplay(raw)
+    const prepared = prepareTextForMathTextDisplay(raw)
       .replace(/<annotation\b[\s\S]*?<\/annotation>/gi, ' ')
-      // Real tags only: "H<0$$ ... $T_2>T_1$" is math, and eating it removed the $ signs.
-      .replace(/<\/?[a-zA-Z][^<>]*>/g, ' ')
+      // Real tags only. A broad <\/?[a-zA-Z][^<>]*> ate "$x<y$ … $\left(X_2>Y_2\right)$"
+      // as one fake <y…> tag (2022 P1 Q16) and left a broken "$x Y_2\right)$" scrap.
+      .replace(
+        /<\/?(?:div|span|table|thead|tbody|tr|td|th|br|p|img|svg|path|math|mi|mo|mn|mrow|mfrac|msup|msub|semantics)(?:\s[^<>]*)?\/?>/gi,
+        ' ',
+      )
+    // prepare can splice $ inside \text { … } ("Weight$ of product") — judge the source instead.
+    const prepBrokeTextCmd =
+      /\\text\s*\{[^}]*\$/.test(prepared) && !/\\text\s*\{[^}]*\$/.test(source)
+    raw = prepBrokeTextCmd ? source : prepared
   } catch {
     /* judge the stored text */
   }
@@ -45,7 +54,8 @@ export function mathDrawFailure(text) {
   const segs = [...raw.matchAll(/\$\$[\s\S]*?\$\$|\$[^$\n]*\$/g)]
   for (const seg of segs) {
     const display = seg[0].startsWith('$$')
-    const latex = (display ? seg[0].slice(2, -2) : seg[0].slice(1, -1)).trim()
+    let latex = (display ? seg[0].slice(2, -2) : seg[0].slice(1, -1)).trim()
+    latex = latex.replace(/^\$+|\$+$/g, '').trim()
     if (!latex) {
       rest = rest.replace(seg[0], ' ')
       continue

@@ -1592,6 +1592,24 @@ async def official_pyq_original_text(paper_id: str) -> dict[str, Any]:
     return {"ok": True, **result}
 
 
+@app.get("/api/official-pyq/original/{paper_id}/file", tags=["Official PYQ"])
+async def official_pyq_original_file(paper_id: str):
+    """Download the stored original paper PDF (Mathpix re-read without picking the file again)."""
+    from fastapi.responses import Response
+
+    import official_pyq_compare as opc
+
+    try:
+        data, name = opc.original_pdf_bytes(paper_id)
+    except (opc.OriginalMissingError, ValueError) as exc:
+        raise _compare_http_error(exc) from exc
+    return Response(
+        content=data,
+        media_type="application/pdf",
+        headers={"Content-Disposition": f'inline; filename="{name}"'},
+    )
+
+
 @app.post("/api/official-pyq/original/{paper_id}", tags=["Official PYQ"])
 async def official_pyq_original_upload(paper_id: str, file: UploadFile = File(...)) -> dict[str, Any]:
     """Store the original paper file for later compare. Does not parse or change questions.

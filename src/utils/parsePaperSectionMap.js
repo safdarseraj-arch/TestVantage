@@ -226,7 +226,7 @@ const SECTION_ONE_RE =
   /\\section\*?\{[^}\n]*SECTION\s*1\b|(?:^|\n)\s*SECTION\s+1\b/gi
 
 const PHYS_HINT =
-  /\b(?:angular velocit|moment of inertia|magnetic|capacitor|inductor|resistor|coulomb|electric field|photon|diffraction|interference|young.?s|focal length|lens|prism|torque|friction|momentum|kinetic energy|simple harmonic|wavelength|current I\b|charge q\b|disk of radius|roll without slipping)\b/gi
+  /\b(?:angular velocit|moment of inertia|magnetic|capacitor|inductor|resistor|coulomb|electric field|photon|diffraction|interference|young.?s|focal length|lens|prism|torque|friction|momentum|kinetic energy|simple harmonic|wavelength|current I\b|charge q\b|disk of radius|roll without slipping|thermodynamic processes|internal energy|isobaric|latent heat|diatomic ideal gas|monatomic ideal gas|relative velocit)\b/gi
 const CHEM_HINT =
   /\b(?:mol\b|reagent|phenol|alkene|alkyne|SN1|SN2|hybridiz|orbital|titration|pH\b|electrode|organic|inorganic|compound|rate constant|equilibrium constant|ideal gas|NaOH|H2SO4|KMnO4|carbonyl|amine)\b/gi
 const MATH_HINT =
@@ -263,7 +263,16 @@ export function inferSubjectFromPaperBlob(blob) {
   let chem = (t.match(new RegExp(CHEM_HINT.source, 'gi')) || []).length
   let math = (t.match(new RegExp(MATH_HINT.source, 'gi')) || []).length
   if (/\b(?:Let|Consider(?:ing)?)\s+(?:the\s+)?function\b/i.test(t)) math += 2
-  if (/\bideal gas\b/i.test(t) && /\bmol\b/i.test(t)) chem += 2
+  // Ideal-gas + mol appears in Physics thermo too — only nudge Chemistry when
+  // there is no Physics thermo framing (internal energy / isobaric / latent heat).
+  if (
+    /\bideal gas\b/i.test(t) &&
+    /\bmol\b/i.test(t) &&
+    !/\b(?:internal energy|isobaric|latent heat|thermodynamic processes)\b/i.test(t)
+  ) {
+    chem += 2
+  }
+  if (/\b(?:internal energy|isobaric|latent heat|thermodynamic processes)\b/i.test(t)) phys += 2
   const ranked = [
     ['physics', phys],
     ['chemistry', chem],

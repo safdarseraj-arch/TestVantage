@@ -129,7 +129,9 @@ const UPLOAD_STALLED_GEMINI_MESSAGE =
 
 /** @param {string} label */
 function isReParseProgressLabel(label) {
-  return /re-pars|gemini split|stored ocr|healing question|keeping stored|copying answers|saving cards|splitting stored/i.test(String(label ?? ''))
+  return /re-pars|gemini split|stored ocr|healing question|keeping stored|copying answers|saving cards|splitting stored|saved pdf|mathpix re-read|filled gaps|checking saved|loading saved/i.test(
+    String(label ?? ''),
+  )
 }
 
 /** Let React paint busy/spinner before heavy dynamic imports. */
@@ -302,6 +304,7 @@ export default function OfficialPyqPending({ kind = 'official', embedded = false
   const [error, setError] = useState('')
   const [busy, setBusy] = useState(false)
   const [reParseBusy, setReParseBusy] = useState(false)
+  const [healPdfBusy, setHealPdfBusy] = useState(false)
   const [answerFileBusy, setAnswerFileBusy] = useState(false)
   const [answerFilePct, setAnswerFilePct] = useState(0)
   const [instituteName, setInstituteName] = useState('')
@@ -377,6 +380,7 @@ export default function OfficialPyqPending({ kind = 'official', embedded = false
     }
     bumpWorkGen()
     setReParseBusy(false)
+    setHealPdfBusy(false)
     setProgressPct(0)
     setProgressLabel('')
     const opened =
@@ -839,15 +843,20 @@ export default function OfficialPyqPending({ kind = 'official', embedded = false
         const ocrText =
           getOfficialPyqPendingOcrText(selectedId) || String(preview?.preparedText ?? '')
         const expected =
-          officialPyqExpectedTotal({
-            exam,
-            session,
-            expectedQuestionCount: preview?.expectedQuestionCount,
-            questions: qs,
-            preparedText: ocrText,
-          }) ||
-          Number(preview?.expectedQuestionCount) ||
-          0
+          Number(previewExpected) >= 8
+            ? Number(previewExpected)
+            : officialPyqExpectedTotal({
+                exam,
+                session,
+                expectedQuestionCount: preview?.expectedQuestionCount,
+                questions: qs,
+                preparedText: ocrText,
+                uploadConfirmedExpected: preview?.uploadConfirmedExpected ?? selected?.uploadConfirmedExpected,
+                paperFacts: preview?.paperFacts ?? selected?.paperFacts,
+                adminFacts: preview?.adminFacts ?? selected?.adminFacts,
+              }) ||
+              Number(preview?.expectedQuestionCount) ||
+              0
         setMissingSlots(listOfficialPyqMissingSlots(qs, expected))
         setExtractionReport(
           buildLiteExtractionSummary({
@@ -928,7 +937,7 @@ export default function OfficialPyqPending({ kind = 'official', embedded = false
       cancelled = true
       cancel()
     }
-  }, [previewOpen, selectedId, selected?.exam, selected?.session, previewMeta.count, tick])
+  }, [previewOpen, selectedId, selected?.exam, selected?.session, previewMeta.count, previewExpected, tick])
 
   const canReExtractStoredText = Boolean(selected && (selected.hasOcr || paperHasStoredOcr(selected)))
 
@@ -1411,6 +1420,59 @@ export default function OfficialPyqPending({ kind = 'official', embedded = false
       reparseAbortRef.current = null
       resetOfficialPyqSplitWorker()
       setReParseBusy(false)
+      if (!isWorkStale(gen)) {
+        setProgressPct(0)
+        setProgressLabel('')
+      }
+    }
+  }
+
+  /** Mathpix the stored original PDF and fill empty stems / missing figures only. */
+  async function onHealGapsFromSavedPdf() {
+    if (!selected || healPdfBusy || reParseBusy) return
+    const gen = bumpWorkGen()
+    setHealPdfBusy(true)
+    setError('')
+    setMessage('Fixing gaps from the saved PDF (Mathpix)…')
+    setProgressPct(4)
+    setProgressLabel('Checking saved PDF…')
+    await yieldToUi()
+    try {
+      const { healOfficialPyqGapsFromSavedPdf } = await import('../utils/officialPyqHealFromSavedPdf.js')
+      const result = await healOfficialPyqGapsFromSavedPdf(selected.id, {
+        onProgress: (pct, label) => {
+          if (isWorkStale(gen)) return
+          if (pct >= 0) setProgressPct(Math.max(4, Math.min(99, pct)))
+          if (label) setProgressLabel(label)
+        },
+      })
+      if (isWorkStale(gen)) return
+      if (!result?.ok) {
+        setError(result?.error || 'Could not fix gaps from the saved PDF.')
+        setMessage('')
+        return
+      }
+      const next = resolveFreshPaper(selected.id) || result.paper
+      if (next) {
+        setOpenedPaper(officialPyqPaperToSummary(next))
+        setPreviewReload((n) => n + 1)
+        setCardEditTick((n) => n + 1)
+      }
+      setMessage(result.note || 'Saved-PDF gap fix finished.')
+      if (result.stillEmpty) {
+        setError(
+          `${result.stillEmpty} empty slot(s) still need a clearer Mathpix file (Re-parse alone cannot invent missing Physics pages).`,
+        )
+      } else {
+        setError('')
+      }
+      bump()
+    } catch (e) {
+      if (isWorkStale(gen)) return
+      setError(e instanceof Error ? e.message : 'Could not fix gaps from the saved PDF.')
+      setMessage('')
+    } finally {
+      setHealPdfBusy(false)
       if (!isWorkStale(gen)) {
         setProgressPct(0)
         setProgressLabel('')
@@ -2135,9 +2197,14 @@ export default function OfficialPyqPending({ kind = 'official', embedded = false
             </label>
           </div>
         )}
-        {busy || reParseBusy ? (
+        {busy || reParseBusy || healPdfBusy ? (
           <p className="official-pyq-progress" role="status">
-            {progressLabel || (reParseBusy ? 'Re-parsing stored OCR…' : 'Working…')}{' '}
+            {progressLabel ||
+              (healPdfBusy
+                ? 'Fixing gaps from saved PDF…'
+                : reParseBusy
+                  ? 'Re-parsing stored OCR…'
+                  : 'Working…')}{' '}
             {Math.round(progressPct)}%
           </p>
         ) : null}
@@ -2709,24 +2776,52 @@ export default function OfficialPyqPending({ kind = 'official', embedded = false
                             type="button"
                             className="btn btn-ghost btn-sm"
                             data-testid="official-pyq-reparse-stored"
-                            disabled={reParseBusy}
+                            disabled={reParseBusy || healPdfBusy}
                             aria-busy={reParseBusy}
                             onPointerDown={(e) => {
                               if (e.button != null && e.button !== 0) return
                               e.preventDefault()
                               e.stopPropagation()
-                              if (!reParseBusy) void onReExtractStoredText()
+                              if (!reParseBusy && !healPdfBusy) void onReExtractStoredText()
                             }}
                             onClick={(e) => {
                               if (e.detail > 0) return
                               e.preventDefault()
                               e.stopPropagation()
-                              if (!reParseBusy) void onReExtractStoredText()
+                              if (!reParseBusy && !healPdfBusy) void onReExtractStoredText()
                             }}
                           >
                             {reParseBusy ? 'Re-parsing…' : 'Re-parse stored OCR'}
                           </button>
                         )}
+                        <button
+                          type="button"
+                          className="btn btn-ghost btn-sm"
+                          data-testid="official-pyq-fix-from-saved-pdf"
+                          disabled={reParseBusy || healPdfBusy}
+                          aria-busy={healPdfBusy}
+                          title="Mathpix reads the PDF already stored for Compare, then fills only empty stems / missing figures. Does not invent text."
+                          onPointerDown={(e) => {
+                            if (e.button != null && e.button !== 0) return
+                            e.preventDefault()
+                            e.stopPropagation()
+                            if (!reParseBusy && !healPdfBusy) void onHealGapsFromSavedPdf()
+                          }}
+                          onClick={(e) => {
+                            if (e.detail > 0) return
+                            e.preventDefault()
+                            e.stopPropagation()
+                            if (!reParseBusy && !healPdfBusy) void onHealGapsFromSavedPdf()
+                          }}
+                        >
+                          {healPdfBusy ? 'Fixing from saved PDF…' : 'Fix gaps from saved PDF'}
+                        </button>
+                        <p className="form-hint" data-testid="official-pyq-reparse-vs-saved-pdf">
+                          <strong>Re-parse stored OCR</strong> only re-splits the Mathpix text already saved —
+                          it cannot invent Physics pages Mathpix never saw.{' '}
+                          <strong>Fix gaps from saved PDF</strong> Mathpix-reads the PDF stored for Compare and
+                          fills only empty stems / missing figures that that PDF actually yields.
+                        </p>
                         <p className="form-hint" data-testid="official-pyq-fill-after-approve">
                           Tags, answers, and solutions are not filled yet. After you approve, open the
                           paper under Approved and fill them by hand or press Fill tags, answers &amp;
@@ -2753,9 +2848,12 @@ export default function OfficialPyqPending({ kind = 'official', embedded = false
                             />
                           </Suspense>
                         </ErrorBoundary>
-                        {reParseBusy || (progressLabel && isReParseProgressLabel(progressLabel)) ? (
+                        {reParseBusy ||
+                        healPdfBusy ||
+                        (progressLabel && isReParseProgressLabel(progressLabel)) ? (
                           <p className="official-pyq-progress official-pyq-reparse-progress" role="status">
-                            {progressLabel || 'Re-parsing stored OCR…'}{' '}
+                            {progressLabel ||
+                              (healPdfBusy ? 'Fixing gaps from saved PDF…' : 'Re-parsing stored OCR…')}{' '}
                             {progressPct > 0 ? `${Math.round(progressPct)}%` : ''}
                           </p>
                         ) : null}

@@ -53,6 +53,7 @@ import { BONUS_MARKS_TO_ALL_RE, ZERO_MARKS_TO_ALL_RE } from './answerAlternative
 import { applyMatrixGridQuestions } from './matrixGridPyq.js'
 import { ocrIsHindiOnly, stripHindiOcr } from './stripHindiOcr.js'
 import { dropOptionFigureRepeatingStem } from './optionRepeatsStemFigure.js'
+import { peelFigureMcqOptions } from './peelFigureMcqOptions.js'
 import { labelNumberedQuestions } from './numberedQuestionMarkers.js'
 
 function guessQuestionType(text, optionsFound) {
@@ -321,7 +322,7 @@ export function sanitizeMathpixOcrText(raw) {
   )
 }
 
-const OPTION_ARRAY_RE = /\$\$\s*\\begin\{array\}\{[^{}]*\}([\s\S]*?)\\end\{array\}\s*\$\$/g
+const OPTION_ARRAY_RE_SRC = String.raw`\$\$\s*\\begin\{array\}\{[^{}]*\}([\s\S]*?)\\end\{array\}\s*\$\$`
 const ARRAY_OPTION_LABEL_RE = /^\\text\s*\{\s*\(\s*([A-D])\s*\)\s*\}$/
 
 /**
@@ -331,7 +332,8 @@ const ARRAY_OPTION_LABEL_RE = /^\\text\s*\{\s*\(\s*([A-D])\s*\)\s*\}$/
  * @param {string} text
  */
 function optionArrayRowsAsTabular(text) {
-  return String(text ?? '').replace(OPTION_ARRAY_RE, (whole, body) => {
+  // Fresh /g each call — a shared lastIndex makes a later short OCR look one question longer.
+  return String(text ?? '').replace(new RegExp(OPTION_ARRAY_RE_SRC, 'g'), (whole, body) => {
     const rows = splitTabularRows(body)
       .map((row) => row.replace(/\\hline/g, ' ').split('&').map((c) => c.trim()))
       .filter((cells) => cells.some(Boolean))
@@ -793,11 +795,31 @@ export function extractLatexItemizeMcq(raw) {
   const itemListLabels = (tail.match(/\\item\s*\[\s*\(?\s*[PQRS]\s*\)?\s*\]/gi) || []).length
   if (labeledListRows >= 2 || itemListLabels >= 2) return null
   const cut = stripSectionAndItemizeFromStem(head)
-  const stem = stripVisibleItemizeCommands(cut.stem)
+  let stem = stripVisibleItemizeCommands(cut.stem)
   if (stem.length < 12) return null
+  // OCR often prints plain "(A) …" then \\item[(B)]…\\item[(D)] (2023 P2 Chem Q6 packing).
+  // Peel that leading A out of the stem so B–D do not shift into A–C.
+  let options = parts
+    .map(inlineOptionTabulars)
+    .map(stripVisibleItemizeCommands)
+    .map(stripKeyLeak)
+    .filter((p) => p.length >= 1 && !/^(?:Sol(?:ution)?|Ans(?:wer)?s?)\b/i.test(p))
+  const plainA = stem.match(/(?:^|\n)\s*\(\s*A\s*\)\s*([\s\S]+?)\s*$/i)
+  const itemStartsAtB =
+    /\\item\s*\[\s*\(?\s*B\s*\)?\s*\]/i.test(tail) && !/\\item\s*\[\s*\(?\s*A\s*\)?\s*\]/i.test(tail)
+  if (plainA && itemStartsAtB && options.length >= 2 && options.length <= 3) {
+    const aBody = String(plainA[1] || '').replace(/\s+/g, ' ').trim()
+    const peeledStem = stem.slice(0, plainA.index).replace(/\s+$/g, '').trim()
+    if (aBody.length >= 8 && peeledStem.length >= 12) {
+      stem = peeledStem
+      options = [aBody, ...options].slice(0, 4)
+    }
+  }
+  while (options.length < 4) options.push('')
+  if (options.filter((o) => String(o).trim()).length < 2) return null
   return {
     stem,
-    options: parts.slice(0, 4).map(inlineOptionTabulars).map(stripVisibleItemizeCommands).map(stripOwnOptionLabel),
+    options: options.slice(0, 4).map(stripOwnOptionLabel),
   }
 }
 
@@ -1830,10 +1852,19 @@ function blockToMathpixDraft(block, i, attached, paper) {
     }
   }
   if (!isMatch) {
-    const figs = peelUnlabelledFigureOptions(text, options)
-    if (figs) {
-      text = figs.text
-      options = figs.options
+    const figMcq = peelFigureMcqOptions(body, printedTail?.tail || '')
+    const figFilled = figMcq ? figMcq.options.filter((o) => String(o).trim()).length : 0
+    const curFilled = (options || []).filter((o) => String(o).trim()).length
+    // Prefer a complete MO/structure figure set (incl. tall C+D crop split) over a partial itemize peel.
+    if (figMcq && (figFilled >= 4 || figFilled > curFilled)) {
+      text = figMcq.text
+      options = figMcq.options
+    } else {
+      const figs = peelUnlabelledFigureOptions(text, options)
+      if (figs) {
+        text = figs.text
+        options = figs.options
+      }
     }
   }
   while (options.length < 4) options.push('')

@@ -30,7 +30,7 @@ function contentSubjectGuess(text) {
     return 'mathematics'
   }
   if (
-    /electric field|electromagnetic|young.?s|monochromatic|glass slab|radioactive|capacitor|magnetic field/i.test(
+    /electric field|electromagnetic|young.?s|monochromatic|glass slab|radioactive|capacitor|magnetic field|thermodynamic processes|internal energy|isobaric|latent heat|relative velocit/i.test(
       t,
     )
   ) {
@@ -585,7 +585,8 @@ export function alignQuestionsToAdminFactSlots(questions, admin, ocr) {
   const cardSubject = (q, index) => {
     if (locked[index]) return String(q?.subject || '').trim().toLowerCase()
     const tagged = String(q?.subject || '').trim().toLowerCase()
-    const guessed = contentSubjectGuess(String(q?.text ?? q?.stem ?? ''))
+    const stem = String(q?.text ?? q?.stem ?? '')
+    const guessed = contentSubjectGuess(stem)
     const src = String(q?.subjectSource || '')
     // Paper-header / printed-reset stamps beat a weak content guess (e.g. physics
     // chimney with "ideal gas" otherwise looks like chemistry).
@@ -593,7 +594,21 @@ export function alignQuestionsToAdminFactSlots(questions, admin, ocr) {
       if (tagged && tagged !== 'unknown') return tagged
     }
     if (src === 'admin_facts') {
-      if (guessed && tagged && guessed !== tagged) return guessed
+      // Only override a facts stamp when the stem *clearly* belongs elsewhere.
+      // Weak "ideal gas" / "mol" chemistry hits must not move Physics thermo cards
+      // (JEE Adv 2022 P1 Q35) into Chemistry and leave an empty Physics slot.
+      if (guessed && tagged && guessed !== tagged) {
+        const strongChem = /\\ce\{|<smiles>|hybridisation|reagent|phenol|alkene|alkyne/i.test(stem)
+        const strongPhys =
+          /electric field|magnetic field|capacitor|radioactive|focal length|lens|relative velocit/i.test(
+            stem,
+          )
+        const strongMath =
+          /\\mathbb\{R\}|differentiable|determinant|polynomial|inverse trigonometric/i.test(stem)
+        if (guessed === 'chemistry' && strongChem) return guessed
+        if (guessed === 'physics' && strongPhys) return guessed
+        if (guessed === 'mathematics' && strongMath) return guessed
+      }
       return tagged || guessed
     }
     if (tagged && tagged !== 'unknown') return tagged
@@ -636,33 +651,40 @@ export function alignQuestionsToAdminFactSlots(questions, admin, ocr) {
     }
   })
 
-  // Pass 1b: within each subject, fill remaining slots in printed-number order.
-  // Continuous admin slots (19–36) still line up with restart OCR (Physics Q.5…Q.18).
-  // Only consume cards that actually carry a printed number — otherwise affinity
-  // (Pass 2) must realign scrambled integer / match / MCQ bodies.
+  // Pass 1b: within each subject, map restart OCR Q.1…Q.n onto that subject's
+  // slot block (continuous 19–36 ↔ Physics Q.1–Q.18). Dense left-pack is wrong:
+  // empty OCR-gap cards are skipped as placeholders, so Physics Q.17 (thermo)
+  // used to slide into an earlier slot and leave real Q35 empty after Fix gaps.
   for (const [sub, block] of subjectIndexes) {
-    const openSlots = block.filter((si) => ordered[si] == null)
-    if (!openSlots.length) continue
-    const cards = []
+    if (!block.length) continue
+    /** @type {number[]} */
+    const leftover = []
     for (let i = 0; i < list.length; i += 1) {
       if (used.has(i) || locked[i]) continue
-      if (isOfficialPyqPlaceholder(list[i])) continue
       const pn = Number(list[i]?.printedNumber ?? list[i]?.questionNumber) || 0
-      if (pn < 1) continue
+      if (pn < 1 || pn > block.length) continue
       const have = cardSubject(list[i], i)
-      if (have && have !== sub) continue
-      if (!have || have === 'unknown' || have === sub) cards.push(i)
+      if (have && have !== 'unknown' && have !== sub) continue
+      // Honest empty OCR-gap rows still reserve their printed slot.
+      const target = block[pn - 1]
+      if (target == null || ordered[target] != null) {
+        if (!isOfficialPyqPlaceholder(list[i])) leftover.push(i)
+        continue
+      }
+      used.add(i)
+      ordered[target] = list[i]
     }
-    if (!cards.length) continue
-    cards.sort((a, b) => {
+    const openSlots = block.filter((si) => ordered[si] == null)
+    if (!openSlots.length || !leftover.length) continue
+    leftover.sort((a, b) => {
       const pa = Number(list[a]?.printedNumber ?? list[a]?.questionNumber) || 0
       const pb = Number(list[b]?.printedNumber ?? list[b]?.questionNumber) || 0
       return pa - pb || a - b
     })
-    const n = Math.min(openSlots.length, cards.length)
+    const n = Math.min(openSlots.length, leftover.length)
     for (let k = 0; k < n; k += 1) {
-      used.add(cards[k])
-      ordered[openSlots[k]] = list[cards[k]]
+      used.add(leftover[k])
+      ordered[openSlots[k]] = list[leftover[k]]
     }
   }
 
@@ -712,6 +734,7 @@ export function alignQuestionsToAdminFactSlots(questions, admin, ocr) {
     let found = -1
     for (let c = 0; c < list.length; c += 1) {
       if (used.has(c) || locked[c]) continue
+      if (isOfficialPyqPlaceholder(list[c]) && !String(list[c]?.text ?? '').trim()) continue
       const have = cardSubject(list[c], c)
       if (want && have && have !== 'unknown' && have !== want) continue
       found = c
@@ -720,9 +743,29 @@ export function alignQuestionsToAdminFactSlots(questions, admin, ocr) {
     if (found >= 0) {
       used.add(found)
       ordered[i] = list[found]
-    } else {
-      ordered[i] = makeOfficialPyqPlaceholder(i + 1, '')
     }
+  }
+  // Never drop a filled stem: park leftovers into remaining empty slots before
+  // inventing placeholders (Fix gaps → updateOfficialPyqPendingPaper → align
+  // used to wipe Physics Q35 when a weak chem guess stole the body).
+  /** @type {number[]} */
+  const leftoverFilled = []
+  for (let c = 0; c < list.length; c += 1) {
+    if (used.has(c) || locked[c]) continue
+    if (isOfficialPyqPlaceholder(list[c])) continue
+    if (!String(list[c]?.text ?? list[c]?.stem ?? '').trim()) continue
+    leftoverFilled.push(c)
+  }
+  for (let i = 0; i < ordered.length && leftoverFilled.length; i += 1) {
+    if (ordered[i] != null && !isOfficialPyqPlaceholder(ordered[i])) continue
+    const c = leftoverFilled.shift()
+    if (c == null) break
+    used.add(c)
+    ordered[i] = list[c]
+  }
+  for (let i = 0; i < ordered.length; i += 1) {
+    if (ordered[i] != null) continue
+    ordered[i] = makeOfficialPyqPlaceholder(i + 1, '')
   }
   return enforceAdminFactsOnQuestions(ordered, admin, ocr)
 }

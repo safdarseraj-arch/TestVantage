@@ -34,6 +34,15 @@ const INLINE_SPLIT = /\s+(?=\(\s*[A-D]\s*[\)\]\.\:\-]\s+|\(\s*[1-4]\s*\)[\s\.]|[
 const PAREN_OPTION_RE =
   /(?<![A-Za-z$\\])\(\s*([A-Da-d])\s*\)\s*([^()]+?)(?=\s*(?<![A-Za-z$\\])\(\s*[A-Da-d]\s*\)|$)/gi
 
+/** True when (A)–(D) sits inside \\caption{(C)} — not an MCQ marker. */
+function indexInsideCaption(text, index) {
+  const t = String(text ?? '')
+  const at = Number(index)
+  if (!Number.isFinite(at) || at < 0) return false
+  const before = t.slice(Math.max(0, at - 48), at)
+  return /\\caption(?:setup)?\s*\{\s*$/i.test(before)
+}
+
 function indexInsideSmiles(text, index) {
   const before = String(text ?? '').slice(0, Math.max(0, index)).toLowerCase()
   const open = before.lastIndexOf('<smiles>')
@@ -147,6 +156,7 @@ function parseOptionsByMarkers(text) {
   let m
   while ((m = markerRe.exec(block)) !== null) {
     if (indexInsideSmiles(text, start + m.index)) continue
+    if (indexInsideCaption(text, start + m.index)) continue
     hits.push({
       letter: m[1].toUpperCase(),
       index: m.index,

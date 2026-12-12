@@ -394,6 +394,14 @@ export function reviewOfficialPyqCards(questions, ocr = '', facts = null, checkO
     if (/shown in the figure/i.test(text) && !cardHasFigure(q)) {
       reasons.push('The question says shown in the figure, and there is no figure')
     }
+    if (
+      /(?:consider(?:ing)? the following reaction|following reaction(?:\s+scheme|\s+sequence)?|reaction sequence given below)\b/i.test(
+        text,
+      ) &&
+      !cardHasFigure(q)
+    ) {
+      reasons.push('The question points at a reaction scheme, and there is no figure')
+    }
     // Key-only Ans. lines often keep OCR bleed like "as shown in the figure" with no drawing.
     if (
       solutionMentionsFigure(solution) &&

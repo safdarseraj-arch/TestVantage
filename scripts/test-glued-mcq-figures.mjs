@@ -700,4 +700,28 @@ assert.match(lensRestored, /2022p1-q36-i\.jpg/, 'plural figures restores OCR len
 assert.match(lensRestored, /\(\s*I\s*\)\s*\n\s*\\includegraphics\{[^}]*2022p1-q36-i/, 'lens fig lands on empty (I)')
 assert.match(lensRestored, /\(\s*II\s*\)\s*\n\s*\\includegraphics\{[^}]*2022p1-q36-ii/, 'lens fig lands on empty (II)')
 
+// 2022 P1 Chem Q42/Q44: "following reaction" / "reaction sequence given below" must restore OCR crops.
+const cariusStem =
+  'Consider the following reaction.\n\nOn estimation of bromine in 1.00 g of R using Carius method, the amount of AgBr formed (in g) is ____.'
+const cariusOcr = `Q. 42 Consider the following reaction.
+\\includegraphics{https://cdn.mathpix.com/cropped/2022p1-q42-reaction.jpg?height=254&width=812&top_left_y=1957&top_left_x=378}
+On estimation of bromine in 1.00 g of R using Carius method, the amount of AgBr formed (in g) is ____.
+Q. 43 next`
+assert.match(
+  restoreMissingFiguresFromSource(cariusStem, cariusOcr, 42, null),
+  /2022p1-q42-reaction\.jpg/,
+  'Carius following-reaction stem restores OCR crop',
+)
+const acetyleneStem =
+  'If the reaction sequence given below is carried out with 15 moles of acetylene, the amount of the product D formed (in g) is ____.'
+const acetyleneOcr = `Q. 44 If the reaction sequence given below is carried out with 15 moles of acetylene, the amount of the product D formed (in g) is ____.
+\\includegraphics{https://cdn.mathpix.com/cropped/2022p1-q44-sequence.jpg?height=141&width=1189&top_left_y=632&top_left_x=371}
+The yields of A, B, C and D are given in parentheses.
+Q. 45 next`
+assert.match(
+  restoreMissingFiguresFromSource(acetyleneStem, acetyleneOcr, 44, null),
+  /2022p1-q44-sequence\.jpg/,
+  'acetylene reaction-sequence-given-below stem restores OCR crop',
+)
+
 console.log('test-glued-mcq-figures: ok')

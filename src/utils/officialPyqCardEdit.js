@@ -277,11 +277,23 @@ function figureCount(figures) {
  * @param {any} compare card.originalCompare
  */
 export function officialPyqCompareHasSuggestion(compare) {
+  const figures = officialPyqSuggestedFigures(compare?.suggestedFigures)
+  const hasFigs = figureCount(figures) > 0
+  const diffs = Array.isArray(compare?.differences) ? compare.differences : []
+  const needsFig = diffs.some((d) => /missing_figure/i.test(String(d?.kind ?? '')))
+  // 2022 P1 Q42: Compare said missing figure but only suggested plain wording — Fix it now
+  // must not save that as "fixed" with the reaction still gone.
+  if (needsFig && !hasFigs) {
+    return (
+      Boolean(withoutFigurePlaceholders(compare?.suggestedPassage)) ||
+      (Array.isArray(compare?.suggestedOptions) ? compare.suggestedOptions : []).some(officialPyqOptionHasContent)
+    )
+  }
   return (
     Boolean(withoutFigurePlaceholders(compare?.suggestedText)) ||
     Boolean(withoutFigurePlaceholders(compare?.suggestedPassage)) ||
     (Array.isArray(compare?.suggestedOptions) ? compare.suggestedOptions : []).some(officialPyqOptionHasContent) ||
-    figureCount(officialPyqSuggestedFigures(compare?.suggestedFigures)) > 0
+    hasFigs
   )
 }
 

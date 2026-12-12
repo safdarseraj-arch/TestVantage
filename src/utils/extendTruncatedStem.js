@@ -933,7 +933,10 @@ function stemMentionsFigure(text) {
     ) ||
     // Plural "figures" must match — Q36 "indicated in the figures".
     /\bfigures?\b/i.test(t) ||
-    /conversion of P to Q|sequence of reagents|(?:following|multistep)\s+reaction\s+sequence/i.test(t) ||
+    // 2022 P1 Q42 "Consider the following reaction." (no "sequence"); Q44 "reaction sequence given below".
+    /conversion of P to Q|sequence of reagents|(?:following|multistep)\s+reaction(?:\s+sequence)?|reaction\s+sequence\s+given\s+below|consider the following reaction|following reaction scheme\b/i.test(
+      t,
+    ) ||
     // JEE Main stems that point at a drawing without saying "figure"
     /\bfollowing (?:compound|circuit|structure|organic compounds?)\b/i.test(t) ||
     /\bin the given circuit\b/i.test(t) ||

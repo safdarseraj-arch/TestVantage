@@ -18,6 +18,16 @@ import { splitStemAndGarbledOptions } from './splitStemAndGarbledOptions.js'
 import {
   looksLikeDeterminantIntegerStem,
   repairDeterminantOcr } from './repairDeterminantOcr.js'
+import { keepStructuredQuestionLines } from './repairMatrixStem.js'
+
+/** Keep paper list / step lines; join ordinary prose with spaces. */
+function joinQuestionStemLines(lines) {
+  const parts = (lines ?? []).map((l) => String(l ?? '').trim()).filter(Boolean)
+  if (!parts.length) return ''
+  const stacked = parts.join('\n')
+  if (keepStructuredQuestionLines(stacked)) return stacked.trim()
+  return parts.join(' ').trim()
+}
 
 const OPTION_LINE_PATTERNS = [
   /^[\(\[]([A-D])[\)\]]\s*(.+)$/i,
@@ -419,7 +429,7 @@ export function parseQuestionText(raw) {
       const inline = parseInlineOptions(rest)
       if (inline.count >= 2) {
         return finalizeParseResult({
-          text: q || questionLines.join(' ').trim(),
+          text: q || joinQuestionStemLines(questionLines),
           options: inline.options,
           parsed: inline.count === 4,
           optionsFound: inline.count })
@@ -440,7 +450,7 @@ export function parseQuestionText(raw) {
     }
   }
   return finalizeParseResult({
-    text: questionLines.join(' ').trim(),
+    text: joinQuestionStemLines(questionLines),
     options,
     parsed: filled === 4,
     optionsFound: filled })

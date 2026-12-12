@@ -135,6 +135,24 @@ export default function OfficialPyqOriginalComparePanel({ paperId, flaggedGoTo =
       setSummary(
         `Stored “${file.name}” as the source / official PDF (optional). Questions were not changed. Watermark clean-up may finish in the background.`,
       )
+      // If empty stems / missing figures remain, fill from this PDF in the background
+      // (same path as “Fix gaps from saved PDF”). Skips when there are no gaps.
+      void import('../utils/officialPyqHealFromSavedPdf.js')
+        .then(({ maybeAutoHealOfficialPyqGapsFromSavedPdf }) =>
+          maybeAutoHealOfficialPyqGapsFromSavedPdf(paperId, { reason: 'attach_original' }),
+        )
+        .then((heal) => {
+          if (!heal || heal.skipped || !heal.ok) return
+          onChanged?.()
+          if (heal.stemsFilled || heal.figuresFilled) {
+            setSummary(
+              `Stored “${file.name}”. Auto-filled ${heal.stemsFilled || 0} empty stem(s) and ${heal.figuresFilled || 0} missing figure(s) from this PDF (Mathpix).`,
+            )
+          }
+        })
+        .catch(() => {
+          /* attach still succeeded; manual button remains */
+        })
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Could not store the original paper.')
     } finally {
@@ -300,7 +318,8 @@ export default function OfficialPyqOriginalComparePanel({ paperId, flaggedGoTo =
       <p className="form-hint">
         Attaching a PDF is optional. Use it when an official NTA (or clear source) PDF is available — for your
         record and for Compare / Auto-fix against the pages. The same stored PDF powers{' '}
-        <strong>Fix gaps from saved PDF</strong> (Mathpix re-read for empty stems / missing figures only).
+        <strong>Fix gaps from saved PDF</strong> (Mathpix re-read for empty stems / missing figures only),
+        and that fill can also start on its own after attach / upload / quality when gaps remain.
       </p>
       <div className="official-pyq-actions">
         <button

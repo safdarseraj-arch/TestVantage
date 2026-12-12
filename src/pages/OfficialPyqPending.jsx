@@ -1161,6 +1161,37 @@ export default function OfficialPyqPending({ kind = 'official', embedded = false
             /* compare can still use "Attach original PDF" later */
           })
       }
+      // When the paper still has empty stems / missing figures and a PDF is on file,
+      // Mathpix-fill those gaps only (same as “Fix gaps from saved PDF”). Skips if none.
+      if (paper?.id && String(paper.status || '') === 'pending_review') {
+        void import('../utils/officialPyqHealFromSavedPdf.js')
+          .then(({ maybeAutoHealOfficialPyqGapsFromSavedPdf }) =>
+            maybeAutoHealOfficialPyqGapsFromSavedPdf(paper.id, { reason: 'upload' }),
+          )
+          .then((heal) => {
+            if (!heal || heal.skipped || !heal.ok) return
+            bump()
+            if (heal.stemsFilled || heal.figuresFilled) {
+              setMessage((prev) =>
+                [
+                  String(prev || '').trim(),
+                  heal.note ||
+                    `Auto-filled ${heal.stemsFilled || 0} empty stem(s) and ${heal.figuresFilled || 0} missing figure(s) from the saved PDF.`,
+                ]
+                  .filter(Boolean)
+                  .join(' '),
+              )
+              setPreviewReload((n) => n + 1)
+              setCardEditTick((n) => n + 1)
+              setOpenedPaper((prev) =>
+                prev?.id === paper.id ? lookupSavedPaperSummary(paper.id) || prev : prev,
+              )
+            }
+          })
+          .catch(() => {
+            /* auto gap-fill is best-effort; the button remains */
+          })
+      }
       openOfficialPaper(paper)
       setExtractSummary(extractSummaryFromNotes(paper.notes) || (summary ? formatOfficialPyqExtractSummary(summary) : ''))
       const expected =
@@ -2301,6 +2332,8 @@ export default function OfficialPyqPending({ kind = 'official', embedded = false
           qualityBusyId={qualityBusyId}
           onQualityFix={(summary) => {
             // Local quality only — never await Mathpix here (that hung “Checking…”).
+            // Saved-PDF gap fill may start in the background when safe (empty stems /
+            // missing figures + stored PDF + not already tried for those gaps).
             const id = String(summary?.id || '')
             if (!id || qualityBusyId) return
             const paper = getOfficialPyqPendingPaper(id)
@@ -2335,6 +2368,35 @@ export default function OfficialPyqPending({ kind = 'official', embedded = false
                     ? 'Quality check finished (questions + solutions). Some solutions still look like raw PDF letters — use “Re-read institute with Mathpix” or add the answer/solutions PDF again. Hybrid AI fills only leftovers.'
                     : 'Quality check and local fix finished for questions and solutions (same PDF or a separate answer/institute PDF). Unreadable solutions were cleared for Hybrid AI gap-fill.',
                 )
+                // Fire-and-forget: do not await Mathpix (keeps Checking… local).
+                if (String(fresh.status || '') === 'pending_review') {
+                  void import('../utils/officialPyqHealFromSavedPdf.js')
+                    .then(({ maybeAutoHealOfficialPyqGapsFromSavedPdf }) =>
+                      maybeAutoHealOfficialPyqGapsFromSavedPdf(id, { reason: 'quality' }),
+                    )
+                    .then((heal) => {
+                      if (!heal || heal.skipped || !heal.ok) return
+                      bump()
+                      if (openPreviewIdRef.current === id) setPreviewReload((n) => n + 1)
+                      setOpenedPaper((prev) =>
+                        prev?.id === id ? lookupSavedPaperSummary(id) || prev : prev,
+                      )
+                      if (heal.stemsFilled || heal.figuresFilled) {
+                        setMessage((prev) =>
+                          [
+                            String(prev || '').trim(),
+                            heal.note ||
+                              `Auto-filled ${heal.stemsFilled || 0} empty stem(s) and ${heal.figuresFilled || 0} missing figure(s) from the saved PDF.`,
+                          ]
+                            .filter(Boolean)
+                            .join(' '),
+                        )
+                      }
+                    })
+                    .catch(() => {
+                      /* background gap-fill optional */
+                    })
+                }
               } catch {
                 setError('Quality check could not finish. Try again.')
               } finally {
@@ -2820,7 +2882,9 @@ export default function OfficialPyqPending({ kind = 'official', embedded = false
                           <strong>Re-parse stored OCR</strong> only re-splits the Mathpix text already saved —
                           it cannot invent Physics pages Mathpix never saw.{' '}
                           <strong>Fix gaps from saved PDF</strong> Mathpix-reads the PDF stored for Compare and
-                          fills only empty stems / missing figures that that PDF actually yields.
+                          fills only empty stems / missing figures that that PDF actually yields. It also runs
+                          on its own after upload / quality when those gaps exist and a PDF is on file (skips
+                          when there is nothing to fill, or the same gaps were already tried).
                         </p>
                         <p className="form-hint" data-testid="official-pyq-fill-after-approve">
                           Tags, answers, and solutions are not filled yet. After you approve, open the

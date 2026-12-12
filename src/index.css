@@ -4828,6 +4828,10 @@ h3 {
   white-space: normal;
 }
 
+.form-preview .math-prose-chunk--lines {
+  white-space: normal;
+}
+
 .form-preview .math-inline {
   display: inline;
   vertical-align: baseline;
@@ -5472,6 +5476,12 @@ h3 {
 }
 
 .saved-viewer-math .math-prose-chunk {
+  white-space: normal;
+  word-spacing: normal;
+}
+
+/* Newlines already turned into <br>; keep normal so math spacing stays intact */
+.saved-viewer-math .math-prose-chunk--lines {
   white-space: normal;
   word-spacing: normal;
 }

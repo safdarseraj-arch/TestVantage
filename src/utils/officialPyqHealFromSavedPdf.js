@@ -24,19 +24,77 @@ const FIGURE_MARKUP =
 const MENTIONS_FIGURE =
   /\b(?:figure|diagram|shown in the|as shown|see (?:the )?fig|following reaction|reaction sequence(?: given below)?|consider the following reaction|following reaction scheme)\b/i
 
+/** In-flight auto-heals — one Mathpix pass per paper at a time. */
+const autoHealInFlight = new Set()
+
 /** @param {unknown} q */
 function cardText(q) {
   return String(q?.text ?? q?.stem ?? '').trim()
 }
 
 /** @param {unknown} q */
-function cardHasFigure(q) {
-  const blob = [
+function cardBlob(q) {
+  return [
     cardText(q),
     String(q?.passageText ?? ''),
     ...(Array.isArray(q?.options) ? q.options.map((o) => String(o ?? '')) : []),
   ].join('\n')
-  return FIGURE_MARKUP.test(blob)
+}
+
+/** @param {unknown} q */
+function cardHasFigure(q) {
+  return FIGURE_MARKUP.test(cardBlob(q))
+}
+
+/**
+ * Empty / placeholder stems, or cards that talk about a figure/reaction but have no picture.
+ * Used for the button and for the safe auto-run (never invents).
+ * @param {unknown[] | null | undefined} questions
+ */
+export function listOfficialPyqSavedPdfHealGaps(questions) {
+  /** @type {{ slot: number, kind: 'empty_stem' | 'missing_figure' }[]} */
+  const gaps = []
+  ;(Array.isArray(questions) ? questions : []).forEach((q, i) => {
+    const slot = officialPyqSlotNumber(q, i)
+    if (!(slot > 0)) return
+    if (isOfficialPyqPlaceholder(q) || !cardText(q)) {
+      gaps.push({ slot, kind: 'empty_stem' })
+      return
+    }
+    const blob = cardBlob(q)
+    if (cardHasFigure(q)) return
+    if (!MENTIONS_FIGURE.test(blob) && !/\[figure\]/i.test(blob)) return
+    gaps.push({ slot, kind: 'missing_figure' })
+  })
+  gaps.sort((a, b) => a.slot - b.slot || String(a.kind).localeCompare(String(b.kind)))
+  return gaps
+}
+
+/**
+ * Stable fingerprint of current gaps so we do not Mathpix the same holes again.
+ * @param {unknown[] | null | undefined} questions
+ */
+export function officialPyqSavedPdfHealFingerprint(questions) {
+  const gaps = listOfficialPyqSavedPdfHealGaps(questions)
+  if (!gaps.length) return ''
+  return gaps.map((g) => `${g.kind}:${g.slot}`).join('|')
+}
+
+/**
+ * Sync guards only (no network). True when a pending paper still has fillable gaps
+ * that we have not already attempted for this same gap set.
+ * @param {object | null | undefined} paper
+ * @param {{ force?: boolean }} [opts]
+ */
+export function shouldAttemptOfficialPyqSavedPdfAutoHeal(paper, opts = {}) {
+  if (!paper?.id) return false
+  if (String(paper.status || '') !== 'pending_review') return false
+  if (opts.force) return listOfficialPyqSavedPdfHealGaps(paper.questions).length > 0
+  const fingerprint = officialPyqSavedPdfHealFingerprint(paper.questions)
+  if (!fingerprint) return false
+  const last = paper.savedPdfGapHeal
+  if (last && String(last.fingerprint || '') === fingerprint) return false
+  return true
 }
 
 /** @param {string} text */
@@ -105,11 +163,7 @@ export function fillOfficialPyqGapsFromIncoming(existing, incoming) {
     }
 
     if (cardHasFigure(prev) || !cardHasFigure(next)) return
-    const prevBlob = [
-      cardText(prev),
-      String(prev?.passageText ?? ''),
-      ...(Array.isArray(prev?.options) ? prev.options.map((o) => String(o ?? '')) : []),
-    ].join('\n')
+    const prevBlob = cardBlob(prev)
     if (!MENTIONS_FIGURE.test(prevBlob) && !/\[figure\]/i.test(prevBlob)) return
 
     const figs = extractFigureMarkup(
@@ -199,9 +253,29 @@ export async function fetchStoredOriginalPdfFile(paperId) {
 }
 
 /**
+ * Record that we already tried this gap set (stops Mathpix spam on every quality click).
+ * @param {string} paperId
+ * @param {{ fingerprint: string, stemsFilled?: number, figuresFilled?: number, stillEmpty?: number, auto?: boolean }} meta
+ */
+function stampSavedPdfGapHeal(paperId, meta) {
+  const fingerprint = String(meta.fingerprint || '').trim()
+  if (!fingerprint) return getOfficialPyqPendingPaper(paperId)
+  return updateOfficialPyqPendingPaper(paperId, {
+    savedPdfGapHeal: {
+      fingerprint,
+      attemptedAt: new Date().toISOString(),
+      stemsFilled: Math.max(0, Math.floor(Number(meta.stemsFilled) || 0)),
+      figuresFilled: Math.max(0, Math.floor(Number(meta.figuresFilled) || 0)),
+      stillEmpty: Math.max(0, Math.floor(Number(meta.stillEmpty) || 0)),
+      auto: Boolean(meta.auto),
+    },
+  })
+}
+
+/**
  * Mathpix the saved original PDF and fill only gaps that OCR actually returned.
  * @param {string} paperId
- * @param {{ onProgress?: (pct: number, label?: string) => void, signal?: AbortSignal }} [opts]
+ * @param {{ onProgress?: (pct: number, label?: string) => void, signal?: AbortSignal, auto?: boolean }} [opts]
  */
 export async function healOfficialPyqGapsFromSavedPdf(paperId, opts = {}) {
   const onProgress = opts.onProgress
@@ -210,6 +284,8 @@ export async function healOfficialPyqGapsFromSavedPdf(paperId, opts = {}) {
   if (paper.status === 'published') {
     return { ok: false, error: 'Unpublish first, then fix gaps from the saved PDF.' }
   }
+
+  const gapFingerprintBefore = officialPyqSavedPdfHealFingerprint(paper.questions)
 
   onProgress?.(4, 'Checking saved PDF…')
   const status = await getOfficialPyqOriginalStatus(paperId).catch(() => null)
@@ -328,6 +404,18 @@ export async function healOfficialPyqGapsFromSavedPdf(paperId, opts = {}) {
   const stillEmpty = (Array.isArray(saved.questions) ? saved.questions : []).filter((q) =>
     isOfficialPyqPlaceholder(q),
   ).length
+  // Stamp leftover gaps. Same leftovers → no Mathpix spam. If everything cleared,
+  // mark `cleared:…` so a later reopened hole can auto-run again.
+  const remainingFp = officialPyqSavedPdfHealFingerprint(saved.questions)
+  const stamped = stampSavedPdfGapHeal(paperId, {
+    fingerprint: remainingFp || `cleared:${gapFingerprintBefore || 'none'}`,
+    stemsFilled: stemsFilledFinal,
+    figuresFilled: figuresFilledFinal,
+    stillEmpty,
+    auto: Boolean(opts.auto),
+  })
+  if (stamped) saved = stamped
+
   onProgress?.(100, 'Done')
 
   const noteParts = []
@@ -361,5 +449,64 @@ export async function healOfficialPyqGapsFromSavedPdf(paperId, opts = {}) {
     markersAfter: newMarkers,
     quality,
     note: noteParts.join(' '),
+    auto: Boolean(opts.auto),
+  }
+}
+
+/**
+ * Safe auto path: only when pending + real gaps + stored PDF + not already tried
+ * for this gap fingerprint. Never invents. Manual button still works (force).
+ * @param {string} paperId
+ * @param {{ force?: boolean, onProgress?: (pct: number, label?: string) => void, signal?: AbortSignal, reason?: string }} [opts]
+ */
+export async function maybeAutoHealOfficialPyqGapsFromSavedPdf(paperId, opts = {}) {
+  const id = String(paperId || '').trim()
+  if (!id) return { ok: false, skipped: true, reason: 'no_paper' }
+
+  const paper = getOfficialPyqPendingPaper(id)
+  if (!shouldAttemptOfficialPyqSavedPdfAutoHeal(paper, { force: opts.force })) {
+    const gaps = listOfficialPyqSavedPdfHealGaps(paper?.questions)
+    return {
+      ok: true,
+      skipped: true,
+      reason: !paper
+        ? 'no_paper'
+        : String(paper.status || '') !== 'pending_review'
+          ? 'not_pending'
+          : !gaps.length
+            ? 'no_gaps'
+            : 'already_attempted',
+      gaps: gaps.length,
+    }
+  }
+
+  if (autoHealInFlight.has(id)) {
+    return { ok: true, skipped: true, reason: 'in_flight', gaps: listOfficialPyqSavedPdfHealGaps(paper.questions).length }
+  }
+
+  autoHealInFlight.add(id)
+  try {
+    const status = await getOfficialPyqOriginalStatus(id).catch(() => null)
+    if (!status?.available) {
+      return { ok: true, skipped: true, reason: 'no_stored_pdf', gaps: listOfficialPyqSavedPdfHealGaps(paper.questions).length }
+    }
+    if (status.kind && status.kind !== 'pdf') {
+      return { ok: true, skipped: true, reason: 'not_pdf', gaps: listOfficialPyqSavedPdfHealGaps(paper.questions).length }
+    }
+
+    // In-flight lock covers overlapping clicks; stamp only after a finished Mathpix pass.
+    const result = await healOfficialPyqGapsFromSavedPdf(id, {
+      onProgress: opts.onProgress,
+      signal: opts.signal,
+      auto: true,
+    })
+    return {
+      ...result,
+      skipped: false,
+      reason: opts.reason || 'auto',
+      auto: true,
+    }
+  } finally {
+    autoHealInFlight.delete(id)
   }
 }

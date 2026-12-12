@@ -274,6 +274,20 @@ export async function importBookRange(args) {
     } catch {
       /* quality runs again from the Pending list if needed */
     }
+    // Background: fill empty stems / missing figures from the stored pages PDF when safe.
+    void import('./officialPyqHealFromSavedPdf.js')
+      .then(({ maybeAutoHealOfficialPyqGapsFromSavedPdf }) =>
+        Promise.all(
+          ids.map((pid) =>
+            maybeAutoHealOfficialPyqGapsFromSavedPdf(/** @type {string} */ (pid), {
+              reason: 'book_range',
+            }).catch(() => null),
+          ),
+        ),
+      )
+      .catch(() => {
+        /* optional; Pending “Fix gaps from saved PDF” remains */
+      })
   }
 
   const lastExercise = [...split.parts].reverse().find((p) => p.kind === 'exercise')?.title || ''

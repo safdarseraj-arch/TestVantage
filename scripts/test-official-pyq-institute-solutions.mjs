@@ -59,8 +59,11 @@ const {
   instituteResultNote,
   instituteSolutionHasFigure,
   keepInstitutePicturesLocal,
+  maybeRebuildPendingFromSolutionsOcr,
   rebuildOfficialPyqFromInstituteSolutionsOcr,
+  shouldPreferInstituteRebuildOverPaperSplit,
 } = await import('../src/utils/officialPyqInstituteSolutions.js')
+const { officialPyqQuestionsHaveCrossSubjectReprints } = await import('../src/utils/pyqGeminiExtract.js')
 const { addOfficialPyqPendingPaper, clearOfficialPyqPendingPapers, getOfficialPyqPendingPaper, updateOfficialPyqPendingPaper } =
   await import('../src/utils/officialPyqPendingStore.js')
 const { publishOfficialPyqPaper, pendingQuestionToPyqItem } = await import('../src/utils/officialPyqApproval.js')
@@ -1194,6 +1197,48 @@ await test('S1 Q37 truncated $$…MeV and Q66 $$\\xrightarrow…$ heal for displ
   assert.ok(h37.includes('\\mathrm{MeV}$$'), h37.slice(-40))
   assert.ok(h66.includes('$$\\xrightarrow{\\text { Hydrolysis }}$$'), h66)
 })
+
+await test('fake 51 with cross-subject reprints prefers institute rebuild', () => {
+  const stem =
+    'Let $S$ be the set of all real numbers $x$ such that the function $f(x)=\\sin^{-1}(\\sin x)$ is differentiable at $x$. Which of the following is true?'
+  const fake51 = Array.from({ length: 51 }, (_, i) => ({
+    text: i < 26 ? stem : `Different stem number ${i + 1} with enough words for dedupe key length check`,
+    subject: i % 2 === 0 ? 'physics' : 'chemistry',
+    options: ['(1)', '(2)', '(3)', '(4)'],
+  }))
+  assert.equal(officialPyqQuestionsHaveCrossSubjectReprints(fake51), true)
+  const paper = { questions: fake51, instituteSolutions: {} }
+  assert.equal(shouldPreferInstituteRebuildOverPaperSplit(paper, FIITJEE), true)
+})
+
+await test('maybeRebuild fixes mistaken FIITJEE booklet paper upload even at 51 cards', () => {
+  const stem =
+    'Let $S$ be the set of all real numbers $x$ such that the function $f(x)=\\sin^{-1}(\\sin x)$ is differentiable at $x$. Which of the following is true?'
+  const fake51 = Array.from({ length: 51 }, (_, i) => ({
+    id: 'q' + (i + 1),
+    text: i < 20 ? stem : `Q ${i + 1}: Consider the matrix equation with enough characters here`,
+    subject: i % 2 === 0 ? 'physics' : 'chemistry',
+    options: ['(1)', '(2)', '(3)', '(4)'],
+  }))
+  const paperId = addOfficialPyqPendingPaper({
+    exam: 'jee-advanced',
+    year: 2023,
+    session: 'Paper 2',
+    questions: fake51,
+    preparedText: FIITJEE,
+    expectedQuestionCount: 51,
+  }).id
+  const rb = maybeRebuildPendingFromSolutionsOcr(paperId, { institute: 'FIITJEE' })
+  assert.equal(rb.rebuilt, true, rb.error || 'expected rebuild')
+  assert.ok((rb.withSol ?? 0) >= 10, `expected institute solutions on cards, withSol=${rb.withSol}`)
+  const saved = getOfficialPyqPendingPaper(paperId)
+  assert.equal(saved?.instituteSolutions?.rebuiltFromOcr, true)
+  assert.ok(
+    (saved?.questions || []).filter((q) => String(q?.solutionSource ?? '') === 'institute').length >= 10,
+  )
+  assert.equal(officialPyqQuestionsHaveCrossSubjectReprints(saved?.questions || []), false)
+})
+
 resetAll()
 if (failed) {
   console.error(`\n${failed} institute solutions test(s) failed`)

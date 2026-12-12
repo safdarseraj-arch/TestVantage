@@ -109,8 +109,17 @@ function countQuestionMarkers(text) {
  * @param {string} text
  */
 export function markBookQuestionNumbers(text, opts = {}) {
-  const lines = String(text).split('\n')
-  if (countQuestionMarkers(text) >= 2) return { text, count: countQuestionMarkers(text) }
+  const raw = String(text ?? '')
+  // Never turn answer-key / hints lines ("1. (B)") into questions — cut before marking.
+  const keyAt = raw.search(
+    /\n[ \t]*(?:\\section\*?\{\s*)?(?:ANSWER\s*KEYS?|HINTS?\s*(?:&|\\&|AND)\s*SOLUTIONS?|ANSWERS?(?:\s+(?:&|\\&|AND)\s+SOLUTIONS?)?|ANSWERS?\s+TO\b)/i,
+  )
+  const head = keyAt >= 0 ? raw.slice(0, keyAt) : raw
+  const tail = keyAt >= 0 ? raw.slice(keyAt) : ''
+  const lines = head.split('\n')
+  if (countQuestionMarkers(head) >= 2) {
+    return { text: keyAt >= 0 ? `${head}${tail}` : raw, count: countQuestionMarkers(head) }
+  }
   let last = 0
   let count = 0
   let afterHeading = false
@@ -130,7 +139,7 @@ export function markBookQuestionNumbers(text, opts = {}) {
     afterHeading = false
     return `${m[1]}Q. ${n} ${line.slice(m[0].length)}`
   })
-  return { text: out.join('\n'), count }
+  return { text: `${out.join('\n')}${tail}`, count }
 }
 
 /** @param {string} questions */

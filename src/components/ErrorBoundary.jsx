@@ -10,6 +10,23 @@ export default class ErrorBoundary extends Component {
     return { error }
   }
 
+  componentDidCatch(error, info) {
+    try {
+      void import('../utils/appErrorLog.js')
+        .then((m) =>
+          m.recordAppError({
+            source: 'runtime',
+            kind: 'react_error_boundary',
+            message: error?.message || String(error) || 'React panel crashed',
+            detail: info?.componentStack ? String(info.componentStack).slice(0, 500) : undefined,
+          }),
+        )
+        .catch(() => {})
+    } catch {
+      /* never throw from boundary */
+    }
+  }
+
   render() {
     if (this.state.error) {
       if (this.props.compact) {

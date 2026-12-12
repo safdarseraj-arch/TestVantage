@@ -39,6 +39,10 @@ import {
   saveOfficialPyqPaperSource,
 } from './officialPyqPendingFill.js'
 import {
+  looksLikeWorkedSolutionStem,
+  officialPyqQuestionsHaveCrossSubjectReprints,
+} from './pyqGeminiExtract.js'
+import {
   getOfficialPyqPendingOcrText,
   getOfficialPyqPendingPaper,
   isOtherPaper,
@@ -162,6 +166,11 @@ function solutionIsReplaceable(q) {
  * @param {string} paperId
  * @returns {{ ok: boolean, cleared: number, kept: number, error?: string }}
  */
+/**
+ * After Quality check auto-repair: clear solutions that are still unreadable so Hybrid AI
+ * can fill the gaps. Covers coaching-institute PDFs, solutions on the same question PDF,
+ * and a separate answer-key / solutions PDF (from_paper). Never clears a hand edit.
+ */
 export function clearPoorInstituteSolutionsForHybrid(paperId) {
   const paper = getOfficialPyqPendingPaper(paperId)
   if (!paper) return { ok: false, cleared: 0, kept: 0, error: 'Paper not found.' }
@@ -175,7 +184,17 @@ export function clearPoorInstituteSolutionsForHybrid(paperId) {
     const src = String(q?.solutionSource ?? '')
     const sol = String(q?.solution ?? '').trim()
     if (!sol) return q
-    if (src !== 'institute' && src !== 'draft' && src !== 'ai_generated') {
+    if (q?.adminEdited === true || src === 'manual' || src === 'admin_edit') {
+      kept += 1
+      return q
+    }
+    const clearable =
+      src === 'institute' ||
+      src === 'draft' ||
+      src === 'ai_generated' ||
+      src === 'from_paper' ||
+      src === ''
+    if (!clearable) {
       kept += 1
       return q
     }
@@ -753,7 +772,46 @@ export function ocrLooksLikeInstituteSolutionsBooklet(ocr) {
   if (s.length < 400) return false
   const ans = (s.match(/\bAns\.?\b/gi) || []).length
   const sol = (s.match(/\bSol(?:ution)?\.?\b/gi) || []).length
-  return ans >= 20 && sol >= 15
+  // FIITJEE Advanced solutions often print only "Sol. C" / "Sol. 16" (no Ans. lines).
+  const solKeys = (s.match(/\bSol\.\s*(?:\(?[A-D](?:\s*,\s*[A-D])*\)?|-?\d+(?:\.\d+)?)\b/gi) || []).length
+  // OCR sometimes splits the brand: "FIITJ EE".
+  const instituteBrand = /\bFIITJ\s*EE\b|\bALLEN\b|\bRESONANCE\b/i.test(s)
+  // Full FIITJEE / Allen booklets usually exceed these; thin Mathpix samples still count.
+  if (ans >= 20 && sol >= 15) return true
+  if (ans >= 10 && sol >= 12 && ans + sol >= 28) return true
+  if (solKeys >= 15 && sol >= 20) return true
+  if (instituteBrand && solKeys >= 10 && sol >= 12) return true
+  if (instituteBrand && ans >= 8 && sol >= 10 && ans + sol >= 22) {
+    return true
+  }
+  return false
+}
+
+/**
+ * Normal Mathpix/Gemini split on a FIITJEE booklet often hits 51 with cross-subject reprints
+ * and almost no institute Sol. on cards — prefer {@link rebuildOfficialPyqFromInstituteSolutionsOcr}.
+ * @param {any} paper
+ * @param {unknown} bookletOcr
+ */
+export function shouldPreferInstituteRebuildOverPaperSplit(paper, bookletOcr) {
+  if (paper?.instituteSolutions?.rebuiltFromOcr) return false
+  const ocr = String(bookletOcr ?? '')
+  if (!ocrLooksLikeInstituteSolutionsBooklet(ocr)) return false
+  const questions = Array.isArray(paper?.questions) ? paper.questions : []
+  if (questions.length < 8) return true
+  if (officialPyqQuestionsHaveCrossSubjectReprints(questions)) return true
+  const solJunk = questions.filter((q) => looksLikeWorkedSolutionStem(q?.text)).length
+  if (solJunk >= 2) return true
+  const withInstSol = questions.filter(
+    (q) => String(q?.solutionSource ?? '') === 'institute' && String(q?.solution ?? '').trim(),
+  ).length
+  const read = readInstituteSolutions(ocr, {
+    institute: cleanInstituteName(paper.instituteSolutions?.institute || 'Institute'),
+  })
+  const entries = read?.entries?.size ?? 0
+  const ansMarkers = (ocr.match(/\bAns\.?\b/gi) || []).length
+  if (entries >= 35 && withInstSol < Math.min(entries, ansMarkers) * 0.35) return true
+  return false
 }
 
 /**
@@ -803,11 +861,12 @@ export function maybeRebuildPendingFromSolutionsOcr(paperId, opts = {}) {
         : paper.exam === 'jee-advanced'
           ? 40
           : 40
-  if (count >= min) return { ok: true, rebuilt: false, paper }
   const bookletOcr = officialPyqStoredOcrTextLocal(paper) || String(paper.preparedText || '')
   if (!ocrLooksLikeInstituteSolutionsBooklet(bookletOcr)) {
     return { ok: true, rebuilt: false, paper }
   }
+  const preferRebuild = shouldPreferInstituteRebuildOverPaperSplit(paper, bookletOcr)
+  if (count >= min && !preferRebuild) return { ok: true, rebuilt: false, paper }
   const result = rebuildOfficialPyqFromInstituteSolutionsOcr(paperId, {
     institute: opts.institute || paper.instituteSolutions?.institute || 'Institute',
     ocrText: bookletOcr,
@@ -1199,12 +1258,15 @@ export async function addInstituteSolutionsToOfficialPyqPaper(paperId, fileOrFil
   if (paper.status === 'published' || paper.status === 'rejected' || isOtherPaper(paper)) {
     return applyInstituteSolutionsToOfficialPyqPaper(paperId, '', { institute: name })
   }
-  const files = (Array.isArray(fileOrFiles) || typeof fileOrFiles?.length === 'number'
-    ? [...fileOrFiles]
-    : [fileOrFiles]
+  const { orderFilesBySubjectPart } = await import('./uploadPipelineManifest.js')
+  const files = orderFilesBySubjectPart(
+    (Array.isArray(fileOrFiles) || typeof fileOrFiles?.length === 'number'
+      ? [...fileOrFiles]
+      : [fileOrFiles]
+    )
+      .filter(Boolean)
+      .slice(0, 3),
   )
-    .filter(Boolean)
-    .slice(0, 3)
   if (!files.length) return { ok: false, error: 'Choose a solutions PDF (or up to 3 subject-wise parts).' }
   const file = files[0]
   const stored = await storeInstitutePdf(paperId, file, name)
@@ -1232,8 +1294,8 @@ export async function addInstituteSolutionsToOfficialPyqPaper(paperId, fileOrFil
       }
     }
   }
-  const { combinePyqPreparedOcrText } = await import('./pyqGeminiExtract.js')
-  const text = combinePyqPreparedOcrText(...texts)
+  const { joinOrderedOcrParts } = await import('./uploadPipelineManifest.js')
+  const text = joinOrderedOcrParts(...texts)
   const read = mergedRead?.entries?.size
     ? mergedRead
     : readInstituteSolutions(text, { institute: name })

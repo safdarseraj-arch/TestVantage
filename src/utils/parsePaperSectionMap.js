@@ -33,7 +33,8 @@ const SECTION_ANCHOR_RE =
 const PARA_ANCHOR_RE =
   /\\section\*?\{[^}\n]*PARAGRAPH[^}]*\}|(?:^|\n)\s*PARAGRAPH\s*["']?[IVXL\d]|(?:^|\n)\s*Paragraph\s+for\s+(?:Questions?|Q\.?)\s*\d|(?:^|\n)\s*(?:Passage|Comprehension)\s*:|(?:\\section\*?\{\s*)?Question\s+Stem\s+for\s+Question\s+Nos?\.?\s*\d{1,3}|(?:\\section\*?\{\s*)?Answer\s+Q\.?\s*\d{1,3}(?:\s*,\s*Q\.?\s*\d{1,3})*\s+and\s+Q\.?\s*\d{1,3}\s+by\s+appropriately\s+matching/gi
 
-const Q_ITEM_RE = /\\item\s*\[\s*Q[^\]]*\]\s*(\d{1,3})\b|(?:^|\n)\s*Q\s*\.?\s*(\d{1,3})\b(?!\s*[,;])/gi
+const Q_ITEM_RE =
+  /\\item\s*\[\s*\*?\s*Q\s*\.?\s*\]\s*(\d{1,3})\b|\\item\s*\[\s*\]\s*\*?\s*Q\s*\.?\s*(\d{1,3})\b|\\item\s*\[\s*\*?\s*Q\s*\.?\s*(\d{1,3})\s*\.?\s*\]|(?:^|\n)[ \t]*\*?\s*Q\s*\.?\s*(\d{1,3})\b(?!\s*[,;])/gi
 
 const EMPTY_OPTS = ['', '', '', '']
 
@@ -66,7 +67,7 @@ export function inferInstructionQuestionType(text) {
   ) {
     return 'matrix_match'
   }
-  if (/\bone\s+or\s+more(?:\s+than\s+one)?\b/i.test(t) && /\b(?:option|correct)\b/i.test(t)) {
+  if (/\bone\s+or\s+mo(?:re|er)(?:\s+than\s+one)?\b/i.test(t) && /\b(?:option|correct)\b/i.test(t)) {
     return 'multiple_correct'
   }
   if (
@@ -75,7 +76,7 @@ export function inferInstructionQuestionType(text) {
   ) {
     return 'single_correct'
   }
-  if (/\bnumerical\s+value\b/i.test(t)) return 'numerical'
+  if (/\bnumeri?cal\s+value\b/i.test(t)) return 'numerical'
   if (/\bsingle\s+digit\s+integer\b/i.test(t)) return 'integer'
   // JEE Advanced Paper 2 §3: “NON-NEGATIVE INTEGER” (not matching-list).
   if (/\bnon[-\s]?negative\s+integers?\b/i.test(t)) return 'integer'
@@ -148,9 +149,9 @@ export function parseExplicitQuestionRange(text) {
 /** @param {string} text */
 function firstQuestionItemIndex(text) {
   const t = String(text ?? '')
-  const item = t.search(/\\item\s*\[\s*Q[^\]]*\]\s*\d{1,3}\b/i)
+  const item = t.search(/\\item\s*\[\s*(?:\*?\s*Q[^\]]*\]\s*\d{1,3}\b|\*?\s*Q\s*\.?\s*\d{1,3}\s*\.?\s*\]|\]\s*\*?\s*Q\s*\.?\s*\d{1,3}\b)/i)
   const line = t.search(
-    /(?:^|\n)\s*Q\s*\.?\s*\d{1,3}\s+(?:If|Let|Which|Consider|Suppose|In\s|Among\s|Based\s|A\s|The\s|For\s|List-I\b)/i,
+    /(?:^|\n)[ \t]*\*?\s*Q\s*\.?\s*\d{1,3}\.?\s+(?:If|Let|Which|Consider|Suppose|In\s|Among\s|Based\s|A\s|The\s|For\s|List[-\s]?I\b)/i,
   )
   const hits = [item, line].filter((n) => n >= 0)
   return hits.length ? Math.min(...hits) : -1
@@ -162,7 +163,7 @@ function qNumbersInText(text) {
   const re = new RegExp(Q_ITEM_RE.source, 'gi')
   let m
   while ((m = re.exec(String(text ?? '')))) {
-    const n = Number(m[1] || m[2])
+    const n = Number(m[1] || m[2] || m[3] || m[4])
     if (n > 0 && !out.includes(n)) out.push(n)
   }
   return out
@@ -171,14 +172,14 @@ function qNumbersInText(text) {
 function qBodyAfterNumber(window, n) {
   const t = String(window ?? '')
   const re = new RegExp(
-    `(?:\\\\item\\s*\\[\\s*Q[^\\]]*\\]\\s*|Q\\s*\\.?\\s*)${Number(n)}\\b`,
+    `(?:\\\\item\\s*\\[\\s*\\*?\\s*Q\\.?\\s*\\]\\s*|\\\\item\\s*\\[\\s*\\]\\s*\\*?\\s*Q\\s*\\.?\\s*|\\\\item\\s*\\[\\s*\\*?\\s*Q\\s*\\.?\\s*(?=${Number(n)}\\s*\\.?\\s*\\])|\\*?\\s*Q\\s*\\.?\\s*)${Number(n)}\\b\\.?\\]?`,
     'i',
   )
   const m = t.match(re)
   if (!m || m.index == null) return ''
   const from = m.index + m[0].length
   const rest = t.slice(from)
-  const next = rest.search(/(?:\\item\s*\[\s*Q[^\]]*\]\s*|Q\s*\.?\s*)\d{1,3}\b/i)
+  const next = rest.search(/(?:\\item\s*\[\s*(?:\*?\s*Q[^\]]*\]|\]\s*\*?\s*Q\s*\.?)|(?:^|\n)[ \t]*\*?\s*Q\s*\.?)\s*\d{1,3}\b/i)
   return next >= 0 ? rest.slice(0, next) : rest
 }
 
@@ -225,7 +226,7 @@ const SECTION_ONE_RE =
   /\\section\*?\{[^}\n]*SECTION\s*1\b|(?:^|\n)\s*SECTION\s+1\b/gi
 
 const PHYS_HINT =
-  /\b(?:angular velocit|moment of inertia|magnetic|capacitor|inductor|resistor|coulomb|electric field|photon|diffraction|interference|young.?s|focal length|lens|prism|torque|friction|momentum|kinetic energy|simple harmonic|wavelength|current I\b|charge q\b|disk of radius|roll without slipping)\b/gi
+  /\b(?:angular velocit|moment of inertia|magnetic|capacitor|inductor|resistor|coulomb|electric field|photon|diffraction|interference|young.?s|focal length|lens|prism|torque|friction|momentum|kinetic energy|simple harmonic|wavelength|current I\b|charge q\b|disk of radius|roll without slipping|thermodynamic processes|internal energy|isobaric|latent heat|diatomic ideal gas|monatomic ideal gas|relative velocit)\b/gi
 const CHEM_HINT =
   /\b(?:mol\b|reagent|phenol|alkene|alkyne|SN1|SN2|hybridiz|orbital|titration|pH\b|electrode|organic|inorganic|compound|rate constant|equilibrium constant|ideal gas|NaOH|H2SO4|KMnO4|carbonyl|amine)\b/gi
 const MATH_HINT =
@@ -262,7 +263,16 @@ export function inferSubjectFromPaperBlob(blob) {
   let chem = (t.match(new RegExp(CHEM_HINT.source, 'gi')) || []).length
   let math = (t.match(new RegExp(MATH_HINT.source, 'gi')) || []).length
   if (/\b(?:Let|Consider(?:ing)?)\s+(?:the\s+)?function\b/i.test(t)) math += 2
-  if (/\bideal gas\b/i.test(t) && /\bmol\b/i.test(t)) chem += 2
+  // Ideal-gas + mol appears in Physics thermo too — only nudge Chemistry when
+  // there is no Physics thermo framing (internal energy / isobaric / latent heat).
+  if (
+    /\bideal gas\b/i.test(t) &&
+    /\bmol\b/i.test(t) &&
+    !/\b(?:internal energy|isobaric|latent heat|thermodynamic processes)\b/i.test(t)
+  ) {
+    chem += 2
+  }
+  if (/\b(?:internal energy|isobaric|latent heat|thermodynamic processes)\b/i.test(t)) phys += 2
   const ranked = [
     ['physics', phys],
     ['chemistry', chem],
@@ -273,17 +283,43 @@ export function inferSubjectFromPaperBlob(blob) {
   return ranked[0][0]
 }
 
-function subjectRangesFromHeaders(text) {
-  /** @type {Array<{ from: number, to: number, subject: string, source: string }>} */
-  const out = []
+/** Cut end-key / hints so re-appended ANSWER KEY subject lines are not paper headers. */
+function textBeforeEndAnswerHeadings(raw) {
+  const text = String(raw ?? '')
+  const cut = text.search(
+    /(?:^|\n)[ \t]*(?:\\section\*?\{\s*)?(?:ANSWER\s*KEYS?|HINTS?\s*(?:&|AND)\s*SOLUTIONS|SOLUTIONS(?!\s+TO\b))\b/i,
+  )
+  return cut >= 0 ? text.slice(0, cut) : text
+}
+
+/** Real PHYSICS/CHEMISTRY/MATHEMATICS headers (skip note lines that list every subject). */
+function collectSubjectHeaderHits(text) {
+  const body = textBeforeEndAnswerHeadings(text)
+  /** @type {Array<{ at: number, subject: string }>} */
   const hits = []
   const re = new RegExp(SUBJECT_HEADER_RE.source, 'gi')
   let m
-  while ((m = re.exec(text))) {
+  while ((m = re.exec(body))) {
     const subject = normalizePaperSubject(m[1] || m[0])
     if (!subject) continue
+    // FIITJEE note lines list every subject ("Physics, Chemistry & Mathematics are 25 minutes").
+    const lineStart = body.lastIndexOf('\n', m.index) + 1
+    const line = body.slice(lineStart, body.indexOf('\n', m.index) === -1 ? body.length : body.indexOf('\n', m.index))
+    if (
+      (line.match(/\b(?:PHYSICS|CHEMISTRY|MATHEMATICS|MATHS)\b/gi) || []).length >= 2 ||
+      /\bminutes\b|\btime allocated\b|\baspiring ones\b/i.test(line)
+    ) {
+      continue
+    }
     hits.push({ at: m.index, subject })
   }
+  return hits
+}
+
+function subjectRangesFromHeaders(text) {
+  /** @type {Array<{ from: number, to: number, subject: string, source: string }>} */
+  const out = []
+  const hits = collectSubjectHeaderHits(text)
   for (let i = 0; i < hits.length; i += 1) {
     const start = hits[i].at
     const end = i + 1 < hits.length ? hits[i + 1].at : text.length
@@ -297,6 +333,52 @@ function subjectRangesFromHeaders(text) {
     })
   }
   return out
+}
+
+/**
+ * Restart papers (each subject reprints Q.1): sequential 1..N windows from header
+ * order + unique Q-marker counts. Used when SECTION 1 cycles miss a subject
+ * (FIITJEE Word OCR often drops Physics SECTION 1 after injecting only "PHYSICS").
+ * @param {unknown} raw
+ */
+function subjectRangesFromHeadersSequential(raw) {
+  const text = String(raw ?? '')
+  const hits = collectSubjectHeaderHits(text)
+  if (hits.length < 2) return []
+  /** @type {Array<{ from: number, to: number, subject: string, source: string }>} */
+  const out = []
+  let cursor = 1
+  for (let i = 0; i < hits.length; i += 1) {
+    const start = hits[i].at
+    const end = i + 1 < hits.length ? hits[i + 1].at : text.length
+    const nums = qNumbersInText(text.slice(start, end))
+    // Allow a single-Q subject block (short papers / fixtures); empty header windows stay out.
+    const count = nums.length
+    if (count < 1) continue
+    const from = cursor
+    const to = cursor + count - 1
+    out.push({
+      from,
+      to,
+      subject: hits[i].subject,
+      source: 'paper_header_sequential',
+    })
+    cursor = to + 1
+  }
+  return out
+}
+
+/** True when ranges are 1..N sequential slot windows (not restarting printed Q.1 per subject). */
+function subjectRangesLookSequentialSlots(ranges, cardCount) {
+  const list = Array.isArray(ranges) ? ranges : []
+  if (list.length < 2) return false
+  if (list[0].from !== 1) return false
+  for (let i = 1; i < list.length; i += 1) {
+    if (list[i].from !== list[i - 1].to + 1) return false
+    if (list[i].from <= list[i - 1].from) return false
+  }
+  const lastTo = list[list.length - 1].to || 0
+  return lastTo >= Math.min(Math.max(2, cardCount), lastTo) || lastTo >= list.length
 }
 
 function subjectRangesFromSectionCycles(text) {
@@ -336,6 +418,55 @@ function subjectRangesFromSectionCycles(text) {
 }
 
 /**
+ * FIITJEE Word OCR sometimes drops "PART II: PHYSICS" between Mathematics and
+ * Chemistry. When printed Q numbers drop hard in that gap, insert a PHYSICS line
+ * so subject stamping and end-key runs stay aligned.
+ * @param {unknown} raw
+ */
+export function injectMissingSubjectHeaders(raw) {
+  const text = String(raw ?? '').replace(/\r\n?/g, '\n')
+  if (text.length < 80) return text
+
+  /** @param {RegExp} re */
+  const realHeaderAts = (re) => {
+    /** @type {number[]} */
+    const out = []
+    const r = new RegExp(re.source, 'gi')
+    let m
+    while ((m = r.exec(text))) {
+      const lineStart = text.lastIndexOf('\n', m.index) + 1
+      const nl = text.indexOf('\n', m.index)
+      const line = text.slice(lineStart, nl < 0 ? text.length : nl)
+      if ((line.match(/\b(?:PHYSICS|CHEMISTRY|MATHEMATICS|MATHS)\b/gi) || []).length >= 2) continue
+      if (/\bminutes\b|\btime allocated\b|\baspiring ones\b/i.test(line)) continue
+      out.push(m.index)
+    }
+    return out
+  }
+
+  const mathAts = realHeaderAts(/(?:^|\n)[ \t]*MATHEMATICS\b/)
+  const chemAts = realHeaderAts(/(?:^|\n)[ \t]*(?:PART\s*[-\u2013\u2014]?\s*(?:IV|I{1,3}|[A-D1-4])\s*[:\-\u2013\u2014]?\s*)?CHEMISTRY\b/)
+  const physAts = realHeaderAts(/(?:^|\n)[ \t]*(?:PART\s*[-\u2013\u2014]?\s*(?:IV|I{1,3}|[A-D1-4])\s*[:\-\u2013\u2014]?\s*)?PHYSICS\b/)
+  const mathAt = mathAts[0]
+  const chemAt = chemAts.find((at) => mathAt != null && at > mathAt)
+  if (mathAt == null || chemAt == null) return text
+  if (physAts.some((at) => at > mathAt && at < chemAt)) return text
+
+  const between = text.slice(mathAt, chemAt)
+  const markers = [...between.matchAll(/(?:^|\n)[ \t]*\*?Q\.\s*(\d{1,3})\b/g)]
+  let prev = 0
+  for (const mk of markers) {
+    const n = Number(mk[1])
+    if (prev >= 8 && n > 0 && n < prev && prev - n >= 4) {
+      const abs = mathAt + mk.index + (mk[0].startsWith('\n') ? 1 : 0)
+      return `${text.slice(0, abs)}PHYSICS\n${text.slice(abs)}`
+    }
+    if (n) prev = n
+  }
+  return text
+}
+
+/**
  * Sequential subject ranges (1..N after unique numbering), from printed
  * PHYSICS/CHEMISTRY/MATHEMATICS headers or repeating SECTION 1 cycles.
  * @param {unknown} raw
@@ -347,10 +478,17 @@ export function parsePaperSubjectRanges(raw) {
   const headers = subjectRangesFromHeaders(text)
   const distinctHeaders = new Set(headers.map((r) => r.subject))
   if (headers.length >= 2 && distinctHeaders.size >= 2) {
-    const restart = (text.match(/\\item\s*\[\s*Q[^\]]*\]\s*1\b/gi) || []).length >= 2
+    const restart =
+      (text.match(/\\item\s*\[\s*(?:\*?\s*Q[^\]]*\]|\]\s*\*?\s*Q\s*\.?)\s*1\b/gi) || []).length >= 2 ||
+      headers.some((r, i) => i > 0 && r.from <= headers[i - 1].to)
     if (!restart) return headers
   }
   const cycles = subjectRangesFromSectionCycles(text)
+  // Restart sittings need one sequential window per subject. Incomplete SECTION 1
+  // cycles (Physics header without its own SECTION 1) must not beat full headers.
+  if (cycles.length >= 2 && cycles.length >= Math.max(2, distinctHeaders.size)) return cycles
+  const sequential = subjectRangesFromHeadersSequential(text)
+  if (sequential.length >= 2) return sequential
   if (cycles.length >= 2) return cycles
   return headers
 }
@@ -651,22 +789,48 @@ export function stampQuestionTypesFromSectionMap(questions, raw, map) {
 export function stampSubjectsFromPaper(questions, raw, map) {
   const list = Array.isArray(questions) ? questions : []
   // Printed Q.1 restarts (each subject) beat OCR unique-count windows, which drop the last card.
-  let ranges = stampSubjectRangesFromCardResets(list, '')
-  if (ranges.length < 2) {
-    const sectionMap = map && Array.isArray(map.subjectRanges) ? map : parsePaperSectionMap(raw)
-    ranges = Array.isArray(sectionMap.subjectRanges) ? sectionMap.subjectRanges.slice() : []
+  // Pass OCR so weak stems can still take the nearest PHYSICS/CHEMISTRY/MATHEMATICS header.
+  let ranges = stampSubjectRangesFromCardResets(list, raw)
+  // Junk Sol. leftovers (fake Q.30) can invent a 4th printed_reset group and mis-tag Physics as Chem.
+  // Prefer SECTION-cycle / header ranges when they already cover a full Advanced sitting.
+  const sectionMap = map && Array.isArray(map.subjectRanges) ? map : parsePaperSectionMap(raw)
+  const paperRanges = Array.isArray(sectionMap.subjectRanges) ? sectionMap.subjectRanges.slice() : []
+  // Only slot-stamp with paper ranges that are sequential 1..N windows. Restarting printed
+  // Q.1 headers (math 1–1, phys 5–6, chem 1–1) must not be extended across card indices.
+  const sequentialPaper = subjectRangesLookSequentialSlots(paperRanges, list.length)
+    ? paperRanges
+    : subjectRangesFromHeadersSequential(raw)
+  const paperCoversSitting =
+    sequentialPaper.length >= 3 &&
+    sequentialPaper.every((r) => r.subject) &&
+    (sequentialPaper[sequentialPaper.length - 1]?.to || 0) >= Math.min(list.length, 45)
+  const printedResetOk =
+    ranges.length === 3 && ranges.every((r) => r.subject && r.to - r.from + 1 >= 8)
+  // Prefer printed Q restarts when they already form three full subject blocks.
+  // Marker-count sequential ranges lag behind end-key gap placeholders.
+  if (!printedResetOk && paperCoversSitting && (ranges.length !== 3 || ranges.some((r) => r.to - r.from + 1 < 8))) {
+    ranges = sequentialPaper
+  } else if (ranges.length < 2 && sequentialPaper.length >= 2) {
+    ranges = sequentialPaper
+  } else if (ranges.length < 2 && paperRanges.length >= 2 && subjectRangesLookSequentialSlots(paperRanges, list.length)) {
+    ranges = paperRanges
   }
   if (!ranges.length) {
     ranges = stampSubjectRangesFromCardResets(list, raw)
   }
   if (!ranges.length) return list
   const last = ranges[ranges.length - 1]
-  if (last && last.to < list.length) {
+  if (last && last.to < list.length && subjectRangesLookSequentialSlots(ranges, list.length)) {
+    ranges = ranges.slice(0, -1).concat([{ ...last, to: list.length }])
+  } else if (last && last.to < list.length && ranges.length >= 2 && ranges[0].from === 1) {
+    // Sequential-ish windows from card resets: still extend the last subject to the final card.
     ranges = ranges.slice(0, -1).concat([{ ...last, to: list.length }])
   }
   return list.map((q, i) => {
-    if (!q || typeof q !== 'object' || q.placeholder === true) return q
+    if (!q || typeof q !== 'object') return q
     if (q.subjectSource === 'admin_facts') return q
+    // Keep end-key gap placeholders on the subject that owned the missing printed number.
+    if (q.placeholder === true && q.subjectSource === 'end_key_gap' && q.subject) return q
     const seq = Number(q.questionNumber ?? q.pyqSlot ?? i + 1)
     const n = Number.isFinite(seq) && seq > 0 ? seq : i + 1
     const hit = ranges.find((r) => r.subject && n >= r.from && n <= r.to)
@@ -688,7 +852,16 @@ function stampSubjectRangesFromCardResets(questions, raw) {
   let prevPrinted = 0
   for (let i = 0; i < list.length; i += 1) {
     const p = printedQuestionNumber(list[i])
-    if (i > startIdx && p > 0 && prevPrinted >= 2 && p === 1) {
+    // New subject block: printed Q restarts at 1, drops (Math Q18 → Physics Q5), or
+    // jumps forward after a short block (Math Q.1 alone → Physics Q.5 on sparse OCR).
+    if (
+      i > startIdx &&
+      p > 0 &&
+      prevPrinted >= 1 &&
+      (p === 1 ||
+        (p < prevPrinted && prevPrinted - p >= 4) ||
+        (p > prevPrinted + 1 && prevPrinted <= 3 && p - prevPrinted >= 3))
+    ) {
       groups.push({
         from: startIdx + 1,
         to: i,
@@ -706,11 +879,13 @@ function stampSubjectRangesFromCardResets(questions, raw) {
     })
   }
   if (groups.length < 2) return []
-  const tagged = groups.map((g) => ({
+  const headerHits = collectSubjectHeaderHits(String(raw ?? ''))
+  const tagged = groups.map((g, gi) => ({
     from: g.from,
     to: g.to,
-    subject: inferSubjectFromPaperBlob(g.blob),
-    source: 'printed_reset',
+    // Weak stems ("Phys five blank") still take the i-th paper header when blobs lack keywords.
+    subject: inferSubjectFromPaperBlob(g.blob) || headerHits[gi]?.subject || '',
+    source: inferSubjectFromPaperBlob(g.blob) ? 'printed_reset' : headerHits[gi]?.subject ? 'paper_header' : 'printed_reset',
   }))
   const used = tagged.map((r) => r.subject).filter(Boolean)
   const pcm = ['physics', 'chemistry', 'mathematics']

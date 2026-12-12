@@ -459,6 +459,34 @@ export function repairOrphanAlignedBody(text) {
   let s = unescapeAccidentalDoubleBackslash(text)
   if (!s) return s
 
+  // Display opened with $$ but closed with one $ before the next $$ (Phys Q3 2023 P2).
+  s = s.replace(/\$\$([^$\n]+)\$(?=\s*\$\$)/g, (_, inner) => `$$${inner}$$`)
+  // Glued close-dollar into following prose/math (array]$2a , hat{y}$begin , pi$(P).
+  s = s.replace(/(\\right\])\$(\d)/g, (_, a, b) => `${a}$$ ${b}`)
+  s = s.replace(/(\\hat\{[^}]+\})\$(?=\\begin)/g, (_, a) => `${a}$$`)
+  s = s.replace(/(\\pi)\$(\()/g, (_, a, b) => `${a}$ ${b}`)
+  // Stray $ glued before a display closer/opener (Phys Q3): `\hat{k}$$$` → `\hat{k}$$`.
+  // Do NOT strip a normal inline closer at EOL — that turns `$a^{2} I \hat{k}$` into
+  // `$a^{2} I \hat{k}` and later prep inserts `$` inside math (2012 P2 Q1 options).
+  s = s.replace(/(\\hat\{[^}]+\}|\\mathrm\{[^}]+\}|\\overrightarrow\{[^}]+\})\$(?=\$\$)/g, '$1')
+  // Given-line poison (2023 P2 Q25): `g = 10 m s^{-2} $$ ]` → single inline closer.
+  s = s.replace(/\$\$(\s*\])/g, '$$$1')
+  // Fill-in blank wrapped as math (`$____$`) — underscores are subscripts; KaTeX fails.
+  s = s.replace(/\$([_.]{2,})\$/g, '$1')
+  // Unit suffix closed too early: `$\mathrm{~N}$-s` (Newton-second) leaves prose in math
+  // after prep and trips draw failure on Q25 2023 P2.
+  s = s.replace(/(\\mathrm\{[^}]*\})\$(-\s*[A-Za-z]+)\b/g, '$1\\text{$2}$')
+
+  // `\end{aligned}$\begin{aligned}` — a single $ between display blocks poisons KaTeX
+  // ("Can't use function $ in math mode") and floods "math did not draw" flags.
+  s = s.replace(
+    /\\end\{(aligned|align\*?|eqnarray)\}(?:\s|\$)*\\begin\{(aligned|align\*?|eqnarray)\}/gi,
+    (_, envA, envB) => `\\end{${envA}}$$\n$$\\begin{${envB}}`,
+  )
+
+  // Any `$\begin{aligned}` that is not already `$$\begin{aligned}`
+    s = s.replace(/(^|[^$])\$(\\begin\{(?:aligned|align\*?|eqnarray)\})/gm, (_, a, b) => `${a}$$${b}`)
+
   // `$…6$$\begin{aligned}` is close+open glued. Split so $ parsers keep `\end{aligned}$$`.
   // Do not touch `=$$\begin{cases}` / prose `$$\begin`.
   s = s.replace(

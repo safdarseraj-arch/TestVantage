@@ -242,8 +242,15 @@ const ANS_MARK_SRC = String.raw`(?:Ans(?:wer)?s?|ANS(?:WER)?S?)\s*(?:[.:\-=]|\(\
 const SOL_MARK_SRC = String.raw`(?:Sol(?:ution)?|SOL(?:UTION)?|Explanation|EXPLANATION|Hints?|HINTS?)\s*[.:\-\u2013]`
 /** "Solution" / "\section*{Explanation}" alone on its line also opens a printed solution. */
 const SOL_LINE_ALONE_SRC = String.raw`(?:\\section\*?\{\s*)?(?:Sol(?:ution)?|SOL(?:UTION)?|Explanation|EXPLANATION|Hints?|HINTS?)\s*\}?[ \t]*(?=\n|$)`
-const TAIL_START_RE = new RegExp(String.raw`(^|[ \t]+|\n[ \t]*)(?=${ANS_MARK_SRC}|${SOL_MARK_SRC}|${SOL_LINE_ALONE_SRC})`, 'g')
-const SOL_START_RE = new RegExp(String.raw`(?:^|[ \t]|\n[ \t]*)(?:${SOL_MARK_SRC}|${SOL_LINE_ALONE_SRC})`)
+/** FIITJEE often prints "\\item[] Sol. A, D" / "\\item[] Ans. (B)" after the option list. */
+const ITEM_EMPTY_PREFIX = String.raw`(?:\\item\s*\[\s*\]\s*)?`
+const TAIL_START_RE = new RegExp(
+  String.raw`(^|[ \t]+|\n[ \t]*${ITEM_EMPTY_PREFIX})(?=${ANS_MARK_SRC}|${SOL_MARK_SRC}|${SOL_LINE_ALONE_SRC})`,
+  'g',
+)
+const SOL_START_RE = new RegExp(
+  String.raw`(?:^|[ \t]|\n[ \t]*${ITEM_EMPTY_PREFIX})(?:${SOL_MARK_SRC}|${SOL_LINE_ALONE_SRC})`,
+)
 const ANS_START_LINE_RE = new RegExp(String.raw`^(?:\\section\*?\{\s*)?${ANS_MARK_SRC}`)
 const SOL_START_LINE_RE = new RegExp(String.raw`^(?:${SOL_MARK_SRC}|${SOL_LINE_ALONE_SRC})`)
 
@@ -258,7 +265,8 @@ export function cutPrintedSolutionTail(block) {
   const text = String(block ?? '').replace(/\r\n/g, '\n')
   for (const m of text.matchAll(TAIL_START_RE)) {
     const at = m.index + m[1].length
-    if (!SOL_START_RE.test(text.slice(at - (at > 0 ? 1 : 0)))) return null
+    // Skip Ans./Answer false hits (or mid-prose "solution") and keep scanning for a real Sol.
+    if (!SOL_START_RE.test(text.slice(Math.max(0, at - 1)))) continue
     if (at === 0) continue
     return { head: text.slice(0, at).trimEnd(), tail: text.slice(at).trim() }
   }
@@ -266,11 +274,94 @@ export function cutPrintedSolutionTail(block) {
 }
 
 /**
+ * FIITJEE shared-paragraph Sol. often ends with "\item[14.] 1008" / "\item[15.] 0.25".
+ * @param {unknown} solution
+ * @returns {Map<number, string>}
+ */
+export function numberedAnswersFromPrintedSolution(solution) {
+  const map = new Map()
+  const text = String(solution ?? '')
+  const re =
+    /(?:\\item\s*\[\s*(\d{1,3})\s*\.?\]|\n\s*(\d{1,3})\s*\.\s+)[ \t]*(-?\d+(?:\.\d+)?|[A-D](?:\s*,\s*[A-D])*)\b/gi
+  for (const m of text.matchAll(re)) {
+    const n = Number(m[1] || m[2])
+    const value = String(m[3] || '').trim()
+    if (!(n > 0) || !value) continue
+    const asAns = detectAnswerFromPaper(`Answer: ${value}`)
+    if (asAns.answerSource === 'from_paper') map.set(n, value)
+  }
+  return map
+}
+
+/**
+ * When Sol. starts with prose / figures / SMILES and the key sits only at the end
+ * ("… $=\mathbf{6}$.", "Hence the answer is 24", final "C"), peel that conclusion.
+ * @param {unknown} solution
+ * @returns {string}
+ */
+export function peelTrailingPrintedSolConclusion(solution) {
+  const text = String(solution ?? '').replace(/\r\n/g, '\n').trim()
+  if (!text || text.length < 12) return ''
+
+  const numbered = numberedAnswersFromPrintedSolution(text)
+  if (numbered.size >= 2) return ''
+
+  const cleaned = text
+    .replace(/!\[[^\]]*\]\([^)\s]+\)/g, ' ')
+    .replace(/\\includegraphics(?:\[[^\]]*\])?\s*\{[^}]+\}/gi, ' ')
+    .replace(/<\/?smiles>[\s\S]*?<\/smiles>/gi, ' ')
+    .replace(/\\(?:begin|end)\{(?:itemize|enumerate|figure)\}/gi, ' ')
+    .replace(/\\item\s*\[[^\]]*\]/gi, ' ')
+    .replace(/\\caption\s*\{[^{}]*\}/gi, ' ')
+    .replace(/\$+/g, ' ')
+    .replace(/\\(?:mathbf|mathrm|textbf|bold|boldsymbol)\s*\{([^{}]*)\}/gi, ' $1 ')
+    .replace(/\\[A-Za-z]+/g, ' ')
+    .replace(/[{}]/g, ' ')
+    .replace(/[ \t]+\n/g, '\n')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim()
+  if (!cleaned) return ''
+
+  const lines = cleaned
+    .split('\n')
+    .map((l) => l.trim())
+    .filter(Boolean)
+  const tail = lines.slice(-6).join('\n')
+
+  const patterns = [
+    /(?:total|sum|value|answer|result|hence|therefore|thus|so|therefore)\b[^\n]{0,120}?=\s*(-?\d+(?:\.\d+)?)\s*\.?$/i,
+    /=\s*(-?\d+(?:\.\d+)?)\s*\.?\s*$/i,
+    /(?:answer|option)\s*(?:is|=)\s*\(?\s*([A-D](?:\s*,\s*[A-D])*)\s*\)?\s*\.?$/i,
+    /^(-?\d+(?:\.\d+)?|[A-D](?:\s*,\s*[A-D])*)\s*\.?$/i,
+  ]
+  for (const re of patterns) {
+    const m = tail.match(re) || cleaned.match(re)
+    if (!m) continue
+    const value = String(m[1] || '').trim()
+    if (!value) continue
+    // A lone tiny integer early in working (e.g. "= 2") is not a conclusion unless the Sol. is short
+    // or the match sits near the end.
+    if (/^-?\d+(?:\.\d+)?$/.test(value) && cleaned.length > 80) {
+      const at = cleaned.lastIndexOf(m[0])
+      if (at >= 0 && cleaned.length - at > 90) continue
+    }
+    const asAns = detectAnswerFromPaper(`Answer: ${value}`)
+    if (asAns.answerSource === 'from_paper') return value
+  }
+  return ''
+}
+
+/**
  * Answer and solution from the printed tail of one question.
  * @param {unknown} tail
- * @returns {{ answer: ReturnType<typeof detectAnswerFromPaper>, solution: string }}
+ * @param {{ printedNumber?: number }} [opts]
+ * @returns {{
+ *   answer: ReturnType<typeof detectAnswerFromPaper>,
+ *   solution: string,
+ *   numberedAnswers?: Map<number, string>,
+ * }}
  */
-export function readPrintedAnswerAndSolution(tail) {
+export function readPrintedAnswerAndSolution(tail, opts = {}) {
   const lines = String(tail ?? '')
     .replace(/\r\n/g, '\n')
     .replace(new RegExp(String.raw`[ \t]+(?=${SOL_MARK_SRC}|${ANS_MARK_SRC})`, 'g'), '\n')
@@ -294,17 +385,67 @@ export function readPrintedAnswerAndSolution(tail) {
         /^(?:\\section\*?\{\s*)?(?:Sol(?:ution)?|SOL(?:UTION)?|Explanation|EXPLANATION|Hints?|HINTS?)\s*[.:\-\u2013]?\s*\}?\s*/,
         '',
       )
+      // FIITJEE booklets often print only "Sol. C" / "Sol. B, C" / "Sol. 16" (no Ans. line).
+      // Take that leading key as the answer; leave "Sol. By Newton's…" as solution prose.
+      if (!answerLines.length && rest) {
+        const lead = rest.match(
+          /^(?:\(?\s*([A-D](?:\s*,\s*[A-D])*)\s*\)?|(-?\d+(?:\.\d+)?))\b[ \t]*(.*)$/i,
+        )
+        if (lead) {
+          const value = String(lead[1] || lead[2] || '').trim()
+          const leftover = String(lead[3] || '').trim()
+          const asAns = detectAnswerFromPaper(`Answer: ${value}`)
+          if (asAns.answerSource === 'from_paper') {
+            answerLines.push(`Answer: ${value}`)
+            if (leftover) solutionLines.push(leftover)
+            continue
+          }
+        }
+      }
       if (rest) solutionLines.push(rest)
       continue
     }
     if (inSolution) solutionLines.push(line.trimEnd())
   }
-  const solution = solutionLines
-    .join('\n')
+  // Bare "Sol." then "C, D" / "18" on the next line (FIITJEE often splits the key).
+  if (!answerLines.length && solutionLines.length) {
+    const first = String(solutionLines[0] ?? '').trim()
+    const lead = first.match(
+      /^(?:\(?\s*([A-D](?:\s*,\s*[A-D])*)\s*\)?|(-?\d+(?:\.\d+)?))\b[ \t]*(.*)$/i,
+    )
+    if (lead) {
+      const value = String(lead[1] || lead[2] || '').trim()
+      const leftover = String(lead[3] || '').trim()
+      const asAns = detectAnswerFromPaper(`Answer: ${value}`)
+      if (asAns.answerSource === 'from_paper') {
+        answerLines.push(`Answer: ${value}`)
+        if (leftover) solutionLines[0] = leftover
+        else solutionLines.shift()
+      }
+    }
+  }
+  const solutionRaw = solutionLines.join('\n')
+  const numberedAnswers = numberedAnswersFromPrintedSolution(solutionRaw)
+  if (!answerLines.length) {
+    const pn = Number(opts.printedNumber)
+    if (Number.isFinite(pn) && numberedAnswers.has(pn)) {
+      answerLines.push(`Answer: ${numberedAnswers.get(pn)}`)
+    } else if (numberedAnswers.size === 1) {
+      answerLines.push(`Answer: ${[...numberedAnswers.values()][0]}`)
+    } else {
+      const trailed = peelTrailingPrintedSolConclusion(solutionRaw)
+      if (trailed) answerLines.push(`Answer: ${trailed}`)
+    }
+  }
+  const solution = solutionRaw
     .replace(/\\(?:begin|end)\{(?:itemize|enumerate)\}/g, '')
     .replace(/\n{3,}/g, '\n\n')
     .trim()
-  return { answer: detectAnswerFromPaper(answerLines.join('\n')), solution }
+  return {
+    answer: detectAnswerFromPaper(answerLines.join('\n')),
+    solution,
+    ...(numberedAnswers.size ? { numberedAnswers } : {}),
+  }
 }
 
 /**

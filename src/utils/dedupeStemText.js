@@ -1,11 +1,11 @@
-import { keepStructuredQuestionLines } from './repairMatrixStem.js'
+import { keepStructuredQuestionLines, restoreVerticalStatisticListLines } from './repairMatrixStem.js'
 
 function collapseDedupeSpace(text) {
-  const t = String(text ?? '')
-  if (keepStructuredQuestionLines(t)) {
-    return t.replace(/[^\S\n]+/g, ' ').replace(/\n{3,}/g, '\n\n').trim()
+  const restored = restoreVerticalStatisticListLines(text)
+  if (keepStructuredQuestionLines(restored)) {
+    return restored.replace(/[^\S\n]+/g, ' ').replace(/\n{3,}/g, '\n\n').trim()
   }
-  return t.replace(/\s+/g, ' ').trim()
+  return restored.replace(/\s+/g, ' ').trim()
 }
 
 /**

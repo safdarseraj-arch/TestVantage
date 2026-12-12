@@ -32,12 +32,16 @@ import {
   isBookPaper,
   isOtherPaper,
   officialPyqPaperQuestionCount,
+  restoreOfficialPyqPendingFromIdbIfNeeded,
 } from '../utils/officialPyqPendingStore'
 import ErrorBoundary from '../components/ErrorBoundary.jsx'
 import OfficialPyqReplicaControls from '../components/OfficialPyqReplicaControls.jsx'
 import OfficialPyqHybridFill from '../components/OfficialPyqHybridFill.jsx'
 import OfficialPyqTabList, { paperListTitle } from './OfficialPyqTabList.jsx'
 import OfficialPyqPreviewPager from './OfficialPyqPreviewPager.jsx'
+import OfficialPyqKnownUploadErrors from '../components/OfficialPyqKnownUploadErrors.jsx'
+import AppErrorLogPanel from '../components/AppErrorLogPanel.jsx'
+import { countOpenAppErrors } from '../utils/appErrorLog.js'
 import { resetOfficialPyqSplitWorker, peekOfficialPyqSplitKeep } from '../utils/officialPyqSplitWorker.js'
 import {
   listOfficialPyqMissingSlots,
@@ -47,6 +51,10 @@ import {
 import { buildLiteExtractionSummary } from '../utils/pyqOcrCountLite.js'
 import { applyOfficialPyqPublicSnapshotOnce } from '../utils/applyOfficialPyqPublicSnapshot.js'
 import { officialPyqPublishGaps } from '../utils/officialPyqPublishFlow.js'
+import {
+  defaultUploadExpectedQuestionCount,
+  uploadExpectedCountHint,
+} from '../utils/pyqGeminiExtract.js'
 
 const ExtractionSummaryTable = lazy(() => import('../components/ExtractionSummaryTable.jsx'))
 const OfficialPyqOriginalComparePanel = lazy(() => import('../components/OfficialPyqOriginalComparePanel.jsx'))
@@ -107,13 +115,23 @@ const RE_PARSE_LOCAL_MS = 45_000
  * Upload past Mathpix with no new progress step for this long is stuck. The split, the
  * 12 s Gemini try, saving and storing the original together can take minutes.
  */
+/** Mathpix / split phase — real hangs should stop quickly. */
 const UPLOAD_STALL_MS = 120_000
+/**
+ * Gemini page rescue for Advanced (36–42 pages) can sit on one page for minutes
+ * during gateway retries; a 2-minute stall abort left JA2023P1 at ~31 Q.
+ */
+const UPLOAD_STALL_GEMINI_MS = 720_000
 const UPLOAD_STALLED_MESSAGE =
   'The upload made no progress for 2 minutes and was stopped. Nothing new was saved. Upload the same PDF again: the earlier Mathpix reading is reused, so there is no second OCR bill. Do not Approve.'
+const UPLOAD_STALLED_GEMINI_MESSAGE =
+  'Gemini page reading made no progress for 12 minutes and was stopped. Upload the same PDF again (Mathpix is reused — no second OCR bill). Keep the bottom panel open and leave this tab in the foreground so the browser does not freeze timers.'
 
 /** @param {string} label */
 function isReParseProgressLabel(label) {
-  return /re-pars|gemini split|stored ocr|healing question|keeping stored|copying answers|saving cards|splitting stored/i.test(String(label ?? ''))
+  return /re-pars|gemini split|stored ocr|healing question|keeping stored|copying answers|saving cards|splitting stored|saved pdf|mathpix re-read|filled gaps|checking saved|loading saved/i.test(
+    String(label ?? ''),
+  )
 }
 
 /** Let React paint busy/spinner before heavy dynamic imports. */
@@ -286,20 +304,35 @@ export default function OfficialPyqPending({ kind = 'official', embedded = false
   const [error, setError] = useState('')
   const [busy, setBusy] = useState(false)
   const [reParseBusy, setReParseBusy] = useState(false)
+  const [healPdfBusy, setHealPdfBusy] = useState(false)
   const [answerFileBusy, setAnswerFileBusy] = useState(false)
   const [answerFilePct, setAnswerFilePct] = useState(0)
   const [instituteName, setInstituteName] = useState('')
   const [instituteBusy, setInstituteBusy] = useState(false)
   const [institutePct, setInstitutePct] = useState(0)
   const [qualityBusyId, setQualityBusyId] = useState('')
+  const [errorLogOpen, setErrorLogOpen] = useState(false)
+  const [errorLogOpenCount, setErrorLogOpenCount] = useState(() => {
+    try {
+      return countOpenAppErrors()
+    } catch {
+      return 0
+    }
+  })
   const [progressPct, setProgressPct] = useState(0)
   const [progressLabel, setProgressLabel] = useState('')
+  /** Bumps on every onProgress so identical Gemini page labels still reset the stall timer. */
+  const [progressBeat, setProgressBeat] = useState(0)
   const [rejectReason, setRejectReason] = useState('')
   const [extractSummary, setExtractSummary] = useState('')
   const [listError, setListError] = useState('')
   const [previewMeta, setPreviewMeta] = useState({ count: 0, filled: 0 })
   const [previewReload, setPreviewReload] = useState(0)
   const [cardEditTick, setCardEditTick] = useState(0)
+  /** Files chosen, waiting for “how many questions?” before OCR starts. */
+  const [pendingUpload, setPendingUpload] = useState(
+    /** @type {{ files: File[], expectedCount: number | '', named: string } | null} */ (null),
+  )
   const onPreviewMeta = useCallback((meta) => {
     setPreviewMeta({
       count: Number(meta?.count) || 0,
@@ -347,6 +380,7 @@ export default function OfficialPyqPending({ kind = 'official', embedded = false
     }
     bumpWorkGen()
     setReParseBusy(false)
+    setHealPdfBusy(false)
     setProgressPct(0)
     setProgressLabel('')
     const opened =
@@ -390,6 +424,17 @@ export default function OfficialPyqPending({ kind = 'official', embedded = false
     let cancelled = false
     ;(async () => {
       try {
+        // Recover from IndexedDB before any public snapshot seed — LS quota used to
+        // drop papers, then the 6-paper snapshot looked like “everything vanished”.
+        const recovered = await restoreOfficialPyqPendingFromIdbIfNeeded()
+        if (cancelled) return
+        if (recovered?.recovered && recovered.count > 0) {
+          setMessage(
+            `Restored ${recovered.count} PYQ paper${recovered.count === 1 ? '' : 's'} from durable browser storage.`,
+          )
+          bump()
+        }
+        if (listOfficialPyqPendingSummaries('all').length > 0) return
         const result = await applyOfficialPyqPublicSnapshotOnce()
         if (cancelled || !result?.ok || result.skipped) return
         writeOfficialPyqUi({ filter: 'pending_review', openId: readOfficialPyqUi().openId })
@@ -471,16 +516,18 @@ export default function OfficialPyqPending({ kind = 'official', embedded = false
 
   useEffect(() => {
     if (!busy || !uploadAbortRef.current || progressPct < 60) return undefined
+    const geminiPhase = /gemini|page\s+\d|rescue|retrying|gateway/i.test(String(progressLabel || ''))
+    const stallMs = geminiPhase ? UPLOAD_STALL_GEMINI_MS : UPLOAD_STALL_MS
     const timer = setTimeout(() => {
       uploadStalledRef.current = true
       uploadAbortRef.current?.abort()
-      setError(UPLOAD_STALLED_MESSAGE)
+      setError(geminiPhase ? UPLOAD_STALLED_GEMINI_MESSAGE : UPLOAD_STALLED_MESSAGE)
       setBusy(false)
       setProgressPct(0)
       setProgressLabel('')
-    }, UPLOAD_STALL_MS)
+    }, stallMs)
     return () => clearTimeout(timer)
-  }, [busy, progressPct, progressLabel])
+  }, [busy, progressPct, progressLabel, progressBeat])
 
   useEffect(() => {
     if (!reParseBusy) {
@@ -796,15 +843,20 @@ export default function OfficialPyqPending({ kind = 'official', embedded = false
         const ocrText =
           getOfficialPyqPendingOcrText(selectedId) || String(preview?.preparedText ?? '')
         const expected =
-          officialPyqExpectedTotal({
-            exam,
-            session,
-            expectedQuestionCount: preview?.expectedQuestionCount,
-            questions: qs,
-            preparedText: ocrText,
-          }) ||
-          Number(preview?.expectedQuestionCount) ||
-          0
+          Number(previewExpected) >= 8
+            ? Number(previewExpected)
+            : officialPyqExpectedTotal({
+                exam,
+                session,
+                expectedQuestionCount: preview?.expectedQuestionCount,
+                questions: qs,
+                preparedText: ocrText,
+                uploadConfirmedExpected: preview?.uploadConfirmedExpected ?? selected?.uploadConfirmedExpected,
+                paperFacts: preview?.paperFacts ?? selected?.paperFacts,
+                adminFacts: preview?.adminFacts ?? selected?.adminFacts,
+              }) ||
+              Number(preview?.expectedQuestionCount) ||
+              0
         setMissingSlots(listOfficialPyqMissingSlots(qs, expected))
         setExtractionReport(
           buildLiteExtractionSummary({
@@ -885,7 +937,7 @@ export default function OfficialPyqPending({ kind = 'official', embedded = false
       cancelled = true
       cancel()
     }
-  }, [previewOpen, selectedId, selected?.exam, selected?.session, previewMeta.count, tick])
+  }, [previewOpen, selectedId, selected?.exam, selected?.session, previewMeta.count, previewExpected, tick])
 
   const canReExtractStoredText = Boolean(selected && (selected.hasOcr || paperHasStoredOcr(selected)))
 
@@ -966,19 +1018,79 @@ export default function OfficialPyqPending({ kind = 'official', embedded = false
     bump()
   }
 
-  async function onUploadFile(ev) {
-    const picked = [...(ev.target.files || [])].filter(Boolean).slice(0, 3)
+  function onUploadFile(ev) {
+    const picked = [...(ev.target.files || [])].filter(Boolean).slice(0, 6)
     ev.target.value = ''
     if (!picked.length) return
     const file = picked[0]
     const named =
       otherPaperName.replace(/\s+/g, ' ').trim() ||
-      String(file.name || '').replace(/\.[^.]+$/, '').replace(/_+/g, ' ').replace(/\s+/g, ' ').trim()
+      String(file.name || '')
+        .replace(/\.[^.]+$/, '')
+        .replace(/_+/g, ' ')
+        .replace(/\s+/g, ' ')
+        .trim()
     if (otherMode && !named) {
       setError('Type the name of this paper first.')
       return
     }
     if (otherMode && named !== otherPaperName) setOtherPaperName(named)
+    // Confirm paper size before the long OCR / Gemini step so landing count matches facts.
+    const def = defaultUploadExpectedQuestionCount(exam, session)
+    setError('')
+    setMessage('')
+    const token = Date.now()
+    setPendingUpload({
+      token,
+      files: picked,
+      expectedCount: def > 0 ? def : '',
+      named,
+      planNote: '',
+      hasHindiOnly: false,
+      serverHints: [],
+    })
+    import('../utils/uploadPipelineManifest.js')
+      .then(async ({ buildOfficialPyqUploadManifest, classifyPdfWithServer, describeUploadManifestPlan }) => {
+        const quick = buildOfficialPyqUploadManifest(picked)
+        const quickNote = describeUploadManifestPlan(quick)
+        if (quickNote) {
+          setPendingUpload((cur) => (cur && cur.token === token ? { ...cur, planNote: quickNote } : cur))
+        }
+        const hints = await Promise.all(picked.map((f) => classifyPdfWithServer(f)))
+        const refined = buildOfficialPyqUploadManifest(picked, [], hints)
+        const refinedNote = describeUploadManifestPlan(refined)
+        setPendingUpload((cur) =>
+          cur && cur.token === token
+            ? {
+                ...cur,
+                serverHints: hints,
+                planNote: refinedNote || cur.planNote,
+                hasHindiOnly: Boolean(refined.hasHindiOnly),
+              }
+            : cur,
+        )
+      })
+      .catch(() => {
+        /* pre-classify is optional */
+      })
+  }
+
+  function cancelPendingUpload() {
+    setPendingUpload(null)
+  }
+
+  async function confirmPendingUpload() {
+    const pending = pendingUpload
+    if (!pending?.files?.length || busy) return
+    const confirmed = Math.floor(Number(pending.expectedCount) || 0)
+    if (!(confirmed >= 1)) {
+      setError('Enter how many questions this paper has (for example 51 for Advanced).')
+      return
+    }
+    const picked = pending.files
+    const named = pending.named
+    let file = picked[0]
+    setPendingUpload(null)
     const uploadCtl = new AbortController()
     uploadAbortRef.current = uploadCtl
     uploadStalledRef.current = false
@@ -1000,8 +1112,23 @@ export default function OfficialPyqPending({ kind = 'official', embedded = false
         exam === 'jee-main' && !String(paperLabel || '').trim()
           ? jeeMainPaperLabel(year, pyqDate, pyqShift, formatPyqDate)
           : paperLabel
+      const countMeta =
+        confirmed >= 8
+          ? { expectedQuestionCount: confirmed, uploadConfirmedExpected: confirmed }
+          : { expectedQuestionCount: confirmed }
       const uploadMeta = otherMode
-        ? { paperKind: 'other', paperName: named, exam, year, session: '', sourceUrl: '', sourceLabel: '', paperLabel: named }
+        ? {
+            paperKind: 'other',
+            paperName: named,
+            exam,
+            year,
+            session: '',
+            sourceUrl: '',
+            sourceLabel: '',
+            paperLabel: named,
+            uploadServerHints: pending.serverHints,
+            ...countMeta,
+          }
         : {
             exam,
             year,
@@ -1011,16 +1138,20 @@ export default function OfficialPyqPending({ kind = 'official', embedded = false
             sourceUrl,
             sourceLabel,
             paperLabel: mainLabel,
+            uploadServerHints: pending.serverHints,
+            ...countMeta,
           }
-      const { paper, summary, cloudNote } = await importFilesToPending(picked, uploadMeta, {
+      const { paper, summary, cloudNote, manifest } = await importFilesToPending(picked, uploadMeta, {
         signal: uploadCtl.signal,
         onProgress: (pct, label) => {
           if (uploadStalledRef.current) return
           const formatted = formatOfficialPyqProgress(pct, label)
           if (formatted.pct >= 0) setProgressPct(formatted.pct)
           if (formatted.label) setProgressLabel(formatted.label)
+          setProgressBeat((n) => n + 1)
         },
       })
+      file = picked[manifest?.primaryFileIndex ?? 0] || file
       if (paper?.id && /\.(pdf|png|jpe?g|webp)$/i.test(String(file.name || ''))) {
         // Auto-fix compares with this file, so it must be stored before the paper opens.
         setProgressLabel('Storing the original paper for Compare…')
@@ -1030,20 +1161,66 @@ export default function OfficialPyqPending({ kind = 'official', embedded = false
             /* compare can still use "Attach original PDF" later */
           })
       }
+      // When the paper still has empty stems / missing figures and a PDF is on file,
+      // Mathpix-fill those gaps only (same as “Fix gaps from saved PDF”). Skips if none.
+      if (paper?.id && String(paper.status || '') === 'pending_review') {
+        void import('../utils/officialPyqHealFromSavedPdf.js')
+          .then(({ maybeAutoHealOfficialPyqGapsFromSavedPdf }) =>
+            maybeAutoHealOfficialPyqGapsFromSavedPdf(paper.id, { reason: 'upload' }),
+          )
+          .then((heal) => {
+            if (!heal || heal.skipped || !heal.ok) return
+            bump()
+            if (heal.stemsFilled || heal.figuresFilled) {
+              setMessage((prev) =>
+                [
+                  String(prev || '').trim(),
+                  heal.note ||
+                    `Auto-filled ${heal.stemsFilled || 0} empty stem(s) and ${heal.figuresFilled || 0} missing figure(s) from the saved PDF.`,
+                ]
+                  .filter(Boolean)
+                  .join(' '),
+              )
+              setPreviewReload((n) => n + 1)
+              setCardEditTick((n) => n + 1)
+              setOpenedPaper((prev) =>
+                prev?.id === paper.id ? lookupSavedPaperSummary(paper.id) || prev : prev,
+              )
+            }
+          })
+          .catch(() => {
+            /* auto gap-fill is best-effort; the button remains */
+          })
+      }
       openOfficialPaper(paper)
       setExtractSummary(extractSummaryFromNotes(paper.notes) || (summary ? formatOfficialPyqExtractSummary(summary) : ''))
-      const expected = Number(paper.expectedQuestionCount) || paper.questions.length
+      const expected =
+        Number(paper.uploadConfirmedExpected) ||
+        Number(paper.expectedQuestionCount) ||
+        paper.questions.length
       const min = expectedMinOfficialPyqCount(exam, otherMode)
       const partsNote = picked.length > 1 ? ` Merged ${picked.length} files.` : ''
+      const countNote =
+        confirmed >= 8
+          ? ` (you confirmed ${confirmed} for this paper)`
+          : ''
       if (paper.questions.length < min) {
         setError(
-          `Found only ${paper.questions.length} question(s) (this paper’s OCR count is ${expected}). Do not approve if under ${min}. Use Re-parse stored OCR if the PDF text was saved, or upload again. If this was an institute solutions booklet, try “Add institute solutions” on a paper upload instead.`,
+          `Found only ${paper.questions.length} question(s)${countNote}; target is ${expected}. Do not approve if under ${min}. Use Re-parse stored OCR if the PDF text was saved, or upload again. If this was an institute solutions booklet, try “Add institute solutions” on a paper upload instead.`,
+        )
+        setMessage((cloudNote || '') + partsNote)
+      } else if (confirmed >= 8 && paper.questions.length !== confirmed) {
+        const under = paper.questions.length < confirmed
+        setError(
+          under
+            ? `Landed ${paper.questions.length} question(s); you confirmed ${confirmed}. Under-count — check the PDF or Re-parse. Do not approve until the count matches.`
+            : `Landed ${paper.questions.length} question(s); you confirmed ${confirmed}. Extra cards should have been trimmed — open the paper and run Quality check.`,
         )
         setMessage((cloudNote || '') + partsNote)
       } else {
         setError('')
         setMessage(
-          `Imported ${paper.questions.length} question(s) into Pending approval — not published yet.${cloudNote ? ` ${cloudNote}` : ''}${partsNote}`,
+          `Imported ${paper.questions.length} question(s) into Pending approval — not published yet.${countNote}.${cloudNote ? ` ${cloudNote}` : ''}${partsNote}`,
         )
       }
       bump()
@@ -1281,6 +1458,59 @@ export default function OfficialPyqPending({ kind = 'official', embedded = false
     }
   }
 
+  /** Mathpix the stored original PDF and fill empty stems / missing figures only. */
+  async function onHealGapsFromSavedPdf() {
+    if (!selected || healPdfBusy || reParseBusy) return
+    const gen = bumpWorkGen()
+    setHealPdfBusy(true)
+    setError('')
+    setMessage('Fixing gaps from the saved PDF (Mathpix)…')
+    setProgressPct(4)
+    setProgressLabel('Checking saved PDF…')
+    await yieldToUi()
+    try {
+      const { healOfficialPyqGapsFromSavedPdf } = await import('../utils/officialPyqHealFromSavedPdf.js')
+      const result = await healOfficialPyqGapsFromSavedPdf(selected.id, {
+        onProgress: (pct, label) => {
+          if (isWorkStale(gen)) return
+          if (pct >= 0) setProgressPct(Math.max(4, Math.min(99, pct)))
+          if (label) setProgressLabel(label)
+        },
+      })
+      if (isWorkStale(gen)) return
+      if (!result?.ok) {
+        setError(result?.error || 'Could not fix gaps from the saved PDF.')
+        setMessage('')
+        return
+      }
+      const next = resolveFreshPaper(selected.id) || result.paper
+      if (next) {
+        setOpenedPaper(officialPyqPaperToSummary(next))
+        setPreviewReload((n) => n + 1)
+        setCardEditTick((n) => n + 1)
+      }
+      setMessage(result.note || 'Saved-PDF gap fix finished.')
+      if (result.stillEmpty) {
+        setError(
+          `${result.stillEmpty} empty slot(s) still need a clearer Mathpix file (Re-parse alone cannot invent missing Physics pages).`,
+        )
+      } else {
+        setError('')
+      }
+      bump()
+    } catch (e) {
+      if (isWorkStale(gen)) return
+      setError(e instanceof Error ? e.message : 'Could not fix gaps from the saved PDF.')
+      setMessage('')
+    } finally {
+      setHealPdfBusy(false)
+      if (!isWorkStale(gen)) {
+        setProgressPct(0)
+        setProgressLabel('')
+      }
+    }
+  }
+
   async function onReject() {
     if (!selected) return
     setError('')
@@ -1328,7 +1558,9 @@ export default function OfficialPyqPending({ kind = 'official', embedded = false
 
   /** Answers and / or solutions printed in a separate file (answer-key PDF or solutions booklet). */
   async function onAnswerFile(ev) {
-    const files = [...(ev.target.files || [])].filter(Boolean).slice(0, 3)
+    const rawFiles = [...(ev.target.files || [])].filter(Boolean).slice(0, 3)
+    const { orderFilesBySubjectPart } = await import('../utils/uploadPipelineManifest.js')
+    const files = orderFilesBySubjectPart(rawFiles)
     ev.target.value = ''
     if (!files.length || !selected || answerFileBusy) return
     const paperId = selected.id
@@ -1338,7 +1570,7 @@ export default function OfficialPyqPending({ kind = 'official', embedded = false
     setAnswerFilePct(2)
     try {
       const { applyAnswerFileToOfficialPyqPaper, readAnswerFileText } = await import('../utils/officialPyqAnswerFile.js')
-      const { combinePyqPreparedOcrText } = await import('../utils/pyqGeminiExtract.js')
+      const { joinOrderedOcrParts } = await import('../utils/uploadPipelineManifest.js')
       /** @type {string[]} */
       const parts = []
       for (let i = 0; i < files.length; i += 1) {
@@ -1348,17 +1580,20 @@ export default function OfficialPyqPending({ kind = 'official', embedded = false
         })
         if (text) parts.push(String(text))
       }
-      const text = combinePyqPreparedOcrText(...parts)
+      const text = joinOrderedOcrParts(...parts)
       const fileName = files.length === 1 ? files[0].name : files.map((f) => f.name).join(' + ')
       const result = applyAnswerFileToOfficialPyqPaper(paperId, text, { fileName })
       if (!result.ok) {
         setError(result.error)
         return
       }
-      if (result.paper?.status === 'pending_review') {
+      if (result.paper?.status === 'pending_review' || result.paper?.status === 'approved') {
         const { persistOfficialPyqQualityRun } = await import('../utils/officialPyqLocalQuality.js')
+        const { clearPoorInstituteSolutionsForHybrid } = await import('../utils/officialPyqInstituteSolutions.js')
         const fresh = getOfficialPyqPendingPaper(paperId)
         if (fresh) persistOfficialPyqQualityRun(fresh)
+        // Same as Quality check: heal solutions from this answer PDF, clear unreadable leftovers.
+        clearPoorInstituteSolutionsForHybrid(paperId)
       }
       const left = result.noAnswer.length
         ? ` Still no answer: Q ${result.noAnswer.slice(0, 12).join(', ')}${result.noAnswer.length > 12 ? ' …' : ''} — Hybrid AI can fill them after Approve.`
@@ -1367,7 +1602,7 @@ export default function OfficialPyqPending({ kind = 'official', embedded = false
       setMessage(
         result.unchanged
           ? `“${fileName}” matches the answers already on this paper. Nothing new to add.${left}${partsNote}`
-          : `Read “${fileName}”: ${result.answers} answer(s) and ${result.solutions} solution(s) put on the questions, marked as printed on the paper.${left}${partsNote}`,
+          : `Read “${fileName}”: ${result.answers} answer(s) and ${result.solutions} solution(s) put on the questions, quality-checked, marked as printed on the paper.${left}${partsNote}`,
       )
       setPreviewReload((n) => n + 1)
       bump()
@@ -1697,30 +1932,30 @@ export default function OfficialPyqPending({ kind = 'official', embedded = false
     <div className="page official-pyq-page">
       <header className="page-header">
         {embedded ? null : (
-          <h1>{bookMode ? 'Book / question bank PDF' : otherMode ? 'Upload any paper' : 'Approve official papers'}</h1>
+          <h1>{bookMode ? 'Book / question bank PDF' : otherMode ? 'Upload any paper' : 'Approve PYQ papers'}</h1>
         )}
         {bookMode ? (
           <p className="form-hint">
             Upload a whole book or question bank PDF. It is kept on this computer and read{' '}
             <strong>one page range at a time</strong>. Each exercise (and the solved examples) becomes a paper below
-            that goes through the same steps as official papers: Quality check, Auto-fix, Compare with the pages,{' '}
+            that goes through the same steps as PYQ papers: Quality check, Auto-fix, Compare with the pages,{' '}
             <strong>Reviewed — Approve</strong>, <strong>Hybrid AI</strong> fill, then <strong>Publish</strong> to
             the <Link to="/question-bank">Question Bank</Link> only, tagged with the book, chapter and exercise.
           </p>
         ) : otherMode ? (
           <p className="form-hint">
-            Upload any question paper (yours or another institute&apos;s). It follows the same steps as official
-            papers: <strong>Reviewed — Approve</strong>, then <strong>Hybrid AI</strong> fills answers, solutions and
-            tags, then <strong>Publish</strong>. At Publish you choose: <strong>another institute&apos;s paper</strong>{' '}
+            Upload any question paper that is not a previous-year (PYQ) paper. It follows the same steps as PYQ:{' '}
+            <strong>Reviewed — Approve</strong>, then <strong>Hybrid AI</strong> fills answers, solutions and tags,
+            then <strong>Publish</strong>. At Publish you choose: <strong>another institute&apos;s paper</strong>{' '}
             (students get its questions, never the whole paper) or <strong>our own paper</strong> (students also see
             the whole paper under <Link to="/tests">Tests</Link>).
           </p>
         ) : (
           <p className="form-hint">
-            Pull or upload <strong>official</strong> previous-year papers (NTA / JEE Advanced archive). They stay in
-            this separate bank. <strong>Reviewed — Approve</strong> checks a paper; then fill tags, answers, and
-            solutions; then <strong>Publish</strong> gives final Question IDs and sends it to student{' '}
-            <Link to="/pyq">PYQ Bank</Link> and Question Bank. Coaching-site scrapes are not allowed.
+            Upload a <strong>PYQ</strong> — previous-year paper from NTA / JEE Advanced, or an institute PYQ booklet
+            with solutions. <strong>Reviewed — Approve</strong> checks a paper; then fill tags, answers, and
+            solutions; then <strong>Publish</strong> sends it to student <Link to="/pyq">PYQ Bank</Link> and Question
+            Bank. When an official NTA PDF is available, you may attach it for record / Compare (optional).
           </p>
         )}
         <p className="form-hint">
@@ -1903,50 +2138,104 @@ export default function OfficialPyqPending({ kind = 'official', embedded = false
           </p>
         ) : (
         <p className="form-hint">
-          <strong>1. Paper PDF</strong> — download from{' '}
+          <strong>1. Exam + year + paper</strong> — set these first (Advanced Paper 1/2, or Main date + shift).
+          {' '}
+          <strong>2. Paper PDF</strong> — download from{' '}
           <a href="https://jeemain.nta.ac.in/" target="_blank" rel="noreferrer">
             jeemain.nta.ac.in
           </a>{' '}
-          (JEE Main) or the Advanced archive, then upload here. NTA does not keep one permanent PDF link per
-          shift — open the portal, find the notice for your date, download, then upload.
-          {' '}
-          <strong>2. Date + Shift</strong> — for JEE Main, set the exam date and shift before upload (or edit
-          them later on the open paper).
+          (JEE Main) or the Advanced archive, then choose the file here. We ask you to confirm how many
+          questions the paper has <em>before</em> reading starts (Advanced is usually 51).
           {' '}
           <strong>3. Solutions</strong> — if answers/solutions are in a separate institute PDF, upload the
           paper first, then use “Add institute solutions”. If solutions are split into Physics / Chemistry /
-          Maths PDFs, select all three at once (max 3). If you upload a solutions booklet as the paper by
-          mistake, we try to rebuild from Ans./Sol. automatically.
+          Maths PDFs, select all three at once (max 3).
           {' '}
           <strong>4. Hybrid AI</strong> — fills only leftover empty tags/answers/solutions after Approve.
           {' '}
           Do not approve a JEE Advanced paper under 40 questions (full paper ~51).
+          {' '}
+          <strong>Keep safe:</strong> papers also save in durable browser storage (IndexedDB). Still use
+          Cursor’s browser at 127.0.0.1 — clearing site data will wipe them.
         </p>
         )}
         <Suspense fallback={<p className="form-hint">Loading OCR options…</p>}>
           <OcrOutputFormatPicker id="official-pyq-ocr-format" />
         </Suspense>
 
-        <div className="official-pyq-actions">
-          <label className="btn btn-primary btn-sm">
-            {busy
-              ? (progressLabel || 'Working…')
-              : otherMode
-                ? 'Upload paper PDF / Word / JSON / CSV'
-                : 'Upload official PDF / Word / JSON / CSV (1–3 files)'}
-            <input
-              type="file"
-              accept=".pdf,.doc,.docx,.json,.csv,application/pdf,application/json,text/csv,image/*"
-              hidden
-              multiple
-              disabled={busy}
-              onChange={onUploadFile}
-            />
-          </label>
-        </div>
-        {busy || reParseBusy ? (
+        {pendingUpload && !busy ? (
+          <div className="official-pyq-upload-facts" data-testid="official-pyq-upload-facts">
+            <p className="official-pyq-upload-facts-title">
+              Before we read the PDF — confirm how many questions this paper has
+            </p>
+            <p className="form-hint">
+              File{pendingUpload.files.length > 1 ? 's' : ''}:{' '}
+              {pendingUpload.files.map((f) => f.name).join(' + ')}
+            </p>
+            {pendingUpload.planNote ? <p className="form-hint">{pendingUpload.planNote}</p> : null}
+            {pendingUpload.hasHindiOnly ? (
+              <p className="form-hint" role="alert">
+                Warning: one of these PDFs looks Hindi-only. Upload the English (or English + Hindi) PDF instead.
+              </p>
+            ) : null}
+            <label>
+              Total questions on the paper
+              <input
+                type="number"
+                min={1}
+                max={400}
+                value={pendingUpload.expectedCount}
+                onChange={(e) => {
+                  const t = e.target.value.trim()
+                  setPendingUpload((p) =>
+                    p
+                      ? {
+                          ...p,
+                          expectedCount: t === '' ? '' : Number(t) || '',
+                        }
+                      : p,
+                  )
+                }}
+                data-testid="official-pyq-upload-expected-count"
+              />
+            </label>
+            <p className="form-hint">{uploadExpectedCountHint(exam)}</p>
+            <div className="official-pyq-actions">
+              <button type="button" className="btn btn-primary btn-sm" onClick={confirmPendingUpload}>
+                Confirm and upload
+              </button>
+              <button type="button" className="btn btn-ghost btn-sm" onClick={cancelPendingUpload}>
+                Cancel
+              </button>
+            </div>
+          </div>
+        ) : (
+          <div className="official-pyq-actions">
+            <label className="btn btn-primary btn-sm">
+              {busy
+                ? progressLabel || 'Working…'
+                : otherMode
+                  ? 'Upload paper + solutions PDF / Word / JSON / CSV (1–6 files)'
+                  : 'Upload official PDF + solutions / 3 subject PDFs (1–6 files)'}
+              <input
+                type="file"
+                accept=".pdf,.doc,.docx,.json,.csv,application/pdf,application/json,text/csv,image/*"
+                hidden
+                multiple
+                disabled={busy}
+                onChange={onUploadFile}
+              />
+            </label>
+          </div>
+        )}
+        {busy || reParseBusy || healPdfBusy ? (
           <p className="official-pyq-progress" role="status">
-            {progressLabel || (reParseBusy ? 'Re-parsing stored OCR…' : 'Working…')}{' '}
+            {progressLabel ||
+              (healPdfBusy
+                ? 'Fixing gaps from saved PDF…'
+                : reParseBusy
+                  ? 'Re-parsing stored OCR…'
+                  : 'Working…')}{' '}
             {Math.round(progressPct)}%
           </p>
         ) : null}
@@ -1975,6 +2264,40 @@ export default function OfficialPyqPending({ kind = 'official', embedded = false
         )}
       </section>
       )}
+
+      <OfficialPyqKnownUploadErrors />
+
+      <div className="official-pyq-actions" style={{ margin: '0.5rem 0 1rem' }}>
+        <button
+          type="button"
+          className="btn btn-ghost btn-sm"
+          data-testid="official-pyq-error-log"
+          onClick={() => {
+            try {
+              setErrorLogOpenCount(countOpenAppErrors())
+            } catch {
+              /* ignore */
+            }
+            setErrorLogOpen(true)
+          }}
+        >
+          Error log{errorLogOpenCount > 0 ? ` (${errorLogOpenCount} open)` : ''}
+        </button>
+        <span className="form-hint">
+          Quality check, Compare, upload, and user reports are saved here so the same problem is harder to miss twice.
+        </span>
+      </div>
+      <AppErrorLogPanel
+        open={errorLogOpen}
+        onClose={() => {
+          setErrorLogOpen(false)
+          try {
+            setErrorLogOpenCount(countOpenAppErrors())
+          } catch {
+            /* ignore */
+          }
+        }}
+      />
 
       <section className="card official-pyq-list">
         <h2>2. Review &amp; approve</h2>
@@ -2009,6 +2332,8 @@ export default function OfficialPyqPending({ kind = 'official', embedded = false
           qualityBusyId={qualityBusyId}
           onQualityFix={(summary) => {
             // Local quality only — never await Mathpix here (that hung “Checking…”).
+            // Saved-PDF gap fill may start in the background when safe (empty stems /
+            // missing figures + stored PDF + not already tried for those gaps).
             const id = String(summary?.id || '')
             if (!id || qualityBusyId) return
             const paper = getOfficialPyqPendingPaper(id)
@@ -2040,9 +2365,38 @@ export default function OfficialPyqPending({ kind = 'official', embedded = false
                 )
                 setMessage(
                   rawPdfSols
-                    ? 'Quality check finished. Some institute solutions still look like raw PDF letters — use “Re-read institute with Mathpix” below (or add the PDF again). Hybrid AI fills only leftovers.'
-                    : 'Quality check and local fix finished. Unreadable institute solutions were cleared for Hybrid AI gap-fill.',
+                    ? 'Quality check finished (questions + solutions). Some solutions still look like raw PDF letters — use “Re-read institute with Mathpix” or add the answer/solutions PDF again. Hybrid AI fills only leftovers.'
+                    : 'Quality check and local fix finished for questions and solutions (same PDF or a separate answer/institute PDF). Unreadable solutions were cleared for Hybrid AI gap-fill.',
                 )
+                // Fire-and-forget: do not await Mathpix (keeps Checking… local).
+                if (String(fresh.status || '') === 'pending_review') {
+                  void import('../utils/officialPyqHealFromSavedPdf.js')
+                    .then(({ maybeAutoHealOfficialPyqGapsFromSavedPdf }) =>
+                      maybeAutoHealOfficialPyqGapsFromSavedPdf(id, { reason: 'quality' }),
+                    )
+                    .then((heal) => {
+                      if (!heal || heal.skipped || !heal.ok) return
+                      bump()
+                      if (openPreviewIdRef.current === id) setPreviewReload((n) => n + 1)
+                      setOpenedPaper((prev) =>
+                        prev?.id === id ? lookupSavedPaperSummary(id) || prev : prev,
+                      )
+                      if (heal.stemsFilled || heal.figuresFilled) {
+                        setMessage((prev) =>
+                          [
+                            String(prev || '').trim(),
+                            heal.note ||
+                              `Auto-filled ${heal.stemsFilled || 0} empty stem(s) and ${heal.figuresFilled || 0} missing figure(s) from the saved PDF.`,
+                          ]
+                            .filter(Boolean)
+                            .join(' '),
+                        )
+                      }
+                    })
+                    .catch(() => {
+                      /* background gap-fill optional */
+                    })
+                }
               } catch {
                 setError('Quality check could not finish. Try again.')
               } finally {
@@ -2152,7 +2506,8 @@ export default function OfficialPyqPending({ kind = 'official', embedded = false
                           Same idea as PYQ upload: <strong>Mathpix first</strong> for clear drawn maths. If solutions
                           are in <strong>three subject PDFs</strong>, select all three at once (max 3). FIITJEE font-junk
                           PDF text never becomes a student solution — only answers from that layer.{' '}
-                          <strong>Run quality check and fix</strong> is local only. If solutions still look like raw
+                          <strong>Run quality check and fix</strong> also auto-repairs solutions from the same paper
+                          PDF or a separate answer/institute PDF (local only). If solutions still look like raw
                           letters, press <strong>Re-read institute with Mathpix</strong>. Unreadable leftovers are
                           cleared so <strong>Hybrid AI</strong> fills only the remaining gap (~5–10%). The official
                           answer key always wins.
@@ -2483,24 +2838,54 @@ export default function OfficialPyqPending({ kind = 'official', embedded = false
                             type="button"
                             className="btn btn-ghost btn-sm"
                             data-testid="official-pyq-reparse-stored"
-                            disabled={reParseBusy}
+                            disabled={reParseBusy || healPdfBusy}
                             aria-busy={reParseBusy}
                             onPointerDown={(e) => {
                               if (e.button != null && e.button !== 0) return
                               e.preventDefault()
                               e.stopPropagation()
-                              if (!reParseBusy) void onReExtractStoredText()
+                              if (!reParseBusy && !healPdfBusy) void onReExtractStoredText()
                             }}
                             onClick={(e) => {
                               if (e.detail > 0) return
                               e.preventDefault()
                               e.stopPropagation()
-                              if (!reParseBusy) void onReExtractStoredText()
+                              if (!reParseBusy && !healPdfBusy) void onReExtractStoredText()
                             }}
                           >
                             {reParseBusy ? 'Re-parsing…' : 'Re-parse stored OCR'}
                           </button>
                         )}
+                        <button
+                          type="button"
+                          className="btn btn-ghost btn-sm"
+                          data-testid="official-pyq-fix-from-saved-pdf"
+                          disabled={reParseBusy || healPdfBusy}
+                          aria-busy={healPdfBusy}
+                          title="Mathpix reads the PDF already stored for Compare, then fills only empty stems / missing figures. Does not invent text."
+                          onPointerDown={(e) => {
+                            if (e.button != null && e.button !== 0) return
+                            e.preventDefault()
+                            e.stopPropagation()
+                            if (!reParseBusy && !healPdfBusy) void onHealGapsFromSavedPdf()
+                          }}
+                          onClick={(e) => {
+                            if (e.detail > 0) return
+                            e.preventDefault()
+                            e.stopPropagation()
+                            if (!reParseBusy && !healPdfBusy) void onHealGapsFromSavedPdf()
+                          }}
+                        >
+                          {healPdfBusy ? 'Fixing from saved PDF…' : 'Fix gaps from saved PDF'}
+                        </button>
+                        <p className="form-hint" data-testid="official-pyq-reparse-vs-saved-pdf">
+                          <strong>Re-parse stored OCR</strong> only re-splits the Mathpix text already saved —
+                          it cannot invent Physics pages Mathpix never saw.{' '}
+                          <strong>Fix gaps from saved PDF</strong> Mathpix-reads the PDF stored for Compare and
+                          fills only empty stems / missing figures that that PDF actually yields. It also runs
+                          on its own after upload / quality when those gaps exist and a PDF is on file (skips
+                          when there is nothing to fill, or the same gaps were already tried).
+                        </p>
                         <p className="form-hint" data-testid="official-pyq-fill-after-approve">
                           Tags, answers, and solutions are not filled yet. After you approve, open the
                           paper under Approved and fill them by hand or press Fill tags, answers &amp;
@@ -2527,9 +2912,12 @@ export default function OfficialPyqPending({ kind = 'official', embedded = false
                             />
                           </Suspense>
                         </ErrorBoundary>
-                        {reParseBusy || (progressLabel && isReParseProgressLabel(progressLabel)) ? (
+                        {reParseBusy ||
+                        healPdfBusy ||
+                        (progressLabel && isReParseProgressLabel(progressLabel)) ? (
                           <p className="official-pyq-progress official-pyq-reparse-progress" role="status">
-                            {progressLabel || 'Re-parsing stored OCR…'}{' '}
+                            {progressLabel ||
+                              (healPdfBusy ? 'Fixing gaps from saved PDF…' : 'Re-parsing stored OCR…')}{' '}
                             {progressPct > 0 ? `${Math.round(progressPct)}%` : ''}
                           </p>
                         ) : null}

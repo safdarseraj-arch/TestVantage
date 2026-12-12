@@ -438,6 +438,14 @@ export function cleanInstituteSolutionBody(text) {
   }
   cutAt(SOLUTION_TAIL_CHROME_RE)
   cutAt(MERGED_Q_IN_SOL_RE)
+  // Glued answer-key / next-page / later-Q Venn blob after this card's Sol. (2022 P1 Q1).
+  cutAt(/(?:^|\n)\s*(?:ANSWER\s+KEY\b|SOLUTIONS?\s+TO\b)/i)
+  cutAt(/(?:^|\n)\s*---\s*page\s*---/)
+  // Answer-key Sol. dump: this card's work then "2. 0.5" / "3. 0.80" for the next Qs.
+  cutAt(/\s+2\.\s*0\.5\b/)
+  cutAt(/\s+3\.\s*0\.80\b/)
+  // Often glued mid-line after the last formula ("= 70$ If we make the Venn diagram").
+  cutAt(/\s+If we make the Venn diagram\b/i)
   s = s.replace(INSTITUTE_PAGE_FURNITURE_RE, '\n')
   // Mathpix row-break turns \Delta / \triangle into "\\ Delta \mathrm{ORT}".
   s = s.replace(/\\\\\s*Delta\s*\\mathrm\{ORT\}/gi, '\\triangle\\mathrm{ORT}')
@@ -449,7 +457,7 @@ export function cleanInstituteSolutionBody(text) {
   // `$\\end{itemize}$` / `$\\item[…]$` — drop the whole dollar wrap so we do not leave `$$`.
   s = s.replace(/\$\s*\\item\s*\[[^\]]*\]\s*\$/g, '')
   s = s.replace(/\$\s*\\(?:begin|end)\{(?:itemize|enumerate)\}\s*\$/g, '')
-  s = s.replace(/\\item\s*\[[^\]]*\]\s*/g, '')
+  s = s.replace(/(?:^|\n)[ \t]*\\item\s*\[[^\]]*\][ \t]*/g, '\n')
   s = s.replace(/\\(?:begin|end)\{(?:itemize|enumerate)\}/g, '')
   // Keep $$ around aligned — stripping them leaves raw \\mathrm as “code” on screen.
   s = healInstituteSolutionMath(s)
@@ -488,7 +496,7 @@ export function healInstituteSolutionMath(text) {
   // `$IF=…$$\Rightarrow …$$` (odd dollars) → one display block.
   s = s.replace(/\$([^$\n]{1,240}?)\$\$(\\Rightarrow[^$]{0,500}?)\$\$/g, (_, a, b) => `$$${a}${b}$$`)
   // `$IF=…$ $\Rightarrow …$` / `$$` left by a bad wrapBareLatexRuns pass → one display.
-  s = s.replace(/\$([^$\n]{1,240}?)\$\s+\$(\\Rightarrow[^$]{0,500}?)\$\$?/g, (_, a, b) => `$$${a}${b}$$`)
+  s = s.replace(/\$([^$\n]{1,240}?)\$[ \t]+\$(\\Rightarrow[^$]{0,500}?)\$\$?/g, (_, a, b) => `$$${a}${b}$$`)
   // Other `$…$$` glued to a following command — close inline then open display.
   // Skip the second `$` of a finished `$$…$$` so prose between two displays is kept (S1 Q66).
   s = s.replace(/(^|[^$])\$([^$\n]{1,240}?)\$\$(?=\\|(?:\s*\\Rightarrow)|\$\$)/g, (_, lead, inner) => `${lead}$${inner}$ $$`)
@@ -496,6 +504,29 @@ export function healInstituteSolutionMath(text) {
   s = s.replace(/\\end\{aligned\}\$(?!\$)/g, () => '\\end{aligned}$$')
   // Prose after a closed aligned block with no $$ — close the display first.
   s = s.replace(/\\end\{aligned\}(?!\s*\$)(?=\s*[A-Za-z])/g, () => '\\end{aligned}$$\n')
+  // `\end{aligned}$$\mathrm{T}_{30}=…$$\n$$\begin{aligned}` — mid formula lost its
+  // opening $$ so KaTeX saw bare \mathrm / a second aligned outside math (2022 P1 Q10).
+  // Prefer one `$` when the run already closes with a single `$` (2022 P1 Q17
+  // `\frac{1}{p}=…d$ ; $\frac{1}{q}=…`).
+  s = s.replace(
+    /(\\end\{aligned\}\$\$)(?!\$)((?:\\(?:mathrm|mathbf|mathbb|frac|dfrac|sum|prod|int)\{[^$]{0,120}?){1,6}[^$\n]{0,80}?)(\$)(?!\$)/g,
+    (_, end, mid, close) => `${end}\n$${mid}${close}`,
+  )
+  s = s.replace(
+    /(\\end\{aligned\}\$\$)(?!\$)(\\(?:mathrm|mathbf|mathbb|frac|sum|prod|int)\{)/g,
+    (_, end, cmd) => `${end}\n$$${cmd}`,
+  )
+  // Empty leftover `$$\n$$` before aligned — only when the first $$ sits after
+  // whitespace/start (a hole). Never eat a real closer (`\mathrm{O}$$\n$$\begin`
+  // or `\end{aligned}$$\n$$\begin`) — that left bare `\begin{aligned}` (2022 P1
+  // Q16/Q29/Q35/Q52).
+  s = s.replace(
+    /(^|\s)\$\$\s*\$\$(\\begin\{(?:aligned|align\*?|eqnarray)\})/g,
+    (_, lead, begin) => `${lead}$$${begin}`,
+  )
+  // `$A $\neq d$` / `$A=d $\Rightarrow` — nested dollar before a command (2022 P1 Q17).
+  s = s.replace(/\$([A-Za-z])\s+\$(\\neq\b)/g, (_, a, cmd) => `$${a} ${cmd}`)
+  s = s.replace(/\$([A-Za-z]=[A-Za-z])\s+\$(\\Rightarrow\b)/g, (_, a, cmd) => `$${a} ${cmd}`)
   // Lone `$\\begin{aligned}` (missing a display dollar) → `$$\\begin{aligned}` (Q48–55).
   // Replacement uses a function: in replace strings `$$` is only one `$`.
   s = s.replace(/(^|[^$])\$\\begin\{aligned\}/gm, (_, lead) => `${lead}$$\\begin{aligned}`)

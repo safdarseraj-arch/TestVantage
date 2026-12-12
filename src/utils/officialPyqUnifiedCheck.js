@@ -13,6 +13,7 @@ import {
   factTypeOfCard,
   isMatrixGridCard,
 } from './matrixGridPyq.js'
+import { solutionIsOnlyPrintedKeyLine } from './printedAnswerKey.js'
 
 const OPENING = /^Then\b/
 
@@ -104,9 +105,42 @@ function cardHasFigure(q) {
   }
 }
 
-/** Where one question's scan text ends: the next Q number, a section heading, the next stem/paragraph, the printed "Answer: [0.7 to 0.8]" / "Ans. +1" key, Sol., or a starred next item (*86.). */
+/** True when solution text expects a drawing. */
+function solutionMentionsFigure(solution) {
+  const s = String(solution ?? '')
+  // A glued end-solutions / answer-key blob often says "Venn diagram" for a later
+  // question (2022 P1 Q1 picked up Q3). That is not this card's figure need.
+  if (
+    /\bIf we make the Venn diagram\b/i.test(s) ||
+    /\n---\s*page\s*---/i.test(s) ||
+    /\bANSWER\s+KEY\b/i.test(s) ||
+    (s.length > 2500 &&
+      (/(?:\\item\s*\[\s*)?\d{1,2}\s*[.)]\s*(?:\d|Let |\$|[A-D]\b)/.test(s) ||
+        /\b(?:2\.\s+0\.5|3\.\s+0\.80)\b/i.test(s)))
+  ) {
+    return false
+  }
+  // "equivalent circuit diagram" / "free-body diagram" / "Venn diagram" as prose,
+  // with no "shown/refer/see", is not a missing crop by itself (2022 P1 Q1/Q25).
+  const stripped = s
+    .replace(/\b(?:equivalent\s+)?(?:circuit|free[-\s]?body)\s+diagram\b/gi, ' ')
+    .replace(/\b(?:phasor|vector|block|ray|venn)\s+diagram\b/gi, ' ')
+  return /\b(?:figure|diagram|graph|shown below|as shown|see (?:the )?(?:fig|figure))\b/i.test(stripped)
+}
+
+function solutionHasFigure(solution) {
+  const s = String(solution ?? '')
+  return /\\includegraphics|!\[[^\]]*\]\([^)]+\)|cdn\.mathpix|original-crop|data:image\//i.test(s)
+}
+function passageHasFigure(passage) {
+  return solutionHasFigure(passage)
+}
+
+
+
+/** Where one question's scan text ends: the next Q number, a section heading, the next stem/paragraph, the printed "Answer: [0.7 to 0.8]" / "Ans. +1" key, Sol., answer-key / solutions booklet, or a starred next item (*86.). */
 const QUESTION_END =
-  /\b[Qq]\s*\.?\s*\d{1,2}\b|\\item\s*\[\s*[Qq]|\\section\*?\{|\bQuestion Stem\b|\b(?:Paragraph|PARAGRAPH)\b|\b(?:Answer|Ans)\.?\s*[:.]?\s*(?:\[|\(|\$|[+\u2212\uFF0B-]?\s*\d|[A-D]\b)|\bSol\.\s|\*\s*\d{1,2}\./i
+  /\b[Qq]\s*\.?\s*\d{1,2}\b|\\item\s*\[\s*(?:\*?\s*[Qq]|\]\s*\*?\s*[Qq]\s*\.?\s*\d)|\\section\*?\{|\bSECTION\s*[-–]?\s*\d+\b|\bQuestion Stem\b|\b(?:Paragraph|PARAGRAPH)\b|\b(?:Answer|Ans)\.?\s*[:.]?\s*(?:\[|\(|\$|[+\u2212\uFF0B-]?\s*\d|[A-D]\b)|\bSol\.\s|\*\s*\d{1,2}\.|\bANSWER\s+KEY\b|\bSOLUTIONS?\s+TO\b|\n---\s*page\s*---/i
 
 /**
  * Two questions can open with the same words ("One mole of a monatomic ideal gas undergoes…"),
@@ -169,6 +203,13 @@ function optionLabelMissing(q) {
     ...(parsed?.listI || []).map((row) => String(row.label || row.letter || '').replace(/[()]/g, '')),
     ...(parsed?.listII || []).map((row) => String(row.label || row.letter || '').replace(/[()]/g, '')),
   ])
+  // Display peel can drop image-only List-I row bodies while leaving "(I)" markers;
+  // still count those stem markers so I→P options are not falsely flagged.
+  if (!have.size || ![...have].some((L) => /^(?:I{1,3}|IV|[PQRS]|[1-5])$/i.test(L))) {
+    for (const m of String(q?.text ?? '').matchAll(/\(\s*([PQRSTpqrst1-5]|I{1,3}|IV)\s*\)/g)) {
+      have.add(m[1].toUpperCase())
+    }
+  }
   const used = new Set()
   for (const opt of filled(q.options)) {
     for (const m of opt.matchAll(/\(\s*([PQRSTpqrst1-5]|I{1,3}|IV)\s*\)/g)) used.add(m[1].toUpperCase())
@@ -252,8 +293,9 @@ function paperLevelMessages(list, factCard, adminSlots) {
     )
   } else if (cards.length !== factCard.expectedQuestionCount) {
     const who = factCard.source === 'admin' ? 'Paper facts (confirmed by you) say' : 'Facts card says'
+    // Count filled cards only — placeholders in `list` made "54 vs 54" look absurd.
     messages.push(
-      `${who} ${factCard.expectedQuestionCount} questions. This paper has ${list.length}. Do not approve.`,
+      `${who} ${factCard.expectedQuestionCount} questions. This paper has ${cards.length}. Do not approve.`,
     )
   } else if (adminSlots) {
     const line = subjectCountLine(cards, adminSlots)
@@ -306,7 +348,15 @@ export function reviewOfficialPyqCards(questions, ocr = '', facts = null, checkO
       if (reasons.length) fails.push({ n, reason: reasons[0] })
       return
     }
-    for (const part of [text, passage, ...opts]) {
+    const solution = String(q.solution ?? '')
+    // Stub solutions truncate mid-$…$ on purpose (deepSolutionGenerator / old fixtures
+    // mis-tagged from_paper). Only real worked solutions must draw.
+    const stubSolution =
+      String(q.solutionSource || '') === 'draft' ||
+      /replace with full working before publish/i.test(solution) ||
+      (/\bQuick eliminations\b/i.test(solution) && /…/.test(solution))
+    const drawParts = stubSolution ? [text, passage, ...opts] : [text, passage, ...opts, solution]
+    for (const part of drawParts) {
       const draw = mathDrawFailure(part)
       if (draw) {
         reasons.push(draw === 'draw failure' ? 'The math did not draw' : draw === 'leftover TeX' ? 'TeX is still showing after drawing' : draw)
@@ -343,6 +393,23 @@ export function reviewOfficialPyqCards(questions, ocr = '', facts = null, checkO
     if (!adminSlots && OPENING.test(text.trim()) && !passage) reasons.push('This question has no passage')
     if (/shown in the figure/i.test(text) && !cardHasFigure(q)) {
       reasons.push('The question says shown in the figure, and there is no figure')
+    }
+    if (
+      /(?:consider(?:ing)? the following reaction|following reaction(?:\s+scheme|\s+sequence)?|reaction sequence given below)\b/i.test(
+        text,
+      ) &&
+      !cardHasFigure(q)
+    ) {
+      reasons.push('The question points at a reaction scheme, and there is no figure')
+    }
+    // Key-only Ans. lines often keep OCR bleed like "as shown in the figure" with no drawing.
+    if (
+      solutionMentionsFigure(solution) &&
+      !solutionHasFigure(solution) &&
+      !solutionIsOnlyPrintedKeyLine(solution) &&
+      !(passageHasFigure(passage) && /\b(?:graph|figure|diagram)\b/i.test(solution))
+    ) {
+      reasons.push('The solution needs a figure — crop from the page and place on Solution')
     }
     const answer = answerNotInOptions(q)
     if (answer) reasons.push(answer)

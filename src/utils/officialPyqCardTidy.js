@@ -449,11 +449,12 @@ export function textWithOriginalFigureCrops(text, urls) {
   return cleaned !== t.trim() ? cleaned : ''
 }
 
-const SCAN_PLACEHOLDER_LINE_RE = /^[ \t]*\[(?:Figure|Image|Diagram)\][ \t]*\n?/gim
+const SCAN_PLACEHOLDER_LINE_RE = /^[ \t]*\[(?:Figure|Image|Diagram)(?:\s*:[^\]]*)?\][ \t]*\n?/gim
 
 /**
- * "[Figure]" is the scan's caption for a picture it could not name; it stands on a line of its own
- * above the picture (2014 P2 Q21–Q23). '' when there is none.
+ * "[Figure]" / "[Diagram: …]" is invented caption prose for a picture the card already
+ * has (or the scan could not name). It stands on a line of its own (2014 P2 Q21–Q23;
+ * 2022 P1 solenoid List-I). '' when there is none.
  * @param {unknown} text
  */
 export function stemWithoutScanPlaceholders(text) {

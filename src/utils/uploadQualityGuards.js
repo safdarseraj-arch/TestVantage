@@ -44,9 +44,28 @@ import {
   preferOcrSmilesOverBadStemCrops,
   restoreRankingOptionsFromSource,
 } from './restorePyqOptionFiguresFromOcr.js'
-import { cleanInstituteSolutionBody } from './instituteSolutionsParse.js'
+import { cleanInstituteSolutionBody, healInstituteSolutionMath } from './instituteSolutionsParse.js'
+import { wrapBareLatexRuns } from './wrapBareLatexRuns.js'
+import { mathDrawFailure } from './mathDrawCheck.js'
+import { visibleLatexSourceHits } from './visibleLatexSource.js'
 import { stripTrailingPyqSectionHeader } from './bulkExtractClean.js'
 import { restoreLabelledFigureOptions } from './labelledFigureOptions.js'
+
+/** Close leftover aligned / nested-$ Sol. so Quality does not re-flag after heal. */
+function healSolutionMathSource(text) {
+  const raw = String(text ?? '')
+  if (!raw.trim()) return raw
+  if (!mathDrawFailure(raw) && visibleLatexSourceHits(raw).length === 0) return raw
+  try {
+    return healInstituteSolutionMath(wrapBareLatexRuns(healInstituteSolutionMath(raw)))
+  } catch {
+    try {
+      return wrapBareLatexRuns(raw)
+    } catch {
+      return raw
+    }
+  }
+}
 
 export { matchQuestionMissingListI }
 
@@ -77,7 +96,9 @@ export function questionScanWindow(stem, rawSource) {
   }
   if (bestAt >= 0) {
     const slice = src.slice(Math.max(0, bestAt - 700), bestAt + 1800)
-    const cut = slice.search(/\n\s*(?:\\item\s*\[\s*Q\.?\s*\]\s*\$?\s*\d|Q\.\s*\d+)/)
+    const cut = slice.search(
+      /\n\s*(?:(?:\\item\s*\[\s*(?:Q\.?\s*)?\d|\\item\s*\[\s*\d{1,3}\s*\.?\s*\])|(?:\\item\s*\[\s*Q\.?\s*\]\s*\$?\s*\d)|Q\.\s*\d+|(?:\\item\s*\[\s*\]\s*)?\*?\s*\d{1,3}\s*\.)/,
+    )
     return cut > 80 ? slice.slice(0, cut) : slice
   }
   const head = stemText.split('$')[0].replace(/\s+/g, ' ').trim()
@@ -85,7 +106,9 @@ export function questionScanWindow(stem, rawSource) {
   const at = src.toLowerCase().indexOf(head.toLowerCase())
   if (at < 0) return direct || ''
   const slice = src.slice(at, at + 2400)
-  const cut = slice.search(/\n\s*(?:\\item\s*\[\s*Q\.?\s*\]\s*\$?\s*\d|Q\.\s*\d+)/)
+  const cut = slice.search(
+    /\n\s*(?:(?:\\item\s*\[\s*(?:Q\.?\s*)?\d|\\item\s*\[\s*\d{1,3}\s*\.?\s*\])|(?:\\item\s*\[\s*Q\.?\s*\]\s*\$?\s*\d)|Q\.\s*\d+|(?:\\item\s*\[\s*\]\s*)?\*?\s*\d{1,3}\s*\.)/,
+  )
   return cut > 80 ? slice.slice(0, cut) : slice
 }
 
@@ -210,8 +233,8 @@ export function applyStoredOcrCardFixes(q, source) {
     { ...withStatements, solution: cleanedSol, solutionInstitute: cleanedInst },
     source,
   )
-  const solution = String(withSolFigs?.solution ?? cleanedSol)
-  const solutionInstitute = String(withSolFigs?.solutionInstitute ?? cleanedInst)
+  const solution = healSolutionMathSource(String(withSolFigs?.solution ?? cleanedSol))
+  const solutionInstitute = healSolutionMathSource(String(withSolFigs?.solutionInstitute ?? cleanedInst))
   const sameText = text === String(q?.text ?? '')
   const sameOpts = options === q?.options || JSON.stringify(options) === JSON.stringify(q?.options ?? [])
   const sameSol = solution === String(q?.solution ?? '')

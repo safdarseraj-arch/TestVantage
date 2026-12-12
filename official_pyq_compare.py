@@ -64,7 +64,9 @@ _INSTRUCTION_QUESTIONISH_RE = re.compile(
 )
 _OPTION_WORD_RE = re.compile(r"^\(([A-D])\)")
 
-ORIGINAL_MISSING_MESSAGE = "Original paper not available for this paper"
+ORIGINAL_MISSING_MESSAGE = (
+    "No original PDF attached yet (optional). Attach the official / source PDF when you have it for record and Compare"
+)
 GEMINI_KEY_MISSING_MESSAGE = "Gemini key missing"
 GEMINI_TIMEOUT_MESSAGE = "Gemini did not answer in time. Click Compare this question again."
 GEMINI_CONNECTION_MESSAGE = (
@@ -325,11 +327,15 @@ def _washed_document_bytes(data: bytes, *, is_pdf: bool) -> tuple[bytes, int, st
             out.close()
 
 
-def save_original(paper_id: str, filename: str, data: bytes) -> dict[str, Any]:
-    """Store the original paper for See original / crops, washed of hatch watermarks when possible.
+def save_original(paper_id: str, filename: str, data: bytes, *, wash: bool = True) -> dict[str, Any]:
+    """Store the original paper for See original / crops.
 
-    The raw upload is kept as ``{id}.raw.*`` so PDF text-layer page find still works; the file
-    used for viewing and cropping is the washed copy so future crops stay clean.
+    Writes the upload immediately so Attach does not hang on watermark wash.
+    When ``wash`` is True (default, tests / sync callers), hatch stamps are removed
+    before return. The API uses ``wash=False`` and finishes wash in the background.
+
+    The raw upload is kept as ``{id}.raw.*`` so PDF text-layer page find still works;
+    the view file used for cropping is washed when wash completes.
     """
     suffix = Path(filename or "").suffix.lower()
     is_pdf = suffix == ".pdf" or data[:5] == b"%PDF-"
@@ -351,27 +357,50 @@ def save_original(paper_id: str, filename: str, data: bytes) -> dict[str, Any]:
     _clear_paper_files(paper_id)
     raw_dest = ORIGINALS_DIR / f"{safe}.raw{suffix}"
     raw_dest.write_bytes(data)
-    washed = False
+    # Available immediately (as-is). Wash may replace this view file next.
+    (ORIGINALS_DIR / f"{safe}{suffix}").write_bytes(data)
     kind = "pdf" if is_pdf else "image"
-    dest_suffix = suffix
-    try:
-        washed_bytes, pages, kind = _washed_document_bytes(data, is_pdf=is_pdf)
-        dest_suffix = ".pdf" if kind == "pdf" else ".png"
-        (ORIGINALS_DIR / f"{safe}{dest_suffix}").write_bytes(washed_bytes)
-        washed = True
-    except Exception:
-        logger.exception("Original watermark wash failed; storing the upload as-is for %s", safe)
-        (ORIGINALS_DIR / f"{safe}{suffix}").write_bytes(data)
-        dest_suffix = suffix
     _write_meta(
         paper_id,
         {
             "file_name": filename,
             "kind": kind,
             "pages": pages,
-            "watermark_washed": washed,
+            "watermark_washed": False,
         },
     )
+    if wash:
+        return wash_stored_original(paper_id)
+    return original_status(paper_id)
+
+
+def wash_stored_original(paper_id: str) -> dict[str, Any]:
+    """Replace the view file with a hatch-washed copy from the raw upload when possible."""
+    safe = _safe_id(paper_id)
+    true_raw = None
+    for suffix in (".pdf", *_IMAGE_SUFFIXES.keys()):
+        candidate = ORIGINALS_DIR / f"{safe}.raw{suffix}"
+        if candidate.exists():
+            true_raw = candidate
+            break
+    if true_raw is None:
+        return original_status(paper_id)
+    data = true_raw.read_bytes()
+    is_pdf = true_raw.suffix.lower() == ".pdf" or data[:5] == b"%PDF-"
+    meta = _read_meta(paper_id)
+    try:
+        washed_bytes, pages, kind = _washed_document_bytes(data, is_pdf=is_pdf)
+        dest_suffix = ".pdf" if kind == "pdf" else ".png"
+        for suffix in (".pdf", *_IMAGE_SUFFIXES.keys()):
+            if suffix != dest_suffix:
+                (ORIGINALS_DIR / f"{safe}{suffix}").unlink(missing_ok=True)
+        (ORIGINALS_DIR / f"{safe}{dest_suffix}").write_bytes(washed_bytes)
+        meta.update({"kind": kind, "pages": pages, "watermark_washed": True})
+        _write_meta(paper_id, meta)
+    except Exception:
+        logger.exception("Original watermark wash failed; keeping as-is for %s", safe)
+        meta["watermark_washed"] = False
+        _write_meta(paper_id, meta)
     return original_status(paper_id)
 
 
@@ -532,6 +561,21 @@ def institute_pdf_bytes(paper_id: str) -> tuple[bytes, str]:
         raise OriginalMissingError(INSTITUTE_MISSING_MESSAGE)
     meta = _read_institute_meta(paper_id)
     name = str(meta.get("file_name") or f"{_safe_id(paper_id)}-institute.pdf")
+    if not name.lower().endswith(".pdf"):
+        name = f"{name}.pdf"
+    return path.read_bytes(), name
+
+
+def original_pdf_bytes(paper_id: str) -> tuple[bytes, str]:
+    """Raw stored original paper PDF (prefer unwashed upload) for a Mathpix re-read."""
+    path = _raw_original_file(paper_id) or _original_file(paper_id)
+    if path is None:
+        raise OriginalMissingError(ORIGINAL_MISSING_MESSAGE)
+    if path.suffix.lower() != ".pdf" and not path.name.lower().endswith(".pdf"):
+        # Single page images are not useful for a full-paper Mathpix re-read.
+        raise ValueError("The stored original is an image, not a PDF. Attach the full paper PDF first.")
+    meta = _read_meta(paper_id)
+    name = str(meta.get("file_name") or f"{_safe_id(paper_id)}-original.pdf")
     if not name.lower().endswith(".pdf"):
         name = f"{name}.pdf"
     return path.read_bytes(), name

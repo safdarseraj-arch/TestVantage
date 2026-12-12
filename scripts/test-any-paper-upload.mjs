@@ -265,6 +265,63 @@ for (const [layout, file] of [
   }
 }
 
+// Shared spine with Official PYQ: sanitize drops OCR-supplement reprints; extract keeps end-key gaps.
+{
+  const { sanitizeMathpixOcrText, stripRedundantOcrSupplement } = await import('../src/utils/mathpixQuestionSplit.js')
+  const { questionsFromOfficialPyqExtract, localPyqTextLooksGarbled } = await import('../src/utils/pyqGeminiExtract.js')
+  const qBlock = (n) =>
+    `Q.${n}. Any-paper stem ${n} with enough words for a stable split.\n(A) 1\n(B) 2\n(C) 3\n(D) 4\nSol. B\nShort working ${n}.\n`
+  const primary = Array.from({ length: 12 }, (_, i) => qBlock(i + 1)).join('\n')
+  const extra = Array.from({ length: 12 }, (_, i) => qBlock(i + 1)).join('\n')
+  const merged = `${primary}\n\n--- ocr supplement ---\n\n${extra}`
+  assert.ok(!/ocr supplement/i.test(stripRedundantOcrSupplement(merged)), 'near-duplicate supplement dropped')
+  assert.ok(!/ocr supplement/i.test(sanitizeMathpixOcrText(merged)))
+  assert.equal(localPyqTextLooksGarbled('f () x)  x 2 + 1 = 0   badly spaced PDF soup'), true)
+
+  const gapRaw = String.raw`\section*{PHYSICS}
+\item[Q.] 5 Gap paper five blank ____.
+(A) 1
+(B) 2
+(C) 3
+(D) 4
+\item[Q.] 6 Gap paper six blank ____.
+(A) 1
+(B) 2
+(C) 3
+(D) 4
+\section*{CHEMISTRY}
+\item[Q.] 1 Gap chem blank ____.
+(A) 1
+(B) 2
+(C) 3
+(D) 4
+
+ANSWER KEY
+PHYSICS
+1. 2.30
+2. 2.32
+3. 8
+4. 6
+5. 0.5
+6. 1.2
+CHEMISTRY
+1. 90
+`
+  const built = questionsFromOfficialPyqExtract(
+    { engine: 'mathpix', text: gapRaw, questions: [] },
+    {
+      exam: 'jee-advanced',
+      year: 2022,
+      session: 'Paper 1',
+      paperLabel: 'Any paper gap',
+      uploadConfirmedExpected: 10,
+    },
+  )
+  const physGaps = (built.questions || []).filter((q) => q.subject === 'physics' && q.placeholder === true)
+  assert.ok(physGaps.length >= 4, `any-paper extract keeps physics end-key gaps, got ${physGaps.length}`)
+  assert.ok(physGaps.every((q) => !String(q.text || '').trim()), 'gaps never invent stems')
+}
+
 // 4. Answers and solutions in another file.
 const keyFile = String.raw`Allen Major Test 4 — Answer Key
 ANSWER KEY

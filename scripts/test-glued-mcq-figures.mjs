@@ -8,6 +8,7 @@ import { healUploadQuestionCard } from '../src/utils/uploadQualityGuards.js'
 import { restoreMissingFiguresFromSource } from '../src/utils/extendTruncatedStem.js'
 import { peelGluedMcqOptions } from '../src/utils/peelGluedMcqOptions.js'
 import { fillOfficialPyqPairPassages } from '../src/utils/passage.js'
+import { stemWithoutScanPlaceholders } from '../src/utils/officialPyqCardTidy.js'
 
 const PHYS_31 = 'https://cdn.mathpix.com/cropped/q31-circuit.png'
 const PHYS_32 = 'https://cdn.mathpix.com/cropped/q32-graph.png'
@@ -233,6 +234,21 @@ const restoredAlone = restoreMissingFiguresFromSource(
 )
 assert.match(restoredAlone, /q31-circuit/)
 assert.doesNotMatch(restoredAlone, /q33-rod/)
+
+// Restart papers: Math Q.13 has no crop; Physics Q.13 has the hexagon figure.
+// A bare printedNumber=13 must not stick to Math's empty span (2022 P1 Phys Q13).
+const restartCollisionOcr = `\\section*{MATHEMATICS}
+\\item[Q.] 13 Let $z$ be a complex number. The value is ____.
+\\section*{PHYSICS}
+\\item[Q.] 13 Six charges are placed around a regular hexagon of side length a as shown in the figure. Five of them have charge q.
+![](https://cdn.mathpix.com/cropped/hexagon-fig.jpg?height=496&width=387&top_left_y=100&top_left_x=200)
+Which of the following statement(s) is(are) correct?
+\\item[(A)] x = q
+\\item[(B)] x = -q
+`
+const hexStem =
+  'Six charges are placed around a regular hexagon of side length a as shown in the figure. Five of them have charge q.'
+assert.match(restoreMissingFiguresFromSource(hexStem, restartCollisionOcr, 13), /hexagon-fig\.jpg/)
 
 assert.equal(
   restoreMissingFiguresFromSource(
@@ -622,5 +638,90 @@ const s2Q37Healed = healUploadQuestionCard(
   s2Q36Ocr,
 )
 assert.match(String(s2Q37Healed.text), /f53e8ce3/, 'S2 Q37 stem recovers circuit figure from prior Sol. glue')
+
+// 2022 P1 Chem reaction-sequence: stem lost its scheme figure; OCR still has it.
+const chemSeqFig = 'https://cdn.mathpix.com/cropped/2022p1-chem14-scheme.jpg?height=417&width=1030&top_left_y=967&top_left_x=368'
+const chemSeqOcr = [
+  '\\item[Q14.] Considering the following reaction sequence,',
+  `![](${chemSeqFig})`,
+  'the correct option(s) is(are)',
+  '\\item[(A)] $P=H_2/Pd$, ethanol',
+  '\\item[(B)] S =',
+  '<smiles>Cc1ccc([N][Cl+][O-])cc1</smiles>',
+  '\\item[(C)] T =',
+  '<smiles>Cc1ccc(O)cc1</smiles>',
+  '\\item[(D)] Q =',
+  '<smiles>O=C(O)c1ccc([N+](=O)[O-])cc1</smiles>',
+].join('\n')
+const chemSeqHealed = healUploadQuestionCard(
+  {
+    text: 'Considering the following reaction sequence, the correct option(s) is(are)',
+    options: [
+      '$$\\mathbf{P} = \\ce{H2 / Pd, ethanol}$, $\\text${',
+      '$\\mathbf{P} = \\ce{Sn/HCl}$',
+      '$$\\mathbf{S} = \\text{diazonium salt}$, $\\text${',
+      '$\\mathbf{Q} = \\text{nitro compound}$',
+    ],
+    printedNumber: 14,
+    questionNumber: 14,
+    subject: 'chemistry',
+    questionType: 'multiple_correct',
+  },
+  chemSeqOcr,
+)
+assert.match(String(chemSeqHealed.text), /2022p1-chem14-scheme/, 'reaction-sequence stem restores OCR scheme figure')
+
+// Invented "[Diagram: …]" line is dropped when a real includegraphics is present.
+const withDiagramPlace = `A smaller circular loop as shown in the figure.\n\n[Diagram: Cartesian coordinate axes and a solenoid]\n\n\\includegraphics{${PHYS_33}}`
+assert.match(stemWithoutScanPlaceholders(withDiagramPlace), /q33-rod/, 'keeps real figure')
+assert.doesNotMatch(stemWithoutScanPlaceholders(withDiagramPlace) || withDiagramPlace, /\[Diagram:/, 'drops invented Diagram placeholder')
+
+// 2022 P1 Q36: plural "figures" must restore OCR List-I lens drawings onto empty (I)–(IV).
+const lensFigs = [
+  'https://cdn.mathpix.com/cropped/2022p1-q36-i.jpg?height=333&width=554&top_left_y=422&top_left_x=573',
+  'https://cdn.mathpix.com/cropped/2022p1-q36-ii.jpg?height=333&width=554&top_left_y=760&top_left_x=573',
+  'https://cdn.mathpix.com/cropped/2022p1-q36-iii.jpg?height=335&width=554&top_left_y=1098&top_left_x=573',
+  'https://cdn.mathpix.com/cropped/2022p1-q36-iv.jpg?height=322&width=554&top_left_y=1438&top_left_x=573',
+]
+const lensOcr = [
+  'List I contains four combinations of two lenses (1 and 2) whose focal lengths (in cm) are indicated in the figures.',
+  '\\begin{tabular}[t]{|l|l|l|l|}',
+  '\\hline (I) & ![](' + lensFigs[0] + ') & (P) & Final image is formed at $7.5 cm$ \\\\',
+  '\\hline (II) & ![](' + lensFigs[1] + ') & (Q) & Final image is formed at $60.0 cm$ \\\\',
+  '\\hline (III) & ![](' + lensFigs[2] + ') & (R) & Final image is formed at $30 cm$ \\\\',
+  '\\hline (IV) & ![](' + lensFigs[3] + ') & (S) & Final image is formed at infinity \\\\',
+  '\\end{tabular}',
+].join('\n')
+const lensStem =
+  'List I contains four combinations of two lenses (1 and 2) whose focal lengths (in cm) are indicated in the figures.\n\n' +
+  'List-I\n(I)\n(II)\n(III)\n(IV)\n\nList-II\n(P) Final image is formed at $7.5 cm$\n(Q) Final image is formed at $60.0 cm$'
+const lensRestored = restoreMissingFiguresFromSource(lensStem, lensOcr, 16, null)
+assert.match(lensRestored, /2022p1-q36-i\.jpg/, 'plural figures restores OCR lens crop')
+assert.match(lensRestored, /\(\s*I\s*\)\s*\n\s*\\includegraphics\{[^}]*2022p1-q36-i/, 'lens fig lands on empty (I)')
+assert.match(lensRestored, /\(\s*II\s*\)\s*\n\s*\\includegraphics\{[^}]*2022p1-q36-ii/, 'lens fig lands on empty (II)')
+
+// 2022 P1 Chem Q42/Q44: "following reaction" / "reaction sequence given below" must restore OCR crops.
+const cariusStem =
+  'Consider the following reaction.\n\nOn estimation of bromine in 1.00 g of R using Carius method, the amount of AgBr formed (in g) is ____.'
+const cariusOcr = `Q. 42 Consider the following reaction.
+\\includegraphics{https://cdn.mathpix.com/cropped/2022p1-q42-reaction.jpg?height=254&width=812&top_left_y=1957&top_left_x=378}
+On estimation of bromine in 1.00 g of R using Carius method, the amount of AgBr formed (in g) is ____.
+Q. 43 next`
+assert.match(
+  restoreMissingFiguresFromSource(cariusStem, cariusOcr, 42, null),
+  /2022p1-q42-reaction\.jpg/,
+  'Carius following-reaction stem restores OCR crop',
+)
+const acetyleneStem =
+  'If the reaction sequence given below is carried out with 15 moles of acetylene, the amount of the product D formed (in g) is ____.'
+const acetyleneOcr = `Q. 44 If the reaction sequence given below is carried out with 15 moles of acetylene, the amount of the product D formed (in g) is ____.
+\\includegraphics{https://cdn.mathpix.com/cropped/2022p1-q44-sequence.jpg?height=141&width=1189&top_left_y=632&top_left_x=371}
+The yields of A, B, C and D are given in parentheses.
+Q. 45 next`
+assert.match(
+  restoreMissingFiguresFromSource(acetyleneStem, acetyleneOcr, 44, null),
+  /2022p1-q44-sequence\.jpg/,
+  'acetylene reaction-sequence-given-below stem restores OCR crop',
+)
 
 console.log('test-glued-mcq-figures: ok')

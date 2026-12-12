@@ -802,6 +802,26 @@ const proseJoined = prepareTextForMathTextDisplay(
 )
 assert.doesNotMatch(proseJoined, /\n/, 'a normal sentence is not given extra reaction line breaks')
 
+const pandemicList = [
+  'In a study about a pandemic, data of 900 persons was collected. It was found that',
+  '190 persons had symptom of fever,',
+  '220 persons had symptom of cough,',
+  '220 persons had symptom of breathing problem,',
+  '330 persons had symptom of fever or cough or both,',
+  '350 persons had symptom of cough or breathing problem or both,',
+  '340 persons had symptom of fever or breathing problem or both,',
+  '30 persons had all three symptoms (fever, cough and breathing problem).',
+  'If a person is chosen randomly from these 900 persons, then the probability that the person has at most one symptom is ____.',
+].join('\n')
+const pandemicShown = prepareTextForMathTextDisplay(pandemicList)
+assert.match(pandemicShown, /\n190 persons had symptom of fever,/, 'pandemic count 190 stays on its own line')
+assert.match(pandemicShown, /\n220 persons had symptom of cough,/, 'pandemic count 220 stays on its own line')
+assert.match(pandemicShown, /\n30 persons had all three/, 'pandemic count 30 stays on its own line')
+const pandemicFlat = pandemicList.replace(/\n/g, ' ')
+const pandemicRestored = prepareTextForMathTextDisplay(pandemicFlat)
+assert.match(pandemicRestored, /\n190 persons had symptom of fever,/, 'flat OCR pandemic list is split back onto lines')
+assert.match(pandemicRestored, /\n220 persons had symptom of cough,/, 'flat OCR restores the cough line')
+
 const graphPage = 'https://cdn.mathpix.com/cropped/44b2be98-b84d-4b5e-b570-0805a68e7887-24.jpg'
 const graphTable = [
   'The correct graphical representation(s) for this reaction is(are)',
@@ -1609,6 +1629,21 @@ assert.match(
   pendingSrc,
   /official-pyq-institute-mathpix-reread|Re-read institute with Mathpix/,
   'Mathpix institute re-read is a separate button, not the quality check',
+)
+assert.match(
+  pendingSrc,
+  /official-pyq-fix-from-saved-pdf|Fix gaps from saved PDF/,
+  'saved original PDF can be Mathpix-re-read to fill empty stems / figures only',
+)
+assert.match(
+  pendingSrc,
+  /maybeAutoHealOfficialPyqGapsFromSavedPdf/,
+  'empty stems / missing figures auto-heal from the saved PDF when safe',
+)
+assert.match(
+  pendingSrc,
+  /cannot invent Physics pages|Re-parse stored OCR/,
+  'UI explains Re-parse cannot invent Mathpix misses',
 )
 const qualityHandlerChunk = pendingSrc.match(/onQualityFix=\{\(summary\) => \{[\s\S]*?\}\s*\}/)?.[0] || ''
 assert.equal(

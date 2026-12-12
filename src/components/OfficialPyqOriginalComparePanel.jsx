@@ -124,14 +124,40 @@ export default function OfficialPyqOriginalComparePanel({ paperId, flaggedGoTo =
   }
 
   async function onAttach(file) {
+    if (busy) return
     setError('')
     setSummary('')
+    setBusy(true)
+    setProgress(`Storing “${file.name}”…`)
     try {
       await uploadOfficialPyqOriginal(paperId, file)
       await loadStatus()
-      setSummary(`Stored “${file.name}” as the original paper. Questions were not changed.`)
+      setSummary(
+        `Stored “${file.name}” as the source / official PDF (optional). Questions were not changed. Watermark clean-up may finish in the background.`,
+      )
+      // If empty stems / missing figures remain, fill from this PDF in the background
+      // (same path as “Fix gaps from saved PDF”). Skips when there are no gaps.
+      void import('../utils/officialPyqHealFromSavedPdf.js')
+        .then(({ maybeAutoHealOfficialPyqGapsFromSavedPdf }) =>
+          maybeAutoHealOfficialPyqGapsFromSavedPdf(paperId, { reason: 'attach_original' }),
+        )
+        .then((heal) => {
+          if (!heal || heal.skipped || !heal.ok) return
+          onChanged?.()
+          if (heal.stemsFilled || heal.figuresFilled) {
+            setSummary(
+              `Stored “${file.name}”. Auto-filled ${heal.stemsFilled || 0} empty stem(s) and ${heal.figuresFilled || 0} missing figure(s) from this PDF (Mathpix).`,
+            )
+          }
+        })
+        .catch(() => {
+          /* attach still succeeded; manual button remains */
+        })
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Could not store the original paper.')
+    } finally {
+      setBusy(false)
+      setProgress('')
     }
   }
 
@@ -277,7 +303,7 @@ export default function OfficialPyqOriginalComparePanel({ paperId, flaggedGoTo =
       <p className="form-hint">
         {status?.available ? (
           <>
-            Original paper: <strong>{status.file_name}</strong>
+            Source / official PDF on file: <strong>{status.file_name}</strong>
             {status.kind === 'pdf' ? ` (${status.pages} page${status.pages === 1 ? '' : 's'})` : ' (page image)'}
             {status.gemini_key ? '' : ` · ${GEMINI_KEY_MISSING_MESSAGE}`}
           </>
@@ -286,8 +312,14 @@ export default function OfficialPyqOriginalComparePanel({ paperId, flaggedGoTo =
         ) : statusError ? (
           <span>{statusError}</span>
         ) : (
-          'Checking for the original paper…'
+          'Checking for an attached source / official PDF…'
         )}
+      </p>
+      <p className="form-hint">
+        Attaching a PDF is optional. Use it when an official NTA (or clear source) PDF is available — for your
+        record and for Compare / Auto-fix against the pages. The same stored PDF powers{' '}
+        <strong>Fix gaps from saved PDF</strong> (Mathpix re-read for empty stems / missing figures only),
+        and that fill can also start on its own after attach / upload / quality when gaps remain.
       </p>
       <div className="official-pyq-actions">
         <button
@@ -298,7 +330,7 @@ export default function OfficialPyqOriginalComparePanel({ paperId, flaggedGoTo =
           aria-busy={busy}
           onClick={() => void onCompareAll()}
         >
-          {busy ? 'Comparing…' : 'Compare with original paper'}
+          {busy ? 'Comparing…' : 'Compare with attached PDF'}
         </button>
         <button
           type="button"
@@ -308,7 +340,7 @@ export default function OfficialPyqOriginalComparePanel({ paperId, flaggedGoTo =
           aria-busy={busy}
           onClick={() => void runAutoFix(false)}
         >
-          Auto-fix flagged questions (compare with original)
+          Auto-fix flagged questions (compare with attached PDF)
         </button>
         <span className="form-hint" data-testid="official-pyq-compare-flagged-count">
           {flagged.length
@@ -323,13 +355,18 @@ export default function OfficialPyqOriginalComparePanel({ paperId, flaggedGoTo =
         <label className="form-hint" data-testid="official-pyq-auto-fix-auto">
           <input type="checkbox" checked={autoRun} onChange={(e) => onAutoRunChange(e.target.checked)} /> Auto-fix new alerts on their own
         </label>
-        <label className="btn btn-ghost btn-sm">
-          {status?.available ? 'Replace original PDF' : 'Attach original PDF / page image'}
+        <label className="btn btn-ghost btn-sm" aria-busy={busy}>
+          {busy && progress.startsWith('Storing')
+            ? 'Storing PDF…'
+            : status?.available
+              ? 'Replace source / official PDF'
+              : 'Attach source / official PDF (optional)'}
           <input
             type="file"
             accept=".pdf,.png,.jpg,.jpeg,.webp,application/pdf,image/*"
             hidden
             disabled={busy}
+            data-testid="official-pyq-attach-original"
             onChange={(e) => {
               const f = e.target.files?.[0]
               e.target.value = ''

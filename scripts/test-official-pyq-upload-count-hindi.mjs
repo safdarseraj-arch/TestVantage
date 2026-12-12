@@ -881,6 +881,42 @@ test('another question\'s picture or options on a card are found; a stem the sca
   assert.equal(officialPyqStructureDamage([q51, q54, q53, { ...q54, options: ['a', 'b', 'c', 'd'] }], scan).get(3), 'The same question is also on Q 2')
 })
 
+test('upload-confirmed expected count beats OCR for officialPyqExpectedTotal', async () => {
+  const { officialPyqExpectedTotal } = await import('../src/utils/officialPyqMissingSlots.js')
+  assert.equal(
+    officialPyqExpectedTotal({
+      exam: 'jee-advanced',
+      uploadConfirmedExpected: 51,
+      expectedQuestionCount: 51,
+      preparedText: '',
+      paperFacts: { known: true, expectedQuestionCount: 72 },
+    }),
+    51,
+  )
+  const bloated = Array.from({ length: 72 }, (_, i) => ({
+    text: `Let $x_{${i + 1}}$ be real. Which of the following is true?`,
+    options: ['0', '1', '2', '3'],
+    questionNumber: i + 1,
+  }))
+  const paper = importQuestionsToOfficialPyqPending({
+    exam: 'jee-advanced',
+    year: 2023,
+    session: 'Paper 1',
+    paperLabel: 'JA2023P1 upload-facts',
+    sourceLabel: 'test',
+    preparedText: 'x'.repeat(100),
+    uploadConfirmedExpected: 51,
+    expectedQuestionCount: 51,
+    questions: bloated,
+  })
+  assert.equal(paper.uploadConfirmedExpected, 51)
+  assert.equal(paper.expectedQuestionCount, 51)
+  // Quality run should trim toward the upload-confirmed 51 when OCR facts are unknown.
+  const checked = persistOfficialPyqQualityRun(paper)
+  const n = (checked?.questions || paper.questions || []).filter((q) => q && !q.placeholder).length
+  assert.ok(n <= 53, `quality should trim over-count toward 51, got ${n}`)
+})
+
 if (failed) {
   console.error(`\n${failed} test(s) failed`)
   process.exit(1)

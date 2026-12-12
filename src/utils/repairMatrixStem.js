@@ -136,13 +136,69 @@ export function keepNumberedReactionStepLines(text) {
   return /\\(?:xrightarrow|rightarrow|longrightarrow)|→|_{2,}|(?:\\_){2,}|____/.test(t)
 }
 
+const COUNT_NOUN =
+  '(?:persons?|people|students?|candidates?|samples?|cases?|observations?|items?|balls?|coins?|families|households?)'
+const COUNT_ROW_LINE = new RegExp(
+  String.raw`^\d[\d,]*(?:\.\d+)?\s+${COUNT_NOUN}\b`,
+  'i',
+)
+const COUNT_PHRASE = new RegExp(
+  String.raw`\d[\d,]*(?:\.\d+)?\s+${COUNT_NOUN}\b`,
+  'gi',
+)
+const LIST_MARKER_ROW =
+  /^(?:\d{1,3}\s*[.)]\s+\S|\(\s*[a-z0-9ivx]+\s*\)\s+\S|[•\-–]\s+\S|[a-z]\)\s+\S)/i
+
 /**
- * A displayed equation or a Given: block is part of the question layout.
+ * Printed papers often stack counts / short facts on their own lines
+ * ("190 persons had…,", "220 persons had…,"). Keep those breaks.
+ */
+export function keepVerticalListLines(text) {
+  const t = String(text ?? '')
+  if (!/\n/.test(t)) return false
+  const lines = t.split(/\n/).map((l) => l.trim()).filter(Boolean)
+  if (lines.length < 3) return false
+  let listish = 0
+  for (const line of lines) {
+    if (COUNT_ROW_LINE.test(line) || LIST_MARKER_ROW.test(line)) listish += 1
+    else if (/,\s*$/.test(line) && COUNT_ROW_LINE.test(line.replace(/,\s*$/, ''))) listish += 1
+  }
+  return listish >= 3
+}
+
+/**
+ * OCR / tidy sometimes glues a vertical count list into one running sentence.
+ * Put each "N persons/students/…" back on its own line when the paper pattern is clear.
+ * Does not invent words — only inserts newlines before existing count phrases.
+ */
+export function restoreVerticalStatisticListLines(text) {
+  let t = String(text ?? '')
+  if (!t.trim()) return t
+  const hits = t.match(COUNT_PHRASE) || []
+  if (hits.length < 3) return t
+  const alreadyLined = (t.match(new RegExp(String.raw`(?:^|\n)\s*${COUNT_PHRASE.source}`, 'gi')) || [])
+    .length
+  if (alreadyLined >= 3) return t
+
+  t = t.replace(
+    new RegExp(
+      String.raw`([,;.]|\bthat)\s+(${COUNT_PHRASE.source})`,
+      'gi',
+    ),
+    '$1\n$2',
+  )
+  return t.replace(/\n{3,}/g, '\n\n')
+}
+
+/**
+ * A displayed equation, Given: block, or vertical count list is part of the layout.
  * Squeezing those lines into one paragraph hides the formula and the meanings.
  */
 export function keepStructuredQuestionLines(text) {
-  if (keepNumberedReactionStepLines(text)) return true
-  const t = String(text ?? '')
+  const restored = restoreVerticalStatisticListLines(text)
+  if (keepNumberedReactionStepLines(restored)) return true
+  if (keepVerticalListLines(restored)) return true
+  const t = String(restored ?? '')
   if (/(?:^|\n)\s*\$\$[^\n]*\\(?:frac|dfrac|xrightarrow|longrightarrow)\b[^\n]*\$\$\s*(?:\n|$)/.test(t)) {
     return true
   }
@@ -153,6 +209,7 @@ export function keepStructuredQuestionLines(text) {
 /** Collapse spaces but keep LaTeX row breaks (\\\\). */
 function collapseWhitespacePreservingRowBreaks(text) {
   let out = stripInternalStemMarkers(text)
+  out = restoreVerticalStatisticListLines(out)
   out = out.replace(/\\\\/g, ROW_BREAK_MARK)
   if (keepStructuredQuestionLines(out)) {
     out = out.replace(/[^\S\n]+/g, ' ').replace(/\n{3,}/g, '\n\n')

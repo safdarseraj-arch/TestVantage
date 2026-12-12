@@ -6,11 +6,13 @@
  */
 
 import {
+  countFilledOfficialPyqQuestions,
   getOfficialPyqPendingOcrText,
   getOfficialPyqPendingPaper,
   officialPyqCardIsAdminEdited,
   updateOfficialPyqPendingPaper,
 } from './officialPyqPendingStore.js'
+import { isOfficialPyqPlaceholder } from './officialPyqMissingSlots.js'
 import {
   LOCAL_QUALITY_REVISION,
   localOfficialPyqQualityCheck,
@@ -157,6 +159,7 @@ export function officialPyqDraftFigureProblem(draft) {
   const parts = [
     ['Question text', draft?.text],
     ['Passage', draft?.passageText],
+    ['Solution', draft?.solution],
     ...(Array.isArray(draft?.options) ? draft.options : []).map((o, i) => [`Option ${LETTERS[i] ?? i + 1}`, o]),
   ]
   for (const [where, value] of parts) {
@@ -168,9 +171,10 @@ export function officialPyqDraftFigureProblem(draft) {
 
 /**
  * Put a picture cropped from the original page into the draft. An option picture
- * replaces that option; question / passage pictures go on a new line at the end.
- * @param {{ text: string, passageText: string, options: string[] }} draft
- * @param {string} target 'text' | 'passage' | option index
+ * replaces that option; question / passage / solution pictures go on a new line
+ * (solution prefers an empty math hole when Mathpix left one).
+ * @param {{ text: string, passageText: string, options: string[], solution?: string }} draft
+ * @param {string} target 'text' | 'passage' | 'solution' | option index
  * @param {string} url
  */
 export function insertOfficialPyqCropFigure(draft, target, url) {
@@ -180,6 +184,23 @@ export function insertOfficialPyqCropFigure(draft, target, url) {
   if (target === 'text') return { ...draft, text: `${String(draft.text ?? '').trimEnd()}\n${fig}`.trim() }
   if (target === 'passage') {
     return { ...draft, passageText: `${String(draft.passageText ?? '').trimEnd()}\n${fig}`.trim() }
+  }
+  if (target === 'solution') {
+    let s = String(draft.solution ?? '')
+    if (/\\includegraphics|!\[[^\]]*\]\([^)]+\)/i.test(s)) {
+      return { ...draft, solution: `${s.trimEnd()}\n${fig}`.trim() }
+    }
+    const withHole = s.replace(/(?:\$\s+){2,}(?=\$\$)/, `\n\n${fig}\n\n`)
+    if (withHole !== s) return { ...draft, solution: withHole.trim() }
+    const display = s.match(/\$\$[\s\S]*?\$\$/)
+    if (display && display.index != null) {
+      const at = display.index + display[0].length
+      return {
+        ...draft,
+        solution: `${s.slice(0, at).trim()}\n\n${fig}\n\n${s.slice(at).trim()}`.trim(),
+      }
+    }
+    return { ...draft, solution: `${s.trim()}\n\n${fig}`.trim() }
   }
   const options = (draft.options || []).slice()
   options[Number(target)] = fig
@@ -256,11 +277,23 @@ function figureCount(figures) {
  * @param {any} compare card.originalCompare
  */
 export function officialPyqCompareHasSuggestion(compare) {
+  const figures = officialPyqSuggestedFigures(compare?.suggestedFigures)
+  const hasFigs = figureCount(figures) > 0
+  const diffs = Array.isArray(compare?.differences) ? compare.differences : []
+  const needsFig = diffs.some((d) => /missing_figure/i.test(String(d?.kind ?? '')))
+  // 2022 P1 Q42: Compare said missing figure but only suggested plain wording — Fix it now
+  // must not save that as "fixed" with the reaction still gone.
+  if (needsFig && !hasFigs) {
+    return (
+      Boolean(withoutFigurePlaceholders(compare?.suggestedPassage)) ||
+      (Array.isArray(compare?.suggestedOptions) ? compare.suggestedOptions : []).some(officialPyqOptionHasContent)
+    )
+  }
   return (
     Boolean(withoutFigurePlaceholders(compare?.suggestedText)) ||
     Boolean(withoutFigurePlaceholders(compare?.suggestedPassage)) ||
     (Array.isArray(compare?.suggestedOptions) ? compare.suggestedOptions : []).some(officialPyqOptionHasContent) ||
-    figureCount(officialPyqSuggestedFigures(compare?.suggestedFigures)) > 0
+    hasFigs
   )
 }
 
@@ -270,6 +303,7 @@ export function officialPyqDraftFromCard(card) {
     text: String(card?.text ?? card?.stem ?? ''),
     passageText: String(card?.passageText ?? ''),
     options: Array.isArray(card?.options) ? card.options.map((o) => String(o ?? '')) : [],
+    solution: String(card?.solution ?? ''),
     answerKey: formatOfficialPyqAnswerKey(card),
     removeFigure: false,
   }
@@ -670,6 +704,17 @@ export function applyOfficialPyqCardDraft(card, draft) {
     if (passage) next.passageText = passage
     else delete next.passageText
   }
+  if (typeof draft.solution === 'string') {
+    const solution = draft.solution.trim()
+    const before = String(base.solution ?? '').trim()
+    if (solution) {
+      next.solution = solution
+      if (solution !== before) next.solutionSource = 'admin_edit'
+    } else {
+      delete next.solution
+      delete next.solutionSource
+    }
+  }
   return next
 }
 
@@ -1025,8 +1070,14 @@ export function recheckOfficialPyqCardQuality(paperId, index) {
     )
   }
   let prior = full.localQuality
+  const filledNow = countFilledOfficialPyqQuestions(questions)
+  const priorFilled = Number(prior?.filledCount)
   // A check made on a different card list (a question lost or added since) cannot be patched one card at a time.
-  const countMoved = Number.isFinite(Number(prior?.questionCount)) && Number(prior.questionCount) !== questions.length
+  // Slot padding keeps questions.length stable while a placeholder replaces a lost stem — compare filled counts too.
+  const countMoved =
+    (Number.isFinite(Number(prior?.questionCount)) && Number(prior.questionCount) !== questions.length) ||
+    (Number.isFinite(priorFilled) && priorFilled !== filledNow) ||
+    questions.some((q) => isOfficialPyqPlaceholder(q))
   if (!prior || prior.revision !== LOCAL_QUALITY_REVISION || countMoved) {
     prior = localOfficialPyqQualityCheck({ ...full, preparedText: paperOcr })
     const failed = new Set(prior.failedGoTo)
@@ -1060,6 +1111,7 @@ export function recheckOfficialPyqCardQuality(paperId, index) {
       lines,
       checkedAt: Date.now(),
       questionCount: questions.length,
+      filledCount: filledNow,
     },
   })
 }

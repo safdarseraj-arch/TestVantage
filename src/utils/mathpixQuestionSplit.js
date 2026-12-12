@@ -19,8 +19,17 @@ import {
   normalizeMatchAnswerKey,
   rewriteLatexItemLabels,
 } from './parseMatchingListDisplay.js'
-import { cutPrintedSolutionTail, detectAnswerFromPaper, readPrintedAnswerAndSolution } from './answerProvenance.js'
-import { applyEndAnswerSection, readEndAnswerSection } from './printedEndSolutions.js'
+import {
+  cutPrintedSolutionTail,
+  detectAnswerFromPaper,
+  numberedAnswersFromPrintedSolution,
+  readPrintedAnswerAndSolution,
+} from './answerProvenance.js'
+import {
+  applyEndAnswerSection,
+  insertMissingEndKeyPlaceholders,
+  readEndAnswerSection,
+} from './printedEndSolutions.js'
 import { annotateMathpixCleanStatus, cleanMathpixCardText, preCleanMathpixOcr } from './mathpixCleanPipeline.js'
 import { stripLeakedOptionsFromStem } from './stripLeakedOptionsFromStem.js'
 import { peelAssertionCombinationBlock } from './assertionCombinationMcq.js'
@@ -31,9 +40,11 @@ import {
   parsePyqParagraphQuestionNums,
 } from './passage.js'
 import {
+  injectMissingSubjectHeaders,
   looksLikeNumericalFillBlank,
   parsePaperSectionMap,
   sectionTypeForPrintedNumber,
+  stampSubjectsFromPaper,
 } from './parsePaperSectionMap.js'
 import { stripTrailingPyqSectionHeader } from './bulkExtractClean.js'
 import { shapeOfficialPyqDrafts } from './officialPyqPaperFacts.js'
@@ -42,6 +53,7 @@ import { BONUS_MARKS_TO_ALL_RE, ZERO_MARKS_TO_ALL_RE } from './answerAlternative
 import { applyMatrixGridQuestions } from './matrixGridPyq.js'
 import { ocrIsHindiOnly, stripHindiOcr } from './stripHindiOcr.js'
 import { dropOptionFigureRepeatingStem } from './optionRepeatsStemFigure.js'
+import { peelFigureMcqOptions } from './peelFigureMcqOptions.js'
 import { labelNumberedQuestions } from './numberedQuestionMarkers.js'
 
 function guessQuestionType(text, optionsFound) {
@@ -54,13 +66,13 @@ function guessQuestionType(text, optionsFound) {
 
 /** Fresh /g regexes each call — module-level /g keeps lastIndex and misses later papers. */
 function itemQOutsideRe() {
-  return /\\item\s*\[\s*Q\s*\.?\s*\]\s*(\d{1,3})\b/gi
+  return /\\item\s*\[\s*(?:\*?\s*Q\s*\.?\s*\]|\]\s*\*?\s*Q\s*\.?)\s*(\d{1,3})\b\.?/gi
 }
 function itemQInsideRe() {
-  return /\\item\s*\[\s*Q\s*\.?\s*(\d{1,3})\s*\]/gi
+  return /\\item\s*\[\s*\*?\s*Q\s*\.?\s*(\d{1,3})\s*\.?\s*\]/gi
 }
 function qDotLineRe() {
-  return /(?:^|\n)\s*Q\s*\.?\s*(\d{1,3})\b/gi
+  return /(?:^|\n)[ \t]*\*?\s*Q\s*\.?\s*(\d{1,3})\b\.?/gi
 }
 
 /**
@@ -122,10 +134,178 @@ const NEXT_FULL_STEM_RE =
  * Strip replacement characters and un-smash `\mathbf{R}is`.
  * @param {unknown} raw
  */
+/**
+ * FIITJEE Word OCR: "Q.1 8" (space inside 18) → "Q.18".
+ * Do not join "Q.3 2 mol" (Q.3 whose stem starts with 2).
+ */
+function repairSpacedQuestionMarkers(text) {
+  let prev = 0
+  return String(text ?? '').replace(
+    /(^|\n)([ \t]*)(\*?)Q\.\s*(\d{1,3})(?:[ \t]+(\d)\b)?/g,
+    (whole, lead, sp, star, head, tail) => {
+      const n = Number(head)
+      if (tail == null) {
+        if (n) prev = n
+        return whole
+      }
+      const combined = Number(`${head}${tail}`)
+      // "Q.1 8" after Q.17 → 18 === prev+1. "Q.3 2 mol" after Q.2 → head is already next Q.
+      if (n === prev + 1) {
+        prev = n
+        return whole
+      }
+      if (combined >= 10 && combined <= 99 && combined === prev + 1) {
+        prev = combined
+        return `${lead}${sp}${star}Q.${combined}`
+      }
+      if (n) prev = n
+      return whole
+    },
+  )
+}
+
+/**
+ * Keys from an OCR supplement ("Sol. B" under Q.3) when the primary Mathpix pass left only
+ * figure/SMILES Sol. bodies. Subject + printed number keeps Math/Physics/Chemistry restarts apart.
+ * @param {string} supplement
+ * @returns {Map<string, string>} key = `${subject}:${n}` → "B" / "16" / "B, C"
+ */
+function harvestSupplementPrintedKeys(supplement) {
+  const text = String(supplement ?? '').replace(/\r\n/g, '\n')
+  /** @type {Map<string, string>} */
+  const out = new Map()
+  if (!text.trim()) return out
+  let subject = 'unknown'
+  const chunks = text.split(/(?=(?:^|\n)[ \t]*(?:\\section\*?\{\s*)?(?:PHYSICS|CHEMISTRY|MATHEMATICS|BIOLOGY)\b)/i)
+  for (const chunk of chunks) {
+    const subjM = chunk.match(/(?:\\section\*?\{\s*)?(PHYSICS|CHEMISTRY|MATHEMATICS|BIOLOGY)\b/i)
+    if (subjM) subject = String(subjM[1] || '').toLowerCase()
+    const qRe =
+      /(?:^|\n)[ \t]*(?:\\item\s*\[\s*)?\*?Q\s*\.?\s*\]?\s*(\d{1,3})\b([\s\S]*?)(?=(?:^|\n)[ \t]*(?:\\item\s*\[\s*)?\*?Q\s*\.?\s*\]?\s*\d{1,3}\b|(?:^|\n)[ \t]*(?:\\section\*?\{\s*)?(?:PHYSICS|CHEMISTRY|MATHEMATICS|BIOLOGY)\b|$)/gi
+    for (const m of chunk.matchAll(qRe)) {
+      const n = Number(m[1])
+      if (!(n > 0)) continue
+      const body = String(m[2] || '')
+      const sol = body.match(
+        /(?:^|\n)[ \t]*(?:Sol(?:ution)?|Ans(?:wer)?s?)\s*[.:\-\u2013]?\s*(?:\n[ \t]*)?(?:\(?\s*([A-D](?:\s*,\s*[A-D])*)\s*\)?|(-?\d+(?:\.\d+)?))\b/i,
+      )
+      if (!sol) continue
+      const value = String(sol[1] || sol[2] || '').trim()
+      if (!value) continue
+      const asAns = detectAnswerFromPaper(`Answer: ${value}`)
+      if (asAns.answerSource === 'from_paper') out.set(`${subject}:${n}`, value)
+    }
+  }
+  return out
+}
+
+/**
+ * Inject "Sol. KEY" into primary blocks whose Sol. is image-/SMILES-only (no leading key).
+ * @param {string} primary
+ * @param {Map<string, string>} keys
+ */
+function injectHarvestedSupplementKeys(primary, keys) {
+  if (!keys?.size) return String(primary ?? '')
+  const text = String(primary ?? '').replace(/\r\n/g, '\n')
+  let subject = 'unknown'
+  const parts = []
+  let last = 0
+  const markRe =
+    /(?:^|\n)[ \t]*(?:(?:\\section\*?\{\s*)?(PHYSICS|CHEMISTRY|MATHEMATICS|BIOLOGY)\b|(?:\\item\s*\[\s*)?\*?Q\s*\.?\s*\]?\s*(\d{1,3})\b)/gi
+  /** @type {Array<{ index: number, end: number, kind: 'subj' | 'q', subject?: string, n?: number }>} */
+  const marks = []
+  for (const m of text.matchAll(markRe)) {
+    const index = m.index ?? 0
+    if (m[1]) {
+      marks.push({ index, end: index + m[0].length, kind: 'subj', subject: String(m[1]).toLowerCase() })
+    } else if (m[2]) {
+      marks.push({ index, end: index + m[0].length, kind: 'q', n: Number(m[2]) })
+    }
+  }
+  for (let i = 0; i < marks.length; i++) {
+    const mark = marks[i]
+    if (mark.kind === 'subj') {
+      subject = mark.subject || subject
+      continue
+    }
+    const n = mark.n
+    const key = keys.get(`${subject}:${n}`)
+    const bodyStart = mark.end
+    const bodyEnd = marks[i + 1]?.index ?? text.length
+    parts.push(text.slice(last, bodyStart))
+    let body = text.slice(bodyStart, bodyEnd)
+    if (key && n > 0) {
+      const hasLeadKey =
+        /(?:^|\n)[ \t]*(?:Sol(?:ution)?|Ans(?:wer)?s?)\s*[.:\-\u2013]?\s*(?:\(?\s*[A-D]|\d)/i.test(body)
+      if (!hasLeadKey) {
+        const bareSol = body.match(/(^|\n)([ \t]*(?:Sol(?:ution)?|Ans(?:wer)?s?)[ \t]*[.:\-\u2013]?[ \t]*)(?=\n|$)/i)
+        if (bareSol && bareSol.index != null) {
+          const at = bareSol.index + bareSol[1].length
+          const marker = bareSol[2]
+          body = `${body.slice(0, at)}${marker.replace(/[ \t]*$/, '')} ${key}${body.slice(at + marker.length)}`
+        }
+      }
+    }
+    parts.push(body)
+    last = bodyEnd
+  }
+  parts.push(text.slice(last))
+  return parts.join('')
+}
+
+/**
+ * Drop a redundant "--- ocr supplement ---" second copy when the primary text is already a
+ * full Sol.-dense paper (Mathpix + PDF text layer used to append a latex-drifted reprint).
+ * Before dropping, harvest textual Sol./Ans. keys the primary left as image-only Sol.
+ * @param {string} text
+ */
+export function stripRedundantOcrSupplement(text) {
+  const s = String(text ?? '')
+  const m = s.match(/\n[ \t]*---[ \t]*ocr supplement[ \t]*---[ \t]*\n/i)
+  if (!m || m.index == null) return s
+  const primary = s.slice(0, m.index)
+  const supplement = s.slice(m.index + m[0].length)
+  const countSol = (blob) => (blob.match(/\bSol(?:ution)?\.?\b/gi) || []).length
+  const countQ = (blob) =>
+    (blob.match(/(?:^|\n)[ \t]*\*?Q\s*\.?\s*\d{1,3}\b/gi) || []).length +
+    (blob.match(/\\item\s*\[\s*(?:\*?Q|\d)/gi) || []).length
+  const sol = countSol(primary)
+  const qMarks = countQ(primary)
+  const solSup = countSol(supplement)
+  const qSup = countQ(supplement)
+  // Full Advanced sitting: Sol.-dense primary + latex-drifted reprint.
+  const fullSitting = sol >= 12 && qMarks >= 30
+  // Shorter any-paper / book chunks: supplement is still a near-duplicate reprint.
+  const nearDuplicate =
+    qMarks >= 8 &&
+    sol >= 6 &&
+    qSup >= Math.max(6, qMarks - 2) &&
+    solSup >= Math.max(4, sol - 2) &&
+    Math.abs(qSup - qMarks) <= 3
+  if (fullSitting || nearDuplicate) {
+    const harvested = harvestSupplementPrintedKeys(supplement)
+    return injectHarvestedSupplementKeys(primary, harvested).trimEnd()
+  }
+  return s
+}
+
 export function sanitizeMathpixOcrText(raw) {
   return restoreGluedQuestionNumbers(
     preCleanMathpixOcr(
-      optionArrayRowsAsTabular(stripPrintedAnswerBoxes(labelNumberedQuestions(stripHindiOcr(raw))))
+      optionArrayRowsAsTabular(
+        stripPrintedAnswerBoxes(
+          labelNumberedQuestions(
+            injectMissingSubjectHeaders(
+              repairSpacedQuestionMarkers(
+                // FIITJEE "Q5." / "*Q5." → "Q.5." so every splitter sees the same marker.
+                stripRedundantOcrSupplement(
+                  stripHindiOcr(raw).replace(/(^|\n)([ \t]*)(\*?)Q(\d{1,3})\./g, '$1$2$3Q.$4.'),
+                ),
+              ),
+            ),
+          ),
+        ),
+      )
         // A \begin{table} left before the next group's caption sticks to the last option.
         .replace(/\\(?:begin|end)\{table\}|\\captionsetup\{[^{}]*\}/g, '')
         // A page's running head "\section*{PHYSICS}" otherwise sticks to the last option of the page before.
@@ -142,7 +322,7 @@ export function sanitizeMathpixOcrText(raw) {
   )
 }
 
-const OPTION_ARRAY_RE = /\$\$\s*\\begin\{array\}\{[^{}]*\}([\s\S]*?)\\end\{array\}\s*\$\$/g
+const OPTION_ARRAY_RE_SRC = String.raw`\$\$\s*\\begin\{array\}\{[^{}]*\}([\s\S]*?)\\end\{array\}\s*\$\$`
 const ARRAY_OPTION_LABEL_RE = /^\\text\s*\{\s*\(\s*([A-D])\s*\)\s*\}$/
 
 /**
@@ -152,7 +332,8 @@ const ARRAY_OPTION_LABEL_RE = /^\\text\s*\{\s*\(\s*([A-D])\s*\)\s*\}$/
  * @param {string} text
  */
 function optionArrayRowsAsTabular(text) {
-  return String(text ?? '').replace(OPTION_ARRAY_RE, (whole, body) => {
+  // Fresh /g each call — a shared lastIndex makes a later short OCR look one question longer.
+  return String(text ?? '').replace(new RegExp(OPTION_ARRAY_RE_SRC, 'g'), (whole, body) => {
     const rows = splitTabularRows(body)
       .map((row) => row.replace(/\\hline/g, ' ').split('&').map((c) => c.trim()))
       .filter((cells) => cells.some(Boolean))
@@ -182,20 +363,37 @@ function optionArrayRowsAsTabular(text) {
 export function restoreGluedQuestionNumbers(text) {
   let prev = 0
   return String(text ?? '').replace(
-    /(\\item\s*\[\s*Q\s*\.?\s*(?:(\d{1,3})\s*)?\]\s*|(?:^|\n)[ \t]*Q\s*\.\s*)(\$[ \t]*)?(\d{1,5})?/g,
+    // Optional * for FIITJEE class-XI marks (*Q.16).
+    // Also `\item[] *Q. $8 \quad H2S` (number glued into math after empty item).
+    /(\\item\s*\[\s*Q\s*\.?\s*(?:(\d{1,3})\s*)?\]\s*|\\item\s*\[\s*\]\s*\*?Q\s*\.\s*|(?:^|\n)[ \t]*\*?Q\s*\.\s*)(\$[ \t]*)?(\d{1,5})?/g,
     (whole, marker, inside, dollar, digits, offset, str) => {
       if (inside) {
         prev = Number(inside)
         return whole
       }
       if (!digits) return whole
+      // `\item[] *Q. $8 \quad H2S` — number glued into math after an empty item. Always peel
+      // to a line-start marker so collectors see Q.8 (prev may still be Physics Q17 here).
+      if (/\\item\s*\[\s*\]\s*\*?Q\s*\.\s*$/i.test(marker) && dollar) {
+        prev = Number(digits)
+        const star = /\*Q\s*\.\s*$/i.test(marker) ? '*' : ''
+        return `\n\n${star}Q. ${digits} $`
+      }
       const want = String(prev + 1)
       const next = String(str)
         .slice(offset + whole.length)
-        .match(/\\item\s*\[\s*Q\s*\.?\s*(\d{1,3})?\s*\]\s*\$?(\d{1,3})?\b|\n[ \t]*Q\s*\.\s*(\d{1,3})\b/)
-      const nextN = Number(next?.[1] ?? next?.[2] ?? next?.[3])
+        .match(
+          /\\item\s*\[\s*Q\s*\.?\s*(\d{1,3})?\s*\]\s*\$?(\d{1,3})?\b|\\item\s*\[\s*\]\s*\*?Q\s*\.\s*\$?(\d{1,3})\b|\n[ \t]*\*?Q\s*\.\s*(\d{1,3})\b/,
+        )
+      const nextN = Number(next?.[1] ?? next?.[2] ?? next?.[3] ?? next?.[4])
       // A bare "Q. $51|…" line (2017 P2) only counts when the next marker is 52.
-      if (dollar && !/^\\item/.test(marker) && !(Number(digits) === prev + 1 && nextN === prev + 2)) return whole
+      if (
+        dollar &&
+        !/^\\item/.test(marker) &&
+        !(Number(digits) === prev + 1 && nextN === prev + 2)
+      ) {
+        return whole
+      }
       if (Number(digits) === prev + 1 && !(dollar && nextN === prev + 1)) {
         prev += 1
         return dollar ? `${marker}${digits} $` : whole
@@ -204,10 +402,19 @@ export function restoreGluedQuestionNumbers(text) {
         prev += 1
         return `${marker}${want} ${dollar ?? ''}${digits.slice(want.length)}`
       }
-      // A new subject restarts at Q.1: "Q.1" + "2 mol" reads "Q. 12 mol" before "Q. 2" (2022 P1 Chemistry).
-      if (nextN === 2 && digits.length > 1 && digits.startsWith('1')) {
-        prev = 1
-        return `${marker}1 ${dollar ?? ''}${digits.slice(1)}`
+      // Subject restart: "Q.12 mol" / "Q.$2 mol" before Q.2 → Q.1 + "2 mol".
+      // Do not peel a real Q.16 / Q.18 just because Chemistry Q.2 appears later.
+      if (
+        nextN === 2 &&
+        digits.length > 1 &&
+        digits.startsWith('1') &&
+        Number(digits) !== prev + 1
+      ) {
+        const rest = digits.slice(1)
+        if (dollar || (rest.length === 1 && Number(rest) === 2)) {
+          prev = 1
+          return `${marker}1 ${dollar ?? ''}${rest}`
+        }
       }
       if (!dollar) prev = Number(digits)
       return whole
@@ -538,7 +745,7 @@ function splitTabularRows(body) {
 }
 
 export function extractLatexItemizeMcq(raw) {
-  const t = String(raw ?? '').replace(/\\item\s*\[\s*Q[^\]]*\]\s*\d{0,3}\s*/gi, '')
+  const t = String(raw ?? '').replace(/\\item\s*\[\s*(?:\*?\s*Q[^\]]*\]|\]\s*\*?\s*Q\s*\.?)\s*\d{0,3}\.?\s*/gi, '')
   if (/\\item\s*\[\s*-\s*\]/.test(t) && /this section contains|maximum marks/i.test(t)) {
     return null
   }
@@ -558,8 +765,13 @@ export function extractLatexItemizeMcq(raw) {
   if (beginAt < 0 && !hasItem) return null
   if (beginAt < 0 && (t.match(/\\item\b/gi) || []).length < 2) return null
 
-  const head = beginAt >= 0 ? t.slice(0, beginAt) : t.replace(/\\item[\s\S]*$/i, '')
-  const tail = beginAt >= 0 ? t.slice(beginAt) : t
+  // When explicit \item[(A)]…\item[(D)] options appear inside nested itemize (e.g. after
+  // "\item[] Which of the following statement(s) is(are) correct?"), keep the prelude on the stem.
+  const firstOptA = t.search(/\\item\s*\[\s*\(?\s*A\s*\)?\s*\]/i)
+  const hasExplicitOptB = firstOptA >= 0 && /\\item\s*\[\s*\(?\s*B\s*\)?\s*\]/i.test(t.slice(firstOptA))
+  const splitAt = hasExplicitOptB ? firstOptA : beginAt
+  const head = splitAt >= 0 ? t.slice(0, splitAt) : t.replace(/\\item[\s\S]*$/i, '')
+  const tail = splitAt >= 0 ? t.slice(splitAt) : t
   const parts = tail
     .replace(/\\begin\{itemize\}/gi, '')
     .replace(/\\end\{itemize\}/gi, '')
@@ -583,11 +795,31 @@ export function extractLatexItemizeMcq(raw) {
   const itemListLabels = (tail.match(/\\item\s*\[\s*\(?\s*[PQRS]\s*\)?\s*\]/gi) || []).length
   if (labeledListRows >= 2 || itemListLabels >= 2) return null
   const cut = stripSectionAndItemizeFromStem(head)
-  const stem = stripVisibleItemizeCommands(cut.stem)
+  let stem = stripVisibleItemizeCommands(cut.stem)
   if (stem.length < 12) return null
+  // OCR often prints plain "(A) …" then \\item[(B)]…\\item[(D)] (2023 P2 Chem Q6 packing).
+  // Peel that leading A out of the stem so B–D do not shift into A–C.
+  let options = parts
+    .map(inlineOptionTabulars)
+    .map(stripVisibleItemizeCommands)
+    .map(stripKeyLeak)
+    .filter((p) => p.length >= 1 && !/^(?:Sol(?:ution)?|Ans(?:wer)?s?)\b/i.test(p))
+  const plainA = stem.match(/(?:^|\n)\s*\(\s*A\s*\)\s*([\s\S]+?)\s*$/i)
+  const itemStartsAtB =
+    /\\item\s*\[\s*\(?\s*B\s*\)?\s*\]/i.test(tail) && !/\\item\s*\[\s*\(?\s*A\s*\)?\s*\]/i.test(tail)
+  if (plainA && itemStartsAtB && options.length >= 2 && options.length <= 3) {
+    const aBody = String(plainA[1] || '').replace(/\s+/g, ' ').trim()
+    const peeledStem = stem.slice(0, plainA.index).replace(/\s+$/g, '').trim()
+    if (aBody.length >= 8 && peeledStem.length >= 12) {
+      stem = peeledStem
+      options = [aBody, ...options].slice(0, 4)
+    }
+  }
+  while (options.length < 4) options.push('')
+  if (options.filter((o) => String(o).trim()).length < 2) return null
   return {
     stem,
-    options: parts.slice(0, 4).map(inlineOptionTabulars).map(stripVisibleItemizeCommands).map(stripOwnOptionLabel),
+    options: options.slice(0, 4).map(stripOwnOptionLabel),
   }
 }
 
@@ -703,6 +935,21 @@ function looksLikeItemizedOptionBody(head) {
 }
 
 /** True when a Let/If cut would tear ONE question into two cards. */
+/**
+ * Head already printed "Ans." / "Sol." — do not peel Sol. prose ("If 0<y…", "For the given…")
+ * into a fake next card. Real Q./SECTION markers still split.
+ */
+function looksLikeInsidePrintedSolution(head, next) {
+  const h = String(head ?? '')
+  if (!/\b(?:Ans(?:wer)?s?|Sol(?:ution)?)\s*[.:\-\u2013]/i.test(h)) return false
+  const n = String(next ?? '').trim()
+  if (/^(?:\\item\s*\[\s*(?:\*?Q|\d)|(?:\*?\s*Q\s*\.?\s*\d{1,3})\b)/i.test(n)) return false
+  if (/^(?:\\section\*?\{)?[^\n]{0,40}\b(?:SECTION\s+\d|PHYSICS|CHEMISTRY|MATHEMATICS|MATHS)\b/i.test(n)) {
+    return false
+  }
+  return true
+}
+
 function shouldRefuseSplit(head, next) {
   return (
     looksLikeCasesContinuation(head, next) ||
@@ -715,7 +962,8 @@ function shouldRefuseSplit(head, next) {
     samePrintedQuestionNumber(head, next) ||
     looksLikeInsidePyqParagraph(head, next) ||
     looksLikeStemBeforeItsOptions(head, next) ||
-    looksLikeSetupBeforeItsQuestion(head, next)
+    looksLikeSetupBeforeItsQuestion(head, next) ||
+    looksLikeInsidePrintedSolution(head, next)
   )
 }
 
@@ -779,13 +1027,13 @@ export function findGluedNextQuestionStart(raw) {
     if (head.trim().length >= 24 && !shouldRefuseSplit(head, next)) return abs
   }
 
-  const midItem = t.slice(40).search(/\\item\s*\[\s*Q\s*\.?\s*(?:\d{1,3}\s*\]|\]\s*\$?\s*\d)/i)
+  const midItem = t.slice(40).search(/\\item\s*\[\s*(?:\*?\s*Q\s*\.?\s*(?:\d{1,3}\s*\.?\s*\]|\]\s*\$?\s*\d)|\]\s*\*?\s*Q\s*\.?\s*\d{1,3}\b)/i)
   if (midItem >= 0) {
     const abs = 40 + midItem
     if (!shouldRefuseSplit(t.slice(0, abs), t.slice(abs))) return abs
   }
 
-  const midQ = t.slice(40).search(/\n\s*Q\s*\.?\s*\d{1,3}\b/)
+  const midQ = t.slice(40).search(/\n[ \t]*\*?\s*Q\s*\.?\s*\d{1,3}\b/)
   if (midQ >= 0) {
     const abs = 40 + midQ
     const head = t.slice(0, abs)
@@ -1247,7 +1495,7 @@ export function healPaperItemCards(questions) {
 export function looksLikeMathpixLatexPaper(raw) {
   const plain = String(raw ?? '')
   const t = labelNumberedQuestions(plain)
-  const itemQ = /\\item\s*\[\s*Q/i.test(t) || t !== plain
+  const itemQ = /\\item\s*\[\s*(?:\*?\s*Q|\]\s*\*?\s*Q\s*\.?\s*\d)/i.test(t) || t !== plain
   if (itemQ && countMathpixQuestionMarkers(t) >= 2) return true
   if (itemQ && /\\begin\{/.test(t)) return true
   const latexBits = (t.match(/\\(?:frac|int|lim|begin|mathrm|mathbf)\b/g) || []).length
@@ -1353,9 +1601,9 @@ export function splitMathpixQuestionBlocks(raw) {
 export function extractMathpixQuestionNumber(block) {
   const t = String(block ?? '')
   const m =
-    t.match(/\\item\s*\[\s*Q\s*\.?\s*\]\s*(\d{1,3})\b/i) ||
-    t.match(/\\item\s*\[\s*Q\s*\.?\s*(\d{1,3})\s*\]/i) ||
-    t.match(/^\s*Q\s*\.?\s*(\d{1,3})\b/i)
+    t.match(/\\item\s*\[\s*(?:\*?\s*Q\s*\.?\s*\]|\]\s*\*?\s*Q\s*\.?)\s*(\d{1,3})\b/i) ||
+    t.match(/\\item\s*\[\s*\*?\s*Q\s*\.?\s*(\d{1,3})\s*\.?\s*\]/i) ||
+    t.match(/^\s*\*?\s*Q\s*\.?\s*(\d{1,3})\b/i)
   const n = m ? Number(m[1]) : NaN
   return Number.isFinite(n) && n > 0 ? n : undefined
 }
@@ -1363,8 +1611,8 @@ export function extractMathpixQuestionNumber(block) {
 /** @param {string} block */
 export function stripMathpixQuestionMarker(block) {
   return String(block ?? '')
-    .replace(/^\\item\s*\[\s*Q[^\]]*\]\s*\d{0,3}\s*/i, '')
-    .replace(/^\s*Q\s*\.?\s*\d{1,3}[\.\)\:\-\s]*/i, '')
+    .replace(/^\\item\s*\[\s*(?:\*?\s*Q[^\]]*\]|\]\s*\*?\s*Q\s*\.?)\s*\d{0,3}[\.\)\:\-\s]*/i, '')
+    .replace(/^\s*\*?\s*Q\s*\.?\s*\d{1,3}[\.\)\:\-\s]*/i, '')
     .trim()
 }
 
@@ -1416,6 +1664,28 @@ export function dedupePaperItemsByNumber(questions) {
     const sameStem = prev && stemFingerprint(prev.text) === stemFingerprint(q.text)
     if (sameNum && sameStem) {
       if (cardRichness(q) > cardRichness(prev)) out[out.length - 1] = q
+      continue
+    }
+    // Page break reprinted the same Q.n mid-sentence ("… battery of" / "Q9. voltage $V$").
+    const cont = String(q?.text ?? '').trim()
+    const prevText = String(prev?.text ?? '').trim()
+    if (
+      sameNum &&
+      cont &&
+      prevText &&
+      /^[a-z]/.test(cont) &&
+      !/^\(\s*[A-D]\s*\)/.test(cont) &&
+      (/[a-z,;:]\s*$/i.test(prevText) || /\b(?:of|the|a|an|and|to|with|from|by)\s*$/i.test(prevText))
+    ) {
+      out[out.length - 1] = {
+        ...prev,
+        text: `${prevText} ${cont}`.replace(/\s+/g, ' ').trim(),
+        options:
+          (Array.isArray(q.options) ? q.options : []).filter((o) => String(o ?? '').trim()).length >
+          (Array.isArray(prev.options) ? prev.options : []).filter((o) => String(o ?? '').trim()).length
+            ? q.options
+            : prev.options,
+      }
       continue
     }
     out.push(q)
@@ -1529,12 +1799,16 @@ function blockToMathpixDraft(block, i, attached, paper) {
   /** "Ans. (B)" + "Sol. …" printed under the question: options and stem come from the part above it. */
   const printedTail = cutPrintedSolutionTail(whole)
   const body = printedTail ? printedTail.head : whole
-  const inline = printedTail ? readPrintedAnswerAndSolution(printedTail.tail) : null
+  const inline = printedTail ? readPrintedAnswerAndSolution(printedTail.tail, { printedNumber: num }) : null
   const inlineSolution = inline?.solution
     ? stripTrailingPyqSectionHeader(inline.solution)
         .replace(/\n+[ \t]*(?:PHYSICS|CHEMISTRY|MATHEMATICS|BIOLOGY)[ \t]*$/, '')
         .trim()
     : ''
+  const inlineNumbered =
+    inline?.numberedAnswers instanceof Map && inline.numberedAnswers.size
+      ? inline.numberedAnswers
+      : numberedAnswersFromPrintedSolution(inlineSolution)
   const isMatch = looksLikeMatchingListStem(body)
   const rec = recoverOptionsFromStem(body, [])
   const parsed = parseQuestionText(rec.stem || body)
@@ -1578,10 +1852,19 @@ function blockToMathpixDraft(block, i, attached, paper) {
     }
   }
   if (!isMatch) {
-    const figs = peelUnlabelledFigureOptions(text, options)
-    if (figs) {
-      text = figs.text
-      options = figs.options
+    const figMcq = peelFigureMcqOptions(body, printedTail?.tail || '')
+    const figFilled = figMcq ? figMcq.options.filter((o) => String(o).trim()).length : 0
+    const curFilled = (options || []).filter((o) => String(o).trim()).length
+    // Prefer a complete MO/structure figure set (incl. tall C+D crop split) over a partial itemize peel.
+    if (figMcq && (figFilled >= 4 || figFilled > curFilled)) {
+      text = figMcq.text
+      options = figMcq.options
+    } else {
+      const figs = peelUnlabelledFigureOptions(text, options)
+      if (figs) {
+        text = figs.text
+        options = figs.options
+      }
     }
   }
   while (options.length < 4) options.push('')
@@ -1627,6 +1910,9 @@ function blockToMathpixDraft(block, i, attached, paper) {
         }
       : { answerSource: 'unknown' }),
     ...(inlineSolution ? { solution: inlineSolution, solutionSource: 'from_paper' } : {}),
+    ...(inlineNumbered.size
+      ? { printedSolNumberedAnswers: Object.fromEntries(inlineNumbered.entries()) }
+      : {}),
     instructions: attached || undefined,
     ocrEngine: 'mathpix',
     examPatternId: paper.exam || paper.examPatternId || undefined,
@@ -1634,6 +1920,71 @@ function blockToMathpixDraft(block, i, attached, paper) {
     paperLabel: paper.paperLabel || undefined,
     chapter: paper.chapter || 'General',
   }
+}
+
+function cardHasPrintedAnswer(q) {
+  return (
+    q?.correctIndex != null ||
+    q?.correctInteger != null ||
+    q?.correctNumerical != null ||
+    (Array.isArray(q?.correctIndices) && q.correctIndices.length > 0) ||
+    q?.bonusMarksToAll === true ||
+    q?.zeroMarksToAll === true
+  )
+}
+
+/**
+ * Shared paragraph Sol. often prints "\item[14.] 1008" / "\item[15.] 0.25" once under the
+ * second sibling. Copy those keys (and the shared Sol. text) onto nearby cards with the same
+ * printed number that still lack an answer.
+ * @param {unknown[]} questions
+ */
+export function applySharedPrintedSolAnswers(questions) {
+  const list = (Array.isArray(questions) ? questions : []).map((q) =>
+    q && typeof q === 'object' ? { ...q } : q,
+  )
+  for (let i = 0; i < list.length; i++) {
+    const src = list[i]
+    if (!src || typeof src !== 'object') continue
+    const map = new Map()
+    const rawMap = src.printedSolNumberedAnswers
+    if (rawMap && typeof rawMap === 'object') {
+      for (const [k, v] of Object.entries(rawMap)) {
+        const n = Number(k)
+        if (n > 0 && v) map.set(n, String(v))
+      }
+    }
+    for (const [n, v] of numberedAnswersFromPrintedSolution(src.solution)) map.set(n, v)
+    if (!map.size) continue
+    const solText = String(src.solution ?? '').trim()
+    for (let j = Math.max(0, i - 3); j <= Math.min(list.length - 1, i + 1); j++) {
+      const dest = list[j]
+      if (!dest || typeof dest !== 'object') continue
+      const pn = Number(dest.printedNumber ?? dest.questionNumber)
+      if (!(pn > 0) || !map.has(pn) || cardHasPrintedAnswer(dest)) continue
+      const value = map.get(pn)
+      const asAns = detectAnswerFromPaper(`Answer: ${value}`)
+      if (asAns.answerSource !== 'from_paper') continue
+      list[j] = {
+        ...dest,
+        correctIndex: asAns.correctIndex,
+        correctIndices: asAns.correctIndices,
+        correctInteger: asAns.correctInteger,
+        correctNumerical: asAns.correctNumerical,
+        ...(asAns.numericalTolerance != null ? { numericalTolerance: asAns.numericalTolerance } : {}),
+        ...(asAns.numericalAlternatives?.length ? { numericalAlternatives: asAns.numericalAlternatives } : {}),
+        answerSource: 'from_paper',
+        ...(solText && !String(dest.solution ?? '').trim()
+          ? { solution: solText, solutionSource: 'from_paper' }
+          : {}),
+      }
+    }
+  }
+  return list.map((q) => {
+    if (!q || typeof q !== 'object') return q
+    const { printedSolNumberedAnswers: _drop, ...rest } = q
+    return rest
+  })
 }
 
 const MATCH_PARAGRAPH_RE =
@@ -1878,14 +2229,31 @@ export function mathpixSplitToBankDrafts(raw, opts = {}) {
  */
 export function paperItemsFromMathpixOcr(raw, opts = {}) {
   if (ocrIsHindiOnly(raw)) return []
-  const endSection = readEndAnswerSection(stripHindiOcr(raw))
-  const text = restoreDroppedMathpixMatchPieces(labelNumberedQuestions(stripHindiOcr(raw)))
+  const plain = injectMissingSubjectHeaders(
+    repairSpacedQuestionMarkers(
+      stripRedundantOcrSupplement(
+        stripHindiOcr(raw).replace(/(^|\n)([ \t]*)(\*?)Q(\d{1,3})\./g, '$1$2$3Q.$4.'),
+      ),
+    ),
+  )
+  const endSection = readEndAnswerSection(plain)
+  const text = restoreDroppedMathpixMatchPieces(labelNumberedQuestions(plain))
   const sectionMap = opts.sectionMap && Array.isArray(opts.sectionMap.ranges)
     ? opts.sectionMap
     : parsePaperSectionMap(text)
   const { drafts } = mathpixSplitToBankDrafts(text, { ...opts, sectionMap })
-  return applyEndAnswerSection(applyMatrixGridQuestions(dedupePaperItemsByNumber(drafts), text), endSection).map(
-    (q) => dropOptionFigureRepeatingStem(tidyMatchListCard(q)),
+  const matrixed = applyMatrixGridQuestions(dedupePaperItemsByNumber(drafts), text)
+  const stamped = stampSubjectsFromPaper(matrixed, text, sectionMap)
+  const withGaps = insertMissingEndKeyPlaceholders(stamped, endSection)
+  const renumbered = withGaps.map((q, i) => ({
+    ...q,
+    pyqSlot: i + 1,
+    questionNumber: i + 1,
+  }))
+  // Gap placeholders change sequential windows — stamp subjects again from printed restarts.
+  const restamped = stampSubjectsFromPaper(renumbered, text, sectionMap)
+  return applySharedPrintedSolAnswers(applyEndAnswerSection(restamped, endSection)).map((q) =>
+    dropOptionFigureRepeatingStem(tidyMatchListCard(q)),
   )
 }
 

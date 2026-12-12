@@ -1,3 +1,4 @@
+import { Fragment } from 'react'
 import katex from 'katex'
 import 'katex/dist/katex.min.css'
 import 'katex/contrib/mhchem/mhchem.js'
@@ -38,6 +39,25 @@ function needsSpaceBefore(part, prev) {
   return false
 }
 
+/** Keep paper line breaks in prose (CSS white-space:normal would smash them). */
+function renderProseChunk(text, key) {
+  const raw = String(text ?? '')
+  if (!raw.includes('\n')) {
+    return <span key={key} className="math-prose-chunk">{raw}</span>
+  }
+  const lines = raw.split('\n')
+  return (
+    <span key={key} className="math-prose-chunk math-prose-chunk--lines">
+      {lines.map((line, i) => (
+        <Fragment key={`${key}-ln${i}`}>
+          {i > 0 ? <br /> : null}
+          {line}
+        </Fragment>
+      ))}
+    </span>
+  )
+}
+
 /** Split English glued inside a single $…$ block (before \frac, etc.) */
 function renderMixedProseMath(latex, key, depth) {
   const repaired = repairGluedEnglishProse(latex)
@@ -47,7 +67,7 @@ function renderMixedProseMath(latex, key, depth) {
     const math = repaired.slice(fracIdx).trim()
     return (
       <span key={key} className="math-mixed-prose-math">
-        <span className="math-prose-chunk">{prose} </span>
+        {renderProseChunk(`${prose} `, `${key}-prose`)}
         {renderPart(`$${math}$`, `${key}-m`, depth + 1)}
       </span>
     )
@@ -149,11 +169,9 @@ function renderPart(part, key, depth = 0) {
     if (bareSplit) {
       return (
         <span key={key} className="math-mixed-prose-math">
-          <span className="math-prose-chunk">{bareSplit.prose} </span>
+          {renderProseChunk(`${bareSplit.prose} `, `${key}-prose`)}
           {renderPart(`$${bareSplit.math}$`, `${key}-b`, depth + 1)}
-          {bareSplit.suffix ? (
-            <span className="math-prose-chunk"> {bareSplit.suffix}</span>
-          ) : null}
+          {bareSplit.suffix ? renderProseChunk(` ${bareSplit.suffix}`, `${key}-suf`) : null}
         </span>
       )
     }
@@ -178,7 +196,7 @@ function renderPart(part, key, depth = 0) {
     const shown = /\\(?:rightarrow|left|right|quad|times|mathrm|text|begin|caption|hline|item)\b/.test(prose)
       ? readableLatexFallback(prose)
       : prose
-    return <span key={key} className="math-prose-chunk">{shown}</span>
+    return renderProseChunk(shown, key)
   }
   const latex = isDisplay ? part.slice(2, -2) : part.slice(1, -1)
   const needsDisplayMatrix =
@@ -202,14 +220,12 @@ function renderPart(part, key, depth = 0) {
           {renderPart(`$$${tailMatch[1]}$$`, `${key}-m`, depth + 1)}
           {tailSplit ? (
             <>
-              <span className="math-prose-chunk"> {tailSplit.prose} </span>
+              {renderProseChunk(` ${tailSplit.prose} `, `${key}-tp`)}
               {renderPart(`$${tailSplit.math}$`, `${key}-f`, depth + 1)}
-              {tailSplit.suffix ? (
-                <span className="math-prose-chunk"> {tailSplit.suffix}</span>
-              ) : null}
+              {tailSplit.suffix ? renderProseChunk(` ${tailSplit.suffix}`, `${key}-ts`) : null}
             </>
           ) : (
-            <span className="math-prose-chunk"> {tail} </span>
+            renderProseChunk(` ${tail} `, `${key}-tail`)
           )}
         </span>
       )
@@ -227,7 +243,7 @@ function renderPart(part, key, depth = 0) {
       )
     }
     const fallback = repairGluedEnglishProse(latex)
-    return <span key={key} className="math-prose-chunk">{fallback.replace(/\\angle\b/g, '∠')}</span>
+    return renderProseChunk(fallback.replace(/\\angle\b/g, '∠'), key)
   }
   try {
     const html = katex.renderToString(latex, {
@@ -246,7 +262,7 @@ function renderPart(part, key, depth = 0) {
           />
         )
       }
-      return <span key={key} className="math-prose-chunk">{readableLatexFallback(latex)}</span>
+      return renderProseChunk(readableLatexFallback(latex), key)
     }
     return (
       <span
@@ -272,7 +288,7 @@ function renderPart(part, key, depth = 0) {
         />
       )
     }
-    return <span key={key} className="math-prose-chunk">{readableLatexFallback(latex)}</span>
+    return renderProseChunk(readableLatexFallback(latex), key)
   }
 }
 

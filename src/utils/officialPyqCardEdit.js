@@ -170,11 +170,56 @@ export function officialPyqDraftFigureProblem(draft) {
 }
 
 /**
+ * Put a picture on one List-I / List-II row in the stem (replaces that row's body).
+ * Targets: `listI-I`…`listI-IV`, `listII-P`…`listII-T` (or 1–5).
+ * @param {string} text
+ * @param {string} target
+ * @param {string} fig
+ */
+export function insertOfficialPyqMatchListRowFigure(text, target, fig) {
+  const m = String(target ?? '').match(/^list(I{1,2})-(.+)$/i)
+  if (!m) return null
+  const which = m[1].toUpperCase() === 'II' ? 'II' : 'I'
+  const letter = String(m[2] || '').trim().toUpperCase()
+  if (!letter) return null
+  const letterRe =
+    which === 'II'
+      ? /^[PQRSTU1-5]$/.test(letter)
+        ? letter.replace(/[1-5]/, (d) => d)
+        : null
+      : /^(?:I{1,3}|IV|[APQRS])$/.test(letter)
+        ? letter
+        : null
+  if (!letterRe) return null
+  const esc = letterRe.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+  const src = String(text ?? '').replace(/\r\n/g, '\n')
+  const rowRe = new RegExp(
+    `(\\(\\s*${esc}\\s*\\)\\s*)([\\s\\S]*?)(?=(?:\\n\\s*\\(\\s*(?:[PQRSTUABCD1-5]|I{1,3}|IV)\\s*\\)|\\n\\s*(?:List|Column)\\s*[-–]?\\s*I{0,2}\\b|\\n\\s*\\(\\s*[A-D]\\s*\\)|$))`,
+    'i',
+  )
+  if (!rowRe.test(src)) {
+    // Row missing: append under the matching List header when present.
+    const headerRe =
+      which === 'II'
+        ? /((?:^|\n)\s*(?:List|Column)\s*[-–]?\s*II\b[^\n]*\n?)/i
+        : /((?:^|\n)\s*(?:List|Column)\s*[-–]?\s*I(?!I)\b[^\n]*\n?)/i
+    const h = src.match(headerRe)
+    if (!h || h.index == null) {
+      throw new Error(`This card has no (${letterRe}) row to put the picture on.`)
+    }
+    const at = h.index + h[0].length
+    return `${src.slice(0, at)}(${letterRe}) ${fig}\n${src.slice(at)}`.replace(/\n{3,}/g, '\n\n').trim()
+  }
+  return src.replace(rowRe, `$1${fig}\n`).replace(/\n{3,}/g, '\n\n').trim()
+}
+
+/**
  * Put a picture cropped from the original page into the draft. An option picture
  * replaces that option; question / passage / solution pictures go on a new line
  * (solution prefers an empty math hole when Mathpix left one).
+ * Match-list targets `listI-*` / `listII-*` replace that row's body in the stem.
  * @param {{ text: string, passageText: string, options: string[], solution?: string }} draft
- * @param {string} target 'text' | 'passage' | 'solution' | option index
+ * @param {string} target 'text' | 'passage' | 'solution' | option index | listI-* | listII-*
  * @param {string} url
  */
 export function insertOfficialPyqCropFigure(draft, target, url) {
@@ -201,6 +246,11 @@ export function insertOfficialPyqCropFigure(draft, target, url) {
       }
     }
     return { ...draft, solution: `${s.trim()}\n\n${fig}`.trim() }
+  }
+  if (/^listI{1,2}-/i.test(String(target ?? ''))) {
+    const next = insertOfficialPyqMatchListRowFigure(String(draft.text ?? ''), target, fig)
+    if (next == null) throw new Error('Unknown List-I / List-II crop target.')
+    return { ...draft, text: next }
   }
   const options = (draft.options || []).slice()
   options[Number(target)] = fig

@@ -157,6 +157,18 @@ test('crop insert produces valid picture markup; a cut-off picture line cannot b
   assert.equal(officialPyqDraftFigureProblem(optPic), '')
   assert.throws(() => insertOfficialPyqCropFigure(draft, 'text', '/api/official-pyq/original/crops/opyq-1-p'))
 
+  const matchDraft = {
+    text:
+      'Match LIST-I with LIST-II.\nLIST-I\n(I) rate under all conditions\nLIST-II\n(P) old caption graph\n(Q) another caption\n(A) I → P',
+    passageText: '',
+    options: ['', '', '', ''],
+  }
+  const listII = insertOfficialPyqCropFigure(matchDraft, 'listII-P', CROP)
+  assert.match(listII.text, /\(P\)\s*\\includegraphics\{/)
+  assert.doesNotMatch(listII.text, /\(P\)\s*old caption/)
+  assert.match(listII.text, /\(Q\)\s*another caption/)
+
+
   const cut = `${draft.text}\n\\includegraphics{/api/official-pyq/original/crops/opyq-1791600203377-1ynbz3j-p`
   assert.match(officialPyqFigureMarkupProblem(cut), /cut off/)
   assert.match(officialPyqFigureMarkupProblem(`${draft.text}\n\\includegraphics\${/api/official-pyq/original/crops/x-p`), /cut off/)

@@ -11,6 +11,8 @@ import {
   looksLikeMatchingListStem,
   normalizeMatchAnswerKey,
   optionsLookLikeMatchAnswers,
+  placeAsShownFiguresIntoListIRows,
+  placeAsShownStemFigureBeforeLists,
   rewriteLatexItemLabels,
   separateInterleavedMatchColumns,
   stripUnlabeledListTwoDump,
@@ -97,6 +99,9 @@ export function sanitizeStemForDisplay(text, options = []) {
     t = unwrapProseTabular(t)
     t = repairArrayBodiesMissingRowBreaks(t)
     t = flattenTabularMatchLists(t)
+    // Plural “figures” → per List-I row; singular “the figure” → stem before lists.
+    t = placeAsShownFiguresIntoListIRows(t)
+    t = placeAsShownStemFigureBeforeLists(t)
     t = peelForeignComprehensionFromStem(t)
     t = stripOfficialPyqPaperChrome(t)
     t = normalizeBrokenMathpixGraphics(t)

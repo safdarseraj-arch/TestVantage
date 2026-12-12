@@ -10,7 +10,12 @@ import {
   stripDollarsInsideLatexEnvs,
 } from '../utils/latexTabularDisplay.js'
 import { wrapBareLatexRuns, repairOrphanAlignedBody } from '../utils/wrapBareLatexRuns.js'
-import { hasMathpixMedia, splitMathpixMediaSegments, stripMathpixFigureChrome } from '../utils/mathpixMedia'
+import {
+  hasMathpixMedia,
+  splitMathpixMediaSegments,
+  stripMathpixFigureChrome,
+  trimOptionLetterFromOriginalCropMarkup,
+} from '../utils/mathpixMedia'
 import { figureRowShare, groupSideBySideFigureSegments } from '../utils/figureLayout.js'
 import { showLocalPictureOnError, washedPaperFigureSrc } from '../utils/mathpixLocalPictures.js'
 import {
@@ -421,7 +426,10 @@ function renderSegmentBody(part, key) {
 }
 
 export default function MathText({ text, questionContext, optionLetter }) {
-  const raw = String(text ?? '')
+  // Option UI already shows A–D; skip the printed letter inside full-row page crops.
+  const raw = optionLetter
+    ? trimOptionLetterFromOriginalCropMarkup(String(text ?? ''))
+    : String(text ?? '')
   const matchTables = splitMatchColumnTables(raw)
   if (matchTables) {
     return (

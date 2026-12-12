@@ -49,6 +49,8 @@ import {
   normalizeMatchAnswerKey,
   optionsLookLikeMatchAnswers,
   parseMatchingListForDisplay,
+  placeAsShownFiguresIntoListIRows,
+  placeAsShownStemFigureBeforeLists,
   repairMatchListOcrGlitches,
   rewriteLatexItemLabels,
   splitMatchListItems,
@@ -1964,7 +1966,10 @@ export function restoreMissingFiguresFromSource(stem, source, printedNumber, map
   const text = String(stem ?? '').trim()
   const src = String(source ?? '')
   if (!text || src.length < 40) return text
-  if (extractMathpixImageUrls(text).length) return text
+  if (extractMathpixImageUrls(text).length) {
+    // Trailing heal dump after “Which one…” → List-I rows when the stem says “figures”.
+    return placeAsShownFiguresIntoListIRows(text)
+  }
   let span = ocrSpanForCard(src, printedNumber, map, text)
   const wantsFigure = stemMentionsFigure(text)
   // Restart papers reuse Q.1…Q.n per subject. A bare printed "13" can land on
@@ -1992,8 +1997,16 @@ export function restoreMissingFiguresFromSource(stem, source, printedNumber, map
       const abs = from + idx
       const winStart = Math.max(0, abs - 200)
       const probeAt = abs - winStart
+      // Plural List-I row figures (Q34) span a long tabular — need more than one crop.
+      const winEnd =
+        abs +
+        (/\b(?:as shown in (?:the )?figures|indicated in the figures|shown in (?:the )?figures)\b/i.test(
+          text,
+        )
+          ? 4800
+          : 1400)
       const window = clipOcrWindowBeforeAnswerKey(
-        clipOcrWindowToQuestion(hay.slice(winStart, abs + 1400), probeAt),
+        clipOcrWindowToQuestion(hay.slice(winStart, winEnd), probeAt),
         probeAt,
       )
       from = abs + Math.max(1, short.length)
@@ -2011,7 +2024,12 @@ export function restoreMissingFiguresFromSource(stem, source, printedNumber, map
       const intoList = spliceFiguresIntoEmptyRomanListI(text, urls)
       if (intoList) return intoList
       const extra = urls.map((u) => `\\includegraphics{${u}}`).join('\n')
-      return `${text}\n${extra}`
+      const withExtra = `${text}\n${extra}`
+      // Plural “as shown in figures”: each List-I row gets a crop (2022 P1 Q34).
+      const intoRows = placeAsShownFiguresIntoListIRows(withExtra)
+      if (intoRows !== withExtra) return intoRows
+      // Singular “as shown in the figure”: stem drawing before List-I (2022 P1 Q33).
+      return placeAsShownStemFigureBeforeLists(withExtra)
     }
   }
   // Two-column glue: a circuit/structure stem's drawing often sits at the end of

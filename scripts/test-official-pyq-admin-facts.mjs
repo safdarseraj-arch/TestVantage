@@ -750,6 +750,31 @@ test('a stem that opens with "List I describes…" keeps its words, its figure, 
   assert.equal(a.outro, 'Which one of the following options is correct?')
   assert.equal(a.listII[4].text, '$-\\frac{\\alpha}{4} T$')
 
+  // Heal sometimes appends the stem drawing after “Which one…” — still show figure before lists.
+  const q33WrongOrder = [
+    'A small loop carries current $I$ as shown in the figure. List-I gives time dependences of $\\hat{n}$. List-II gives the torques. Let $\\alpha=\\frac{A}{2 R}$.',
+    '',
+    'List-I',
+    '',
+    rows(['I', 'II', 'III', 'IV'], (L) => `$\\frac{1}{\\sqrt{2}}(\\sin \\omega t \\hat{\\jmath}) ${L}$`),
+    '',
+    'List-II',
+    '',
+    rows(['P', 'Q', 'R', 'S', 'T'], (L) => `$-\\frac{\\alpha}{4} ${L}$`),
+    '',
+    'Which one of the following options is correct?',
+    fig,
+  ].join('\n')
+  const aFix = parseMatchingListForDisplay(q33WrongOrder, [
+    'I→ Q, II→P, III→S, IV→T',
+    'I→ S, II→ T, III→Q, IV→P',
+    'I→ Q, II→P, III→S, IV→R',
+    'I→ T, II→Q, III→P,IV→R',
+  ])
+  assert.ok(aFix.intro.includes(fig), 'as-shown figure moves above List-I')
+  assert.equal(aFix.outro, 'Which one of the following options is correct?')
+  assert.doesNotMatch(aFix.outro, /includegraphics/)
+
   const q35 = [
     'List I describes thermodynamic processes in four different systems. List II gives the magnitudes of possible changes in the internal energy.',
     '',

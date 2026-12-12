@@ -1205,6 +1205,22 @@ function includePrecedingFigure(text, head) {
   ) {
     return head
   }
+  // Row crop after "(IV) text…" belongs on that List-I row, not pulled into List-II.
+  // Do not treat \caption{(P)} as a row body (figure-only List-I/II cards still need the pull).
+  const beforeFig = before.slice(Math.max(0, at - 500))
+  if (!/\\caption\s*\{\s*\(\s*[PQRS]\s*\)\s*\}\s*$/i.test(beforeFig.replace(/\s+$/, ''))) {
+    const roman = [...beforeFig.matchAll(/\(\s*(I{1,3}|IV)\s*\)/gi)]
+    const lastRoman = roman[roman.length - 1]
+    if (lastRoman && lastRoman.index != null) {
+      const afterMark = beforeFig.slice(lastRoman.index + lastRoman[0].length)
+      const prose = afterMark
+        .replace(/\\includegraphics(?:\[[^\]]*\])?\{[^}]*\}/gi, '')
+        .replace(/!\[[^\]]*\]\([^)]*\)/g, '')
+        .replace(/\s+/g, ' ')
+        .trim()
+      if (prose.length >= 12) return head
+    }
+  }
   return { ...head, index: at }
 }
 
@@ -1597,6 +1613,184 @@ function preferRicherMatchParse(parsed, media) {
 const MATCH_OUTRO_RE =
   /\n\s*(?=Which (?:one )?of the following\b|Match (?:each|the)\b|\[?\s*Given\s*:|The correct (?:option|match)\b|Choose the correct\b)/i
 
+const AS_SHOWN_STEM_FIG_RE =
+  /\b(?:as shown in (?:the )?(?:figure|diagram)|shown in the figure)\b/i
+
+/** Plural cue: drawings belong inside List-I rows (2022 P1 Q34), not one stem figure. */
+const AS_SHOWN_LIST_ROW_FIGS_RE =
+  /\b(?:as shown in (?:the )?figures|indicated in the figures|shown in (?:the )?figures)\b/i
+
+const STEM_FIGURE_CHUNK_RE =
+  /(?:\\begin\{figure\}[\s\S]*?\\end\{figure\}|\\includegraphics(?:\[[^\]]*\])?\{[^}]+\}|!\[[^\]]*\]\([^)]+\))/gi
+
+/**
+ * “As shown in figures” / “indicated in the figures”: each List-I (I)–(IV) row
+ * gets its own OCR crop. Heal often dumps those crops after “Which one…”, and
+ * MatchListDisplay never shows that tail. Do not invent drawings; do not touch
+ * singular “as shown in the figure” stem cards (Q33).
+ * @param {unknown} text
+ */
+export function placeAsShownFiguresIntoListIRows(text) {
+  const s = String(text ?? '')
+  if (!AS_SHOWN_LIST_ROW_FIGS_RE.test(s) || !extractMathpixImageUrls(s).length) return s
+  const head = findStandaloneHeader(s, LIST_I_RE, /^\s*\(\s*[APQR]/)
+  if (!head) return s
+  const intro = s.slice(0, head.index)
+  if (!AS_SHOWN_LIST_ROW_FIGS_RE.test(intro)) return s
+
+  const after = s.slice(head.index)
+  const listIIHead = findStandaloneHeader(after, LIST_II_RE, /^\s*\(\s*[1-5PQRS]/)
+  const listIIAt =
+    listIIHead?.index ?? after.search(/(?:^|\n)\s*(?:List|Column)\s*[-–]?\s*II\b/i)
+  const listIBlock = listIIAt >= 0 ? after.slice(0, listIIAt) : after
+  const tail = listIIAt >= 0 ? after.slice(listIIAt) : ''
+
+  /** @type {{ label: string, start: number, end: number, bodyStart: number }[]} */
+  const rows = []
+  for (const m of listIBlock.matchAll(/\(\s*(I{1,3}|IV)\s*\)/gi)) {
+    if (m.index == null) continue
+    const label = String(m[1] || '').toUpperCase()
+    if (!['I', 'II', 'III', 'IV'].includes(label)) continue
+    const lineStart = listIBlock.lastIndexOf('\n', m.index - 1) + 1
+    if (m.index > lineStart && /[^\s]/.test(listIBlock.slice(lineStart, m.index))) continue
+    rows.push({
+      label,
+      start: m.index,
+      end: m.index + m[0].length,
+      bodyStart: m.index + m[0].length,
+    })
+  }
+  rows.sort((a, b) => a.start - b.start)
+  if (rows.length < 2) return s
+
+  const bodyOf = (i) => {
+    const next = rows[i + 1]
+    return listIBlock.slice(rows[i].bodyStart, next ? next.start : listIBlock.length)
+  }
+  const rowHasFig = (i) => /\\includegraphics|!\[[^\]]*\]\(/.test(bodyOf(i))
+  if (rows.filter((_, i) => rowHasFig(i)).length >= 2) return s
+
+  const inRowUrls = new Set(
+    rows.flatMap((_, i) => extractMathpixImageUrls(bodyOf(i))),
+  )
+  const seen = new Set()
+  const orphans = extractMathpixImageUrls(s).filter((url) => {
+    if (inRowUrls.has(url) || seen.has(url)) return false
+    seen.add(url)
+    return true
+  })
+  const needy = rows.map((_, i) => i).filter((i) => !rowHasFig(i))
+  if (needy.length < 2 || orphans.length < 2) return s
+
+  const orphanSet = new Set(orphans)
+  const stripOrphans = (chunk) =>
+    String(chunk ?? '')
+      .replace(STEM_FIGURE_CHUNK_RE, (block) => {
+        const urls = extractMathpixImageUrls(block)
+        if (urls.length && urls.every((u) => orphanSet.has(u))) return ''
+        return block
+      })
+      .replace(/\n{3,}/g, '\n\n')
+
+  let nextListI = stripOrphans(listIBlock)
+  // Re-find rows after strip (offsets shift when figures sat inside List-I text).
+  /** @type {{ label: string, start: number, end: number, bodyStart: number }[]} */
+  const nextRows = []
+  for (const m of nextListI.matchAll(/\(\s*(I{1,3}|IV)\s*\)/gi)) {
+    if (m.index == null) continue
+    const label = String(m[1] || '').toUpperCase()
+    if (!['I', 'II', 'III', 'IV'].includes(label)) continue
+    const lineStart = nextListI.lastIndexOf('\n', m.index - 1) + 1
+    if (m.index > lineStart && /[^\s]/.test(nextListI.slice(lineStart, m.index))) continue
+    nextRows.push({
+      label,
+      start: m.index,
+      end: m.index + m[0].length,
+      bodyStart: m.index + m[0].length,
+    })
+  }
+  nextRows.sort((a, b) => a.start - b.start)
+  if (nextRows.length < 2) return s
+
+  let ui = 0
+  /** @type {string[]} */
+  const parts = []
+  let cursor = 0
+  for (let i = 0; i < nextRows.length; i += 1) {
+    const row = nextRows[i]
+    const next = nextRows[i + 1]
+    const bodyEnd = next ? next.start : nextListI.length
+    parts.push(nextListI.slice(cursor, row.bodyStart))
+    let body = nextListI.slice(row.bodyStart, bodyEnd)
+    if (!/\\includegraphics|!\[[^\]]*\]\(/.test(body) && ui < orphans.length) {
+      const fig = `\\includegraphics{${orphans[ui++]}}`
+      body = `${body.replace(/\s+$/, '')}\n${fig}\n`
+    }
+    parts.push(body)
+    cursor = bodyEnd
+  }
+  parts.push(nextListI.slice(cursor))
+  if (ui < 2) return s
+
+  return [stripOrphans(intro).trim(), parts.join('').trim(), stripOrphans(tail).trim()]
+    .filter(Boolean)
+    .join('\n\n')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim()
+}
+
+/**
+ * Paper order for “as shown in the figure” match lists is stem → figure → List-I/II.
+ * Heal sometimes appends the drawing after the lists / “Which one…”. Move those
+ * trailing stem drawings back above List-I. Leaves lists-only cards alone, and
+ * leaves a figure already above the lists alone. Does not invent drawings.
+ * @param {unknown} text
+ */
+export function placeAsShownStemFigureBeforeLists(text) {
+  const s = String(text ?? '')
+  if (!AS_SHOWN_STEM_FIG_RE.test(s) || !extractMathpixImageUrls(s).length) return s
+  const head = findStandaloneHeader(s, LIST_I_RE, /^\s*\(\s*[APQR]/)
+  if (!head) return s
+  const intro = s.slice(0, head.index)
+  if (!AS_SHOWN_STEM_FIG_RE.test(intro)) return s
+  if (extractMathpixImageUrls(intro).length) return s
+
+  const after = s.slice(head.index)
+  const cueAt = after.search(MATCH_OUTRO_RE)
+  /** @type {string[]} */
+  const moved = []
+  let lists = after
+  let outro = ''
+  if (cueAt >= 0) {
+    lists = after.slice(0, cueAt)
+    outro = after.slice(cueAt).replace(STEM_FIGURE_CHUNK_RE, (block) => {
+      moved.push(block.trim())
+      return ''
+    })
+    outro = outro.replace(/\n{3,}/g, '\n\n').trim()
+  } else {
+    // Heal append with no “Which one…” line: peel only a bare trailing figure
+    // after text list rows (not figure-row List-I/II cards).
+    if (/\(\s*(?:[PQRSTU1-5]|I{1,3}|IV)\s*\)\s*(?:\\includegraphics|!\[)/i.test(after)) return s
+    const trail = after.match(
+      /(?:\n[ \t]*)((?:\\includegraphics(?:\[[^\]]*\])?\{[^}]+\}|!\[[^\]]*\]\([^)]+\))(?:[ \t]*\n[ \t]*(?:\\includegraphics(?:\[[^\]]*\])?\{[^}]+\}|!\[[^\]]*\]\([^)]+\)))*)[ \t]*$/i,
+    )
+    if (!trail || trail.index == null) return s
+    moved.push(
+      ...(trail[1].match(/\\includegraphics(?:\[[^\]]*\])?\{[^}]+\}|!\[[^\]]*\]\([^)]+\)/gi) || []).map((b) =>
+        b.trim(),
+      ),
+    )
+    lists = after.slice(0, trail.index)
+  }
+  if (!moved.length) return s
+  return [intro.trim(), moved.join('\n'), lists.trim(), outro]
+    .filter(Boolean)
+    .join('\n\n')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim()
+}
+
 /** The question line printed under the lists, not part of the last row. */
 function peelRowOutro(rows) {
   const list = Array.isArray(rows) ? rows : []
@@ -1724,15 +1918,19 @@ function parseMatchingListForDisplayNoCache(text, options) {
 }
 
 function parseMatchingListForDisplayUnsafe(text, options) {
-  const combined = stripEmptyImageMarkdown(
-    stripEmptyFigureShells(stitchMatchListSource(String(text ?? '').replace(/\r\n/g, '\n'), options)),
+  const combined = placeAsShownStemFigureBeforeLists(
+    stripEmptyImageMarkdown(
+      stripEmptyFigureShells(stitchMatchListSource(String(text ?? '').replace(/\r\n/g, '\n'), options)),
+    ),
   )
   if (combined.length > MATCH_PARSE_MAX_CHARS) return null
-  const raw = separateInterleavedMatchColumns(
-    repairMatchListOcrGlitches(
-      rewriteLatexItemLabels(
-        flattenTabularMatchLists(
-          normalizeBrokenMathpixGraphics(stripLatexBold(stripMarkdownBoldOutsideMath(combined))),
+  const raw = placeAsShownStemFigureBeforeLists(
+    separateInterleavedMatchColumns(
+      repairMatchListOcrGlitches(
+        rewriteLatexItemLabels(
+          flattenTabularMatchLists(
+            normalizeBrokenMathpixGraphics(stripLatexBold(stripMarkdownBoldOutsideMath(combined))),
+          ),
         ),
       ),
     ),

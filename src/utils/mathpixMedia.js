@@ -11,6 +11,52 @@ export function isOriginalCropUrl(url) {
   return String(url ?? '').startsWith(ORIGINAL_CROP_URL_PREFIX)
 }
 
+/**
+ * Full-width MCQ option page crops often include the printed (A)–(D) letter.
+ * The UI already shows A./B./C./D., so nudge x0 past the letter column.
+ * Only touches wide original crops that start near the left margin.
+ * @param {unknown} url
+ * @param {{ letterInset?: number }} [opts]
+ */
+export function trimOptionLetterFromOriginalCropUrl(url, opts = {}) {
+  const raw = String(url ?? '').trim()
+  if (!raw.includes(ORIGINAL_CROP_URL_PREFIX)) return raw
+  const qAt = raw.indexOf('?')
+  if (qAt < 0) return raw
+  const path = raw.slice(0, qAt)
+  if (!isOriginalCropUrl(path)) return raw
+  const params = new URLSearchParams(raw.slice(qAt + 1))
+  const x0 = Number(params.get('x0'))
+  const x1 = Number(params.get('x1'))
+  if (![x0, x1].every(Number.isFinite) || x1 <= x0) return raw
+  const width = x1 - x0
+  // Full-ish option row with letter still in frame.
+  if (x0 > 0.085 || width < 0.55) return raw
+  const inset = Number(opts.letterInset)
+  const bump = Number.isFinite(inset) && inset > 0 ? inset : 0.055
+  const nextX0 = Math.min(x0 + bump, x1 - 0.2)
+  if (!(nextX0 > x0 + 0.02)) return raw
+  params.set('x0', nextX0.toFixed(4))
+  // Bust cached wash so the tighter crop is fetched.
+  const wash = Number(params.get('wash'))
+  params.set('wash', String(Number.isFinite(wash) ? wash + 1 : 9))
+  return `${path}?${params.toString()}`
+}
+
+/**
+ * Rewrite \\includegraphics{…original/crops…?x0=…} option bodies so the
+ * printed (B)/(C)/(D) is not shown again beside the UI letter.
+ * @param {unknown} text
+ */
+export function trimOptionLetterFromOriginalCropMarkup(text) {
+  const s = String(text ?? '')
+  if (!s.includes(ORIGINAL_CROP_URL_PREFIX)) return s
+  return s.replace(
+    /(\\(?:includegraphics(?:\[[^\]]*\])?\{|!\[[^\]]*\]\())(\/api\/official-pyq\/original\/crops\/[^})\s]+)([})])/g,
+    (_m, open, url, close) => `${open}${trimOptionLetterFromOriginalCropUrl(url)}${close}`,
+  )
+}
+
 /** A picture cut from the original page (Compare / Fix it now / admin crop) sits in this text. */
 export function hasOriginalPageCrop(text) {
   return /\\includegraphics(?:\[[^\]]*\])?\{\/api\/official-pyq\/original\/crops\/[^}]+\}/.test(String(text ?? ''))

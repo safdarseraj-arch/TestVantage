@@ -57,6 +57,7 @@ import {
   T10_LIMIT_OPTION_ITEMS,
   looksLikeT10LimitQuestion,
   T10_LIMIT_STEM } from './repairT10LimitStemOcr.js'
+import { trimOptionLetterFromOriginalCropMarkup } from './mathpixMedia.js'
 
 /**
  * Scalar-triple-product / determinant row notation. OCR emits the box product
@@ -769,6 +770,8 @@ export function normalizeMcqOptionForRender(text) {
       out = rest
     }
   }
+  // Page crops of whole option rows often include the printed (B)/(C)/(D).
+  out = trimOptionLetterFromOriginalCropMarkup(out)
   out = out.replace(/\\text\s*\{\s*frac\s*\}/gi, '\\frac')
   out = out.replace(/^\$\$(\\frac\{[^}]+\}\{[^}]+\})\$$/, '$$$1$')
   out = out.replace(/^\$\$(\\sqrt\{[^}]+\})\$$/, '$$$1$')

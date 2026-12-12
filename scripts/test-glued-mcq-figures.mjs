@@ -9,6 +9,16 @@ import { restoreMissingFiguresFromSource } from '../src/utils/extendTruncatedSte
 import { peelGluedMcqOptions } from '../src/utils/peelGluedMcqOptions.js'
 import { fillOfficialPyqPairPassages } from '../src/utils/passage.js'
 import { stemWithoutScanPlaceholders } from '../src/utils/officialPyqCardTidy.js'
+import {
+  parseMatchingListForDisplay,
+  placeAsShownFiguresIntoListIRows,
+} from '../src/utils/parseMatchingListDisplay.js'
+import { sanitizeStemForDisplay } from '../src/utils/sanitizeStemForDisplay.js'
+import {
+  extractMathpixImageUrls,
+  trimOptionLetterFromOriginalCropMarkup,
+  trimOptionLetterFromOriginalCropUrl,
+} from '../src/utils/mathpixMedia.js'
 
 const PHYS_31 = 'https://cdn.mathpix.com/cropped/q31-circuit.png'
 const PHYS_32 = 'https://cdn.mathpix.com/cropped/q32-graph.png'
@@ -700,6 +710,59 @@ assert.match(lensRestored, /2022p1-q36-i\.jpg/, 'plural figures restores OCR len
 assert.match(lensRestored, /\(\s*I\s*\)\s*\n\s*\\includegraphics\{[^}]*2022p1-q36-i/, 'lens fig lands on empty (I)')
 assert.match(lensRestored, /\(\s*II\s*\)\s*\n\s*\\includegraphics\{[^}]*2022p1-q36-ii/, 'lens fig lands on empty (II)')
 
+// 2022 P1 Q34: “as shown in figures” — text List-I rows each get their OCR crop (not a stem dump).
+const q34RowFigs = [
+  'https://cdn.mathpix.com/cropped/2022p1-q34-i.jpg?height=396&width=380&top_left_y=656&top_left_x=557',
+  'https://cdn.mathpix.com/cropped/2022p1-q34-ii.jpg?height=328&width=559&top_left_y=1413&top_left_x=570',
+  'https://cdn.mathpix.com/cropped/2022p1-q34-iii.jpg?height=329&width=593&top_left_y=2081&top_left_x=557',
+  'https://cdn.mathpix.com/cropped/2022p1-q34-iv.jpg?height=392&width=509&top_left_y=484&top_left_x=556',
+]
+const q34Stem =
+  'List I describes four systems, each with two particles $A$ and $B$ in relative motion as shown in figures. List II gives possible magnitudes of their relative velocities.\n\n' +
+  'List-I\n' +
+  '(I) A and B move on a circle of radius 1 m.\n' +
+  '(II) Projectiles A and B are fired at 45°.\n' +
+  '(III) Two harmonic oscillators A and B.\n' +
+  '(IV) Particle A rotates; B moves up.\n\n' +
+  'List-II\n(P) 1\n(Q) 2\n(R) 3\n(S) 4\n\n' +
+  'Which one of the following options is correct ?'
+const q34Trailing = `${q34Stem}\n${q34RowFigs.map((u) => `\\includegraphics{${u}}`).join('\n')}`
+const q34Placed = placeAsShownFiguresIntoListIRows(q34Trailing)
+const q34Parsed = parseMatchingListForDisplay(q34Placed)
+assert.ok(q34Parsed, 'Q34 match list parses after row-figure place')
+assert.equal(
+  q34Parsed.listI.map((r) => extractMathpixImageUrls(r.text).length).join(','),
+  '1,1,1,1',
+  'Q34 each List-I row keeps its figure',
+)
+assert.equal(extractMathpixImageUrls(q34Parsed.intro || '').length, 0, 'Q34 figures are not a stem dump')
+assert.doesNotMatch(q34Placed, /correct \?\s*\n\\includegraphics/, 'Q34 trailing dump cleared')
+const q34San = sanitizeStemForDisplay(q34Trailing)
+const q34SanParsed = parseMatchingListForDisplay(q34San)
+assert.equal(
+  q34SanParsed.listI.map((r) => extractMathpixImageUrls(r.text).length).join(','),
+  '1,1,1,1',
+  'sanitize puts Q34 figures into List-I rows',
+)
+const q34Ocr = [
+  'List I describes four systems, each with two particles $A$ and $B$ in relative motion as shown in figures.',
+  '\\begin{tabular}[t]{|l|l|l|l|}',
+  `\\hline (I) & circle text ![](${q34RowFigs[0]}) & (P) & 1 \\\\`,
+  `\\hline (II) & projectile text ![](${q34RowFigs[1]}) & (Q) & 2 \\\\`,
+  `\\hline (III) & oscillator text ![](${q34RowFigs[2]}) & (R) & 3 \\\\`,
+  `\\hline (IV) & vertical text ![](${q34RowFigs[3]}) & (S) & 4 \\\\`,
+  '\\end{tabular}',
+  'Which one of the following options is correct ?',
+  'Q. 17 next',
+].join('\n')
+const q34Restored = restoreMissingFiguresFromSource(q34Stem, q34Ocr, 16, null)
+const q34RestParsed = parseMatchingListForDisplay(q34Restored)
+assert.equal(
+  q34RestParsed.listI.map((r) => extractMathpixImageUrls(r.text).length).join(','),
+  '1,1,1,1',
+  'restore from OCR puts Q34 figures into List-I rows',
+)
+
 // 2022 P1 Chem Q42/Q44: "following reaction" / "reaction sequence given below" must restore OCR crops.
 const cariusStem =
   'Consider the following reaction.\n\nOn estimation of bromine in 1.00 g of R using Carius method, the amount of AgBr formed (in g) is ____.'
@@ -723,5 +786,19 @@ assert.match(
   /2022p1-q44-sequence\.jpg/,
   'acetylene reaction-sequence-given-below stem restores OCR crop',
 )
+
+// Wide option-row page crops include printed (B)/(C)/(D); UI already shows the letter.
+{
+  const wide =
+    '/api/official-pyq/original/crops/demo-p17.png?page=17&x0=0.0400&y0=0.5520&x1=0.9700&y1=0.6230&wash=9'
+  const trimmed = trimOptionLetterFromOriginalCropUrl(wide)
+  assert.match(trimmed, /x0=0\.0950/, 'option crop skips printed letter column')
+  assert.notEqual(trimmed, wide)
+  const tight =
+    '/api/official-pyq/original/crops/demo-p17.png?page=17&x0=0.2100&y0=0.55&x1=0.40&y1=0.65&wash=9'
+  assert.equal(trimOptionLetterFromOriginalCropUrl(tight), tight, 'tight structure crops stay put')
+  const markup = `\\includegraphics{${wide}}`
+  assert.match(trimOptionLetterFromOriginalCropMarkup(markup), /x0=0\.0950/)
+}
 
 console.log('test-glued-mcq-figures: ok')

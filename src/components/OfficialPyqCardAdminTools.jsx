@@ -561,9 +561,26 @@ export default function OfficialPyqCardAdminTools({ paperId, index, card, onSave
 
   const adminCard = showPage && !editing ? officialPyqCardForAdmin(paperId, card) : null
   const optionCount = editing ? draft.options.length : (adminCard?.options || []).length
+  const stemForLists = String((editing ? draft.text : adminCard?.text || card?.text) ?? '')
+  const matchListCropTargets = (() => {
+    /** @type {{ id: string, label: string }[]} */
+    const out = []
+    const listI = [...stemForLists.matchAll(/(?:^|\n)\s*\(\s*(I{1,3}|IV)\s*\)/gi)].map((m) =>
+      String(m[1] || '').toUpperCase(),
+    )
+    const uniqI = [...new Set(listI)].filter((L) => ['I', 'II', 'III', 'IV'].includes(L))
+    for (const L of uniqI) out.push({ id: `listI-${L}`, label: `List-I (${L})` })
+    const listII = [...stemForLists.matchAll(/(?:^|\n)\s*\(\s*([PQRSTU1-5])\s*\)/gi)].map((m) =>
+      String(m[1] || '').toUpperCase(),
+    )
+    const uniqII = [...new Set(listII)].filter((L) => /^[PQRSTU1-5]$/.test(L))
+    for (const L of uniqII) out.push({ id: `listII-${L}`, label: `List-II (${L})` })
+    return out
+  })()
   const cropTargets = [
     { id: 'text', label: 'Question text' },
     ...(hasPassage ? [{ id: 'passage', label: 'Passage' }] : []),
+    ...matchListCropTargets,
     ...Array.from({ length: optionCount }, (_, i) => ({ id: String(i), label: `Option ${String.fromCharCode(65 + i)}` })),
     { id: 'solution', label: 'Solution' },
   ]

@@ -21,6 +21,7 @@ import {
   healCardSolutionFigures,
   matchQuestionMissingListI,
   ocrQuestionBodyForCard,
+  restoreReactionSchemeBodyFromSource,
 } from './extendTruncatedStem.js'
 import { unwrapReactionStepTables } from './latexTabularDisplay.js'
 import { enrichMatchListsFromOcr, looksLikeTruncatedMainMatchList } from './restoreMatchListsOcr.js'
@@ -186,9 +187,12 @@ export function applyStoredOcrCardFixes(q, source) {
   const scanText = normalizeNumberedStemSmiles(
     repairScanStructureCodes(
       unwrapReactionStepTables(
-        restoreScanMathBreaks(
-          restoreDisplayCloseBeforeInline(restoreMissingGivenLine(withStatements?.text ?? '', window), window),
-          mathBreakWindow(withStatements?.text, source),
+        restoreReactionSchemeBodyFromSource(
+          restoreScanMathBreaks(
+            restoreDisplayCloseBeforeInline(restoreMissingGivenLine(withStatements?.text ?? '', window), window),
+            mathBreakWindow(withStatements?.text, source),
+          ),
+          source,
         ),
       ),
     ),

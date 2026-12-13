@@ -540,20 +540,26 @@ export async function cropOfficialPyqOriginalPage(paperId, page, box) {
 }
 
 /**
- * Only the questions the local check flagged, one at a time.
- * Unflagged questions are never sent to Gemini.
+ * Compare cards with the attached PDF via Gemini, one at a time.
+ * Default: only the questions the local check flagged (cost control).
+ * Pass `{ scope: 'all' }` to walk every filled card (whole-paper Compare).
  * @param {string} paperId
- * @param {{ signal?: AbortSignal, onProgress?: (done: number, total: number, label: string) => void }} [opts]
+ * @param {{ signal?: AbortSignal, onProgress?: (done: number, total: number, label: string) => void, scope?: 'flagged'|'all' }} [opts]
  */
-export async function compareWholeOfficialPyqPaper(paperId, { signal, onProgress } = {}) {
+export async function compareWholeOfficialPyqPaper(paperId, { signal, onProgress, scope = 'flagged' } = {}) {
   const paper = getOfficialPyqPendingPaper(paperId)
   if (!paper) return { ok: false, error: 'Paper not found.' }
   const questions = Array.isArray(paper.questions) ? paper.questions : []
-  const order = officialPyqFlaggedGoTo(paper).map((go) => ({ q: questions[go - 1], index: go - 1 }))
+  const flaggedOrder = officialPyqFlaggedGoTo(paper).map((go) => ({ q: questions[go - 1], index: go - 1 }))
+  const allOrder = questions
+    .map((q, index) => ({ q, index }))
+    .filter(({ q }) => q && !isOfficialPyqPlaceholder(q))
+  const order = scope === 'all' ? allOrder : flaggedOrder
+  const scopeLabel = scope === 'all' ? 'question' : 'flagged question'
   if (!order.length) {
-    return { ok: true, tally: { matches: 0, differs: 0, error: 0 }, differsGoTo: [], failedGoTo: [], flagged: 0 }
+    return { ok: true, tally: { matches: 0, differs: 0, error: 0 }, differsGoTo: [], failedGoTo: [], flagged: 0, scope }
   }
-  onProgress?.(0, order.length, `Comparing ${order.length} flagged question${order.length === 1 ? '' : 's'}`)
+  onProgress?.(0, order.length, `Comparing ${order.length} ${scopeLabel}${order.length === 1 ? '' : 's'}`)
   const count = null
   const tally = { matches: 0, differs: 0, error: 0 }
   /** @type {number[]} */
@@ -561,12 +567,12 @@ export async function compareWholeOfficialPyqPaper(paperId, { signal, onProgress
   /** @type {number[]} */
   const failedGoTo = []
   for (let i = 0; i < order.length; i += 1) {
-    if (signal?.aborted) return { ok: false, error: 'Stopped.', aborted: true, tally, count }
+    if (signal?.aborted) return { ok: false, error: 'Stopped.', aborted: true, tally, count, scope }
     const { index } = order[i]
     onProgress?.(
       i,
       order.length,
-      `Comparing ${order.length} flagged question${order.length === 1 ? '' : 's'} · Question ${i + 1} of ${order.length} (Q ${index + 1})`,
+      `Comparing ${order.length} ${scopeLabel}${order.length === 1 ? '' : 's'} · Question ${i + 1} of ${order.length} (Q ${index + 1})`,
     )
     const fresh = getOfficialPyqPendingPaper(paperId)?.questions?.[index]
     if (!fresh) continue
@@ -591,5 +597,5 @@ export async function compareWholeOfficialPyqPaper(paperId, { signal, onProgress
     }
   }
   onProgress?.(order.length, order.length, 'Done')
-  return { ok: true, tally, differsGoTo, failedGoTo, count, flagged: order.length }
+  return { ok: true, tally, differsGoTo, failedGoTo, count, flagged: order.length, scope }
 }

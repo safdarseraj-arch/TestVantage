@@ -30,10 +30,10 @@ export function trimOptionLetterFromOriginalCropUrl(url, opts = {}) {
   const x1 = Number(params.get('x1'))
   if (![x0, x1].every(Number.isFinite) || x1 <= x0) return raw
   const width = x1 - x0
-  // Full-ish option row with letter still in frame.
-  if (x0 > 0.085 || width < 0.55) return raw
+  // Full-ish option row with letter still in frame (Fischer A–D rows often start ~0.12–0.18).
+  if (width < 0.55 || x0 > 0.2) return raw
   const inset = Number(opts.letterInset)
-  const bump = Number.isFinite(inset) && inset > 0 ? inset : 0.055
+  const bump = Number.isFinite(inset) && inset > 0 ? inset : x0 <= 0.085 ? 0.055 : 0.05
   const nextX0 = Math.min(x0 + bump, x1 - 0.2)
   if (!(nextX0 > x0 + 0.02)) return raw
   params.set('x0', nextX0.toFixed(4))

@@ -42,7 +42,12 @@ import {
   stripEmptyFigureShells,
 } from './mathpixMedia.js'
 import { visibleLatexSourceHits } from './visibleLatexSource.js'
-import { givenLineDroppedUnit, inlineSingleSymbolDisplayMath, restoreDroppedMsOnGivenLine } from './mathpixCleanPipeline.js'
+import {
+  cleanMathpixCardText,
+  givenLineDroppedUnit,
+  inlineSingleSymbolDisplayMath,
+  restoreDroppedMsOnGivenLine,
+} from './mathpixCleanPipeline.js'
 import { officialPyqContentReviewMessages, officialPyqMissingListMessage } from './officialPyqReviewFlags.js'
 import { reviewOfficialPyqCards } from './officialPyqUnifiedCheck.js'
 import {
@@ -59,6 +64,11 @@ import {
   stemRepeatsOptionPictures,
   trimOptionLetterTail,
 } from './labelledFigureOptions.js'
+import {
+  orderFigureOptionsReadingOrder,
+  padShortWideOptionFigureCrops,
+  peelWideStackedOptionPanels,
+} from './peelFigureMcqOptions.js'
 import { isMatrixGridCard } from './matrixGridPyq.js'
 import { solutionIsOnlyPrintedKeyLine, stripAnswerBoxTables } from './printedAnswerKey.js'
 import { prepareTextForMathTextDisplay, wrapBareLatexOutsideDollars } from './prepareMathForRender.js'
@@ -278,7 +288,7 @@ function hasScrapOption(q) {
   return scrapOpt || leftovers || blank || repeats || cut
 }
 
-export const LOCAL_QUALITY_REVISION = 47
+export const LOCAL_QUALITY_REVISION = 48
 const MAX_QUALITY_PASSES = 4
 const SAME_CHECK = 'banner-v4'
 const RECHECK_ONCE = new Set([
@@ -889,6 +899,9 @@ function printedSolutionWasChanged(q, fresh) {
   if (solutionIsHandWritten(q) || q?.adminApproved === true) return false
   const saved = String(q?.solution ?? '')
   const printed = String(fresh.solution ?? '')
+  // OCR chrome like `\item[]` normalizes to empty — not a real printed Sol. to put back
+  // onto an honest empty card (2023 P2 Chem Q1 / continuous Q35).
+  if (!normalizeSolutionCompareText(printed)) return false
   if (!saved.trim()) return true
   if (normalizeSolutionCompareText(saved) === normalizeSolutionCompareText(printed)) return false
   // Same Mathpix crops after heal (stem-span vs end-section layout) — keep as printed.
@@ -1257,6 +1270,9 @@ function cardDamageReason(q, fresh, passageLostFigure, solutionRules = true, ite
   if (stemMissingScanFigures(q, fresh)) return 'The scan prints a figure for this question that the card lost; it is put back'
   if (preferFreshStemFromScan(q, fresh)) return 'The scan prints this question more cleanly; the card is put back from the scan'
   if (optionsCutShortOfScan(q, fresh)) return 'An option is cut short; the scan prints more of it, which is put back'
+  if (orderFigureOptionsReadingOrder(q?.options)) {
+    return 'Option pictures are stacked by column; paper reading order (left→right, top→bottom) is put back'
+  }
   return (originalConfirmsWording(q) ? '' : scanLossReason(q)) || drawnReason(q)
 }
 
@@ -1477,6 +1493,8 @@ function withDamageRepaired(q, fresh, siblingPassage, items = [], ocr = '') {
   }
   const fuller = optionsCutShortOfScan(next, fresh)
   if (fuller) next = { ...next, options: fuller }
+  const readingOrder = orderFigureOptionsReadingOrder(next.options)
+  if (readingOrder) next = { ...next, options: readingOrder }
   for (const key of ['text', 'passageText']) {
     if (typeof next[key] !== 'string') continue
     let restored = withRestoredStemStart(next[key])
@@ -1812,6 +1830,13 @@ function withMathDrawRepaired(q) {
     if (!s.trim()) return s
     const gi = repairGreatestIntegerBracketsInMath(s)
     if (gi !== s) s = gi
+    // multirow[t]{(S)$fig$} smash before other heals (2023 P1 Chem Q16).
+    try {
+      const cleaned = cleanMathpixCardText(s)
+      if (cleaned && cleaned !== s && !mathDrawFailure(cleaned)) s = cleaned
+    } catch {
+      /* keep s */
+    }
     if (!mathDrawFailure(s) && visibleLatexSourceHits(s).length === 0) return s
     let next = s
     try {
@@ -1907,6 +1932,28 @@ function repairFailingCard(q, ocr) {
   if (isInstituteOcrCard(q)) return withInstituteBookletStemTidy(q)
   let next = { ...applyStoredOcrCardFixes(q, ocr) }
   next = fillMissingPyqMcqOptions(next, ocr)
+  // fillMissing already peels wide stacked plates; keep a second pass after OCR fixes
+  // when options are still "," / "and" debris (2023 P1 Chem Q3).
+  try {
+    const peeled = peelWideStackedOptionPanels(next.text, next.options, next.solution)
+    if (peeled?.options?.filter((o) => String(o ?? '').trim()).length >= 4) {
+      next = { ...next, text: peeled.text, options: peeled.options }
+      if (next.correctIndex != null || next.answerSource === 'from_paper') {
+        const nextQ = { ...next }
+        delete nextQ.correctIndex
+        if (nextQ.answerSource === 'from_paper') delete nextQ.answerSource
+        next = nextQ
+      }
+    }
+  } catch {
+    /* peel is optional */
+  }
+  try {
+    const paddedOpts = padShortWideOptionFigureCrops(next.options)
+    if (paddedOpts) next = { ...next, options: paddedOpts }
+  } catch {
+    /* pad is optional */
+  }
   next = enrichMatchListsFromOcr(next, ocr)
   const printed = Number(next.printedNumber ?? next.questionNumber ?? next.pyqSlot) || 0
   const withFig = restoreMissingFiguresFromSource(String(next.text ?? ''), ocr, printed, null)

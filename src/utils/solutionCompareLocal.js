@@ -7,10 +7,27 @@ import { prepareAndCheckSolution } from './solutionFill.js'
 import { updateUploadedQuestion, loadUploadedQuestions } from './questionBank.js'
 import { paperItemsFromMathpixOcr } from './mathpixQuestionSplit.js'
 import { notifyOfficialPyqCardChanged } from './officialPyqCardEdit.js'
+import { cleanInstituteSolutionBody } from './instituteSolutionsParse.js'
 import {
+  getOfficialPyqPendingOcrText,
   getOfficialPyqPendingPaper,
   updateOfficialPyqPendingPaper,
 } from './officialPyqPendingStore.js'
+
+/** Soft match: raw OCR or the same text after institute tidy (\\item[(p)] ↔ (p)). */
+function solutionTextsAgree(cardSol, referenceSol) {
+  const direct = compareSolutionTexts(cardSol, referenceSol)
+  if (direct.verdict === 'matches' || direct.verdict === 'missing') return direct
+  const cardClean = cardSol ? cleanInstituteSolutionBody(cardSol) || cardSol : ''
+  const refClean = referenceSol ? cleanInstituteSolutionBody(referenceSol) || referenceSol : ''
+  if (cardClean === cardSol && refClean === referenceSol) return direct
+  const tidy = compareSolutionTexts(cardClean, refClean)
+  if (tidy.verdict === 'matches') return tidy
+  // Card already tidied; OCR still has \\item chrome — compare tidy card to tidy OCR.
+  return compareSolutionTexts(cardSol, refClean).verdict === 'matches'
+    ? compareSolutionTexts(cardSol, refClean)
+    : direct
+}
 
 function squash(s) {
   return String(s ?? '')
@@ -68,7 +85,14 @@ function officialReferenceSolution(paper, index, card) {
   if (String(card?.solutionSource ?? '') === 'institute' && String(card?.solution ?? '').trim()) {
     return String(card.solution)
   }
-  const ocr = String(paper?.preparedText ?? paper?.extractedRaw ?? paper?.ocrText ?? '').trim()
+  // OCR often lives in the durable OCR store, not on paper.preparedText (empty after hydrate).
+  const ocr = String(
+    (paper?.id ? getOfficialPyqPendingOcrText(paper.id) : '') ||
+      paper?.preparedText ||
+      paper?.extractedRaw ||
+      paper?.ocrText ||
+      '',
+  ).trim()
   if (ocr.length < 40) return ''
   let items = []
   try {
@@ -77,7 +101,31 @@ function officialReferenceSolution(paper, index, card) {
     items = []
   }
   const fresh = items[index]
-  return String(fresh?.solution ?? '').trim()
+  let ref = String(fresh?.solution ?? '').trim()
+  if (!ref) {
+    // Index drift: match by stem words (Advanced reprints 1..N per subject — never
+    // pick another subject's same printedNumber as the reference).
+    const stemProbe = String(card?.text ?? card?.stem ?? '')
+      .replace(/\$+/g, ' ')
+      .replace(/\\[A-Za-z]+/g, ' ')
+      .replace(/\s+/g, ' ')
+      .trim()
+      .slice(0, 48)
+      .toLowerCase()
+    if (stemProbe.length >= 20) {
+      const hit = items.find((it) => {
+        const t = String(it?.text ?? '')
+          .replace(/\$+/g, ' ')
+          .replace(/\\[A-Za-z]+/g, ' ')
+          .replace(/\s+/g, ' ')
+          .trim()
+          .toLowerCase()
+        return t.includes(stemProbe.slice(0, 28)) || stemProbe.includes(t.slice(0, 28))
+      })
+      ref = String(hit?.solution ?? '').trim()
+    }
+  }
+  return ref
 }
 
 /**
@@ -110,7 +158,7 @@ export function compareOfficialPyqCardSolution(paperId, index) {
             ? 'Institute solution looks clear for students.'
             : `Institute solution still needs a look: ${(quality.errors || []).slice(0, 2).join('; ') || 'unclear text'}.`,
       }
-    : compareSolutionTexts(cardSol, reference)
+    : solutionTextsAgree(cardSol, reference)
   const solutionCompare = {
     verdict: result.verdict,
     detail: result.detail,

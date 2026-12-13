@@ -27,6 +27,7 @@ import { mcqLaterOptionsLookTruncated } from './mcqOptionCompleteness.js'
 import { parsedBulkToPyqItems } from './pyqImport.js'
 import { buildPyqPaperIds } from './pyqPaperDefaults.js'
 import { splitStemAndGarbledOptions } from './splitStemAndGarbledOptions.js'
+import { padShortWideOptionFigureCrops, peelWideStackedOptionPanels } from './peelFigureMcqOptions.js'
 import {
   flattenPaperQuestionMap,
   parsePyqPaperContent,
@@ -1680,6 +1681,22 @@ export function fillMissingPyqMcqOptions(q, sourceText = '') {
   let options = Array.isArray(q.options) ? q.options.map((o) => String(o ?? '')) : ['', '', '', '']
   while (options.length < 4) options.push('')
   options = options.slice(0, 4)
+
+  // Wide stacked option plates left in the stem while options are "," / "and" debris.
+  try {
+    const peeled = peelWideStackedOptionPanels(stem, options, q.solution)
+    if (peeled?.options?.filter((o) => String(o ?? '').trim()).length >= 4) {
+      stem = peeled.text
+      options = peeled.options.map((o) => String(o ?? ''))
+      while (options.length < 4) options.push('')
+      options = options.slice(0, 4)
+      const padded = padShortWideOptionFigureCrops(options)
+      if (padded) options = padded
+      return { ...q, text: stem, options }
+    }
+  } catch {
+    /* optional peel */
+  }
 
   const filled = () => options.filter((o) => String(o).trim()).length
   const hasDup = () => {

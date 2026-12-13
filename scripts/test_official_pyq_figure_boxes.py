@@ -44,4 +44,20 @@ no_label = snap_box_to_ink(ink, (0.15, 0.29, 0.65, 0.41), [label])
 check("option letter on the left is kept out", no_label is not None and no_label[0] > 150 / 800)
 check("blank box rejected", snap_box_to_ink(ink, (0.7, 0.7, 0.9, 0.9)) is None)
 
+# Option A–D: tall stack rejected; wide short Fischer row kept (mirrors crop_suggested_figures).
+from official_pyq_compare import (  # noqa: E402
+    _OPTION_CLUBBED_H,
+    _OPTION_PAGE_SLAB_H,
+    _OPTION_PAGE_SLAB_W,
+)
+
+
+def option_clubbed(w: float, h: float) -> bool:
+    return h >= _OPTION_CLUBBED_H or (w >= _OPTION_PAGE_SLAB_W and h >= _OPTION_PAGE_SLAB_H)
+
+
+check("wide short Fischer option row is not clubbed", not option_clubbed(0.75, 0.11))
+check("tall stacked A+B option box is clubbed", option_clubbed(0.75, 0.22))
+check("near-page option slab is clubbed", option_clubbed(0.95, 0.14))
+
 print("\nAll figure box tests passed")

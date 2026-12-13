@@ -122,9 +122,12 @@ function solutionMentionsFigure(solution) {
   }
   // "equivalent circuit diagram" / "free-body diagram" / "Venn diagram" as prose,
   // with no "shown/refer/see", is not a missing crop by itself (2022 P1 Q1/Q25).
+  // "For Figure -1 (Blue light)" labels the stem figure — not a missing Sol. crop (2023 P1 Q19).
   const stripped = s
     .replace(/\b(?:equivalent\s+)?(?:circuit|free[-\s]?body)\s+diagram\b/gi, ' ')
     .replace(/\b(?:phasor|vector|block|ray|venn)\s+diagram\b/gi, ' ')
+    .replace(/\bFor\s+Figure\s*-?\s*\d+\b/gi, ' ')
+    .replace(/\b(?:see\s+)?Figure\s*-?\s*\d+\b/gi, ' ')
   return /\b(?:figure|diagram|graph|shown below|as shown|see (?:the )?(?:fig|figure))\b/i.test(stripped)
 }
 

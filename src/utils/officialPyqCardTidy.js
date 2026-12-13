@@ -367,6 +367,8 @@ function cropWidthFraction(url) {
 /**
  * True when a crop looks like two structures clubbed together or a tall watermark slab
  * (FIITJEE hatch + two molecules in one Gemini box).
+ * Stem / numbered SMILES must stay tight — wide short A–D Fischer rows are NOT clubbed
+ * for options (use originalOptionCropLooksClubbed).
  * @param {string} url
  */
 export function originalCropLooksClubbedOrWatermarkSlab(url) {
@@ -375,6 +377,21 @@ export function originalCropLooksClubbedOrWatermarkSlab(url) {
   if (w >= 0.34) return true
   if (h >= 0.16) return true
   if (w > 0 && h > 0 && w / h >= 2.4) return true
+  return false
+}
+
+/**
+ * Option A–D page crops: wide short rows (Fischer / multi-structure Q54/Q78) are valid.
+ * Only tall stacks (two options in one box) or near-page slabs count as clubbed.
+ * @param {string} url
+ */
+export function originalOptionCropLooksClubbed(url) {
+  const h = cropHeightFraction(url)
+  const w = cropWidthFraction(url)
+  if (!(h > 0) && !(w > 0)) return false
+  // Two option rows glued vertically, or a watermark slab that ate the page.
+  if (h >= 0.16) return true
+  if (w >= 0.92 && h >= 0.12) return true
   return false
 }
 

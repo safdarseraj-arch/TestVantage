@@ -1125,6 +1125,19 @@ export function wrapBareLatexRuns(text) {
         i = smashed.end
         continue
       }
+      // Unclosed $$ with a single-$ line closer (`$$=3 \sqrt… .$`) — treat as one
+      // display. Otherwise the next pass wraps `\sqrt` as `$\sqrt$` inside the open
+      // display and leaves `$$=3 $\sqrt…$ .$$$` (2023 P2 Math Q3 sum line).
+      const lineEnd = t.indexOf('\n', i + 2)
+      const sliceEnd = lineEnd === -1 ? t.length : lineEnd
+      const lineBody = t.slice(i + 2, sliceEnd)
+      const singleClose = lineBody.search(/\$(?!\$)\s*$/)
+      if (singleClose !== -1) {
+        const closeAt = i + 2 + singleClose
+        out += `$$${t.slice(i + 2, closeAt)}$$`
+        i = closeAt + 1
+        continue
+      }
       // Unclosed $$ — keep the opener. Do not nibble it as an empty $...$ pair.
       out += '$$'
       i += 2

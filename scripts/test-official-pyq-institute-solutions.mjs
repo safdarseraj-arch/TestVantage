@@ -64,6 +64,7 @@ const {
   shouldPreferInstituteRebuildOverPaperSplit,
 } = await import('../src/utils/officialPyqInstituteSolutions.js')
 const { officialPyqQuestionsHaveCrossSubjectReprints } = await import('../src/utils/pyqGeminiExtract.js')
+const { mathDrawFailure } = await import('../src/utils/mathDrawCheck.js')
 const { addOfficialPyqPendingPaper, clearOfficialPyqPendingPapers, getOfficialPyqPendingPaper, updateOfficialPyqPendingPaper } =
   await import('../src/utils/officialPyqPendingStore.js')
 const { publishOfficialPyqPaper, pendingQuestionToPyqItem } = await import('../src/utils/officialPyqApproval.js')
@@ -1198,6 +1199,50 @@ await test('S1 Q37 truncated $$…MeV and Q66 $$\\xrightarrow…$ heal for displ
   assert.ok(h66.includes('$$\\xrightarrow{\\text { Hydrolysis }}$$'), h66)
 })
 
+await test('2023 P2 Math Q3 sum line $$=3 $\\sqrt…$ .$$$ heals; wrap does not re-nest', async () => {
+  const { wrapBareLatexRuns } = await import('../src/utils/wrapBareLatexRuns.js')
+  const { latexExtractionIncomplete } = await import('../src/utils/healTruncatedLatex.js')
+  const { visibleLatexSourceHits } = await import('../src/utils/visibleLatexSource.js')
+  const heal = (s) =>
+    healInstituteSolutionMath(wrapBareLatexRuns(healInstituteSolutionMath(cleanInstituteSolutionBody(s) || s)))
+  const mangled =
+    'Therefore sum of all the solutions\n$$=3 $\\sqrt{3}-6+\\sqrt{3}=4 \\sqrt{3}-6$ .$$$'
+  const h = heal(mangled)
+  assert.match(h, /\$\$=3 \\sqrt\{3\}-6\+\\sqrt\{3\}=4 \\sqrt\{3\}-6 \.\$\$/)
+  assert.doesNotMatch(h, /\$\$=3 \$\\sqrt/)
+  assert.doesNotMatch(h, /\.\$\$\$/)
+  assert.equal(latexExtractionIncomplete(h), false)
+  assert.deepEqual(visibleLatexSourceHits(h), [])
+  // Single-$ closer must not become a nested `$\\sqrt` wrap inside the display.
+  const singleClose = '$$=3 \\sqrt{3}-6+\\sqrt{3}=4 \\sqrt{3}-6 .$'
+  const wrapped = wrapBareLatexRuns(singleClose)
+  assert.doesNotMatch(wrapped, /\$\$=3 \$\\sqrt/)
+  assert.match(wrapped, /\$\$=3 \\sqrt\{3\}-6\+\\sqrt\{3\}=4 \\sqrt\{3\}-6 \.\$\$/)
+})
+
+await test('2023 P2 Math Q6 piecewise \\right.$\\mathrm and trailing $$$ heal', async () => {
+  const { wrapBareLatexRuns } = await import('../src/utils/wrapBareLatexRuns.js')
+  const { latexExtractionIncomplete } = await import('../src/utils/healTruncatedLatex.js')
+  const { shownStemLooksIncomplete, sanitizeStemForDisplay } = await import(
+    '../src/utils/sanitizeStemForDisplay.js'
+  )
+  const heal = (s) =>
+    healInstituteSolutionMath(wrapBareLatexRuns(healInstituteSolutionMath(s)))
+  const mangled =
+    '$$f^{\\prime}(x)=\\left\\{\\begin{array}{ccc}\n' +
+    '0 & ; & 0<x<\\frac{1}{4} \\\\\n' +
+    '4\\left(x-\\frac{1}{4}\\right)^{2} & ; & \\frac{1}{4} \\leq x<1\n' +
+    '\\end{array}\\right.$\\mathrm{f}^{\\prime}\\left(\\frac{1^{-}}{4}\\right)=0$ so ok\n' +
+    '$\\mathrm{f}_{\\text{min}}=-\\frac{1}{432}$. So, (D) option is wrong$$$'
+  assert.equal(latexExtractionIncomplete(mangled), true)
+  const h = heal(mangled)
+  assert.match(h, /\\end\{array\}\\right\.\$\$\s*\n\s*\$\\mathrm\{f\}\^/)
+  assert.doesNotMatch(h, /\\right\.\$\\mathrm/)
+  assert.doesNotMatch(h, /wrong\$\$\$/)
+  assert.equal(latexExtractionIncomplete(h), false)
+  assert.equal(shownStemLooksIncomplete(sanitizeStemForDisplay(h)), false)
+})
+
 await test('fake 51 with cross-subject reprints prefers institute rebuild', () => {
   const stem =
     'Let $S$ be the set of all real numbers $x$ such that the function $f(x)=\\sin^{-1}(\\sin x)$ is differentiable at $x$. Which of the following is true?'
@@ -1237,6 +1282,70 @@ await test('maybeRebuild fixes mistaken FIITJEE booklet paper upload even at 51 
     (saved?.questions || []).filter((q) => String(q?.solutionSource ?? '') === 'institute').length >= 10,
   )
   assert.equal(officialPyqQuestionsHaveCrossSubjectReprints(saved?.questions || []), false)
+})
+
+await test('2023 P1 smash heals: $$…$=…$, Delta_z after aligned, orbital hline boxes', () => {
+  const equalsSmash = [
+    '$$\\frac{281(7+6 i \\sin \\theta)}{7-3 i \\cos \\theta} \\times \\frac{7+3 i \\cos \\theta}{7+3 i \\cos \\theta}$=\\frac{281(49-9 \\sin 2 \\theta)}{49+9 \\cos ^{2} \\theta}$',
+    'for it to be real',
+    '$$\\begin{aligned}',
+    '& 2 \\sin \\theta+\\cos \\theta=0 \\\\',
+    '& \\Rightarrow n=281',
+    '\\end{aligned}$$',
+  ].join('\n')
+  const hEq = healInstituteSolutionMath(equalsSmash)
+  assert.match(hEq, /\$\$\\frac\{281[\s\S]*?\$\$\n\$\$=\\frac\{281/)
+  assert.equal(mathDrawFailure(hEq), '')
+
+  const delta = [
+    '$$\\begin{aligned}',
+    '& \\Delta_{\\mathrm{y}}=1 \\\\',
+    '\\end{aligned}$$\\Delta_{\\mathrm{z}}=$$\\left|\\begin{array}{ccc}',
+    '1 & 2 & 7 \\\\',
+    '1 & 0 & 11 \\\\',
+    '2 & -3 & \\gamma',
+    '\\end{array}\\right|$$=-2 \\gamma+56$$',
+  ].join('\n')
+  const hDelta = healInstituteSolutionMath(delta)
+  assert.match(hDelta, /\$\$\\Delta_\{\\mathrm\{z\}\}=\\left\|/)
+  assert.doesNotMatch(hDelta, /\\Delta_\{\\mathrm\{z\}\}=\$\$/)
+  assert.equal(mathDrawFailure(hDelta), '')
+
+  const orbital = [
+    ')',
+    '$$\\begin{aligned}',
+    '& \\mathrm{P} \\\\',
+    '& \\begin{array}{|l|}',
+    '\\hline 1 \\\\',
+    '\\hline',
+    '\\end{array} \\\\',
+    '& \\hline',
+    '\\end{aligned} \\begin{array}{|l|}',
+    '\\hline 4 \\\\',
+    '\\hline',
+    '\\end{array}$$',
+    '$\\mathrm{NH}_{3} \\rightarrow$ strong',
+    '$$\\begin{aligned}',
+    '& \\mathrm{R} \\rightarrow 4 \\\\',
+    '& \\mathrm{Fe}^{+3}=3 \\mathrm{~d}^{5}',
+    '\\end{aligned}$$\\text { S → } 1$$',
+  ].join('\n')
+  const hOrb = healInstituteSolutionMath(orbital)
+  assert.doesNotMatch(hOrb, /&\s*\\hline/)
+  assert.match(hOrb, /S → 1/)
+  assert.equal(mathDrawFailure(hOrb), '')
+
+  // 2023 P1 Q33: keep (p) when tidying \\item[(p)] → 3, (q) → 1…
+  const mapItem = cleanInstituteSolutionBody(
+    '$$\\begin{aligned}\n& P=18 \\mathrm{~W}\n\\end{aligned}$$\n\n\\item[(p)] → 3, (q) → 1, (r) → 4, (s) → 2',
+  )
+  assert.match(mapItem, /\(p\)\s*→\s*3/)
+  assert.match(mapItem, /\(q\)\s*→\s*1/)
+  assert.doesNotMatch(mapItem, /\\item/)
+  const mapBare = cleanInstituteSolutionBody(
+    '$$\\begin{aligned}\n& P=18 \\mathrm{~W}\n\\end{aligned}$$\n\n → 3, (q) → 1, (r) → 4, (s) → 2',
+  )
+  assert.match(mapBare, /\(p\)\s*→\s*3,\s*\(q\)\s*→\s*1/)
 })
 
 resetAll()

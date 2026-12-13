@@ -16,6 +16,7 @@
 import { findFirstOptionsBlockStart } from './mcqOptionMarkers.js'
 import { isMatrixGridCard, keepMatrixGridCards } from './matrixGridPyq.js'
 import { restoreLabelledFigureOptions } from './labelledFigureOptions.js'
+import { orderFigureOptionsReadingOrder } from './peelFigureMcqOptions.js'
 import { extractLatexItemizeMcq, extractLatexTabularMcq } from './mathpixQuestionSplit.js'
 import { stripHindiOcr } from './stripHindiOcr.js'
 import { hasOriginalPageCrop, isOriginalCropUrl, restoreMissingOptionGridGraphs } from './mathpixMedia.js'
@@ -2068,6 +2069,55 @@ export function restoreMissingFiguresFromSource(stem, source, printedNumber, map
   return text
 }
 
+/**
+ * "Consider the following reaction scheme…" with only the lead sentence kept —
+ * pull the printed Styrene / P→Q / R→S scheme from OCR (never invent reagents).
+ * 2023 P1 Q37: Auto-fix / Compare saw a missing scheme while OCR already had $$…$$.
+ * @param {unknown} stem
+ * @param {unknown} source
+ */
+export function restoreReactionSchemeBodyFromSource(stem, source) {
+  const text = String(stem ?? '').trim()
+  const src = String(source ?? '')
+  if (!text || src.length < 80) return text
+  if (!/following reaction scheme|consider the following reaction\b/i.test(text)) return text
+  // Already has the scheme arrows / styrene body.
+  if (/\\xrightarrow\b/.test(text) && /Styrene|\\mathrm\{B\}_\{2\}|\\mathbf\{P\}/i.test(text)) {
+    return text
+  }
+  const probes = [
+    text.replace(/\$+/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 64),
+    'Consider the following reaction scheme',
+    'following reaction scheme and choose the correct option',
+  ]
+  for (const probe of probes) {
+    const needle = String(probe || '').replace(/\s+/g, ' ').trim()
+    if (needle.length < 20) continue
+    const at = src.toLowerCase().indexOf(needle.toLowerCase())
+    if (at < 0) continue
+    let win = src.slice(at, at + 1600)
+    const cutters = [
+      win.search(/<smiles>/i),
+      win.search(/\n\s*Sol\.?\b/i),
+      win.search(/\n\s*(?:\\section\*?\{)?SECTION\b/i),
+      win.search(/\n\s*(?:\\item\s*\[\s*Q\.?\s*\]|Q\.\s*\d+)/i),
+      win.search(/\n\s*\(\s*A\s*\)\s/),
+    ].filter((n) => n > 40)
+    if (cutters.length) win = win.slice(0, Math.min(...cutters))
+    if (!/\\xrightarrow\b/.test(win)) continue
+    let body = win
+      .replace(/\\begin\{itemize\}/gi, '\n')
+      .replace(/\\end\{itemize\}/gi, '\n')
+      .replace(/\\item\s*\[\s*\(\s*(iii|ii|i|iv)\s*\)\s*\]\s*/gi, '($1) ')
+      .replace(/\n{3,}/g, '\n\n')
+      .trim()
+    if (body.length < text.length + 40) continue
+    if (!/\\xrightarrow\b/.test(body)) continue
+    return body
+  }
+  return text
+}
+
 /** Copy List-II SMILES rows from THIS question’s OCR only — never a later chemistry item. */
 function restoreListTwoSmilesFromSource(stem, source) {
   const text = String(stem ?? '').trim()
@@ -2814,6 +2864,10 @@ export function healUploadQuestionCard(q, source, map) {
   if (!q || typeof q !== 'object' || q.placeholder === true || isMatrixGridCard(q)) return q
   q = restoreLabelledFigureOptions(q, source)
   {
+    const readingOrder = orderFigureOptionsReadingOrder(q.options)
+    if (readingOrder) q = { ...q, options: readingOrder }
+  }
+  {
     const withoutOpts = stemWithoutOptionPanelFigures(q)
     if (withoutOpts) q = { ...q, text: withoutOpts }
   }
@@ -2865,6 +2919,7 @@ export function healUploadQuestionCard(q, source, map) {
     text = restoreMissingListIIFromSource(text, q.options, src)
   }
   text = restoreMissingFiguresFromSource(text, src, printedN, map)
+  text = restoreReactionSchemeBodyFromSource(text, src)
   {
     const withoutOpts = stemWithoutOptionPanelFigures({ ...q, text, options: q.options })
     if (withoutOpts) text = withoutOpts
@@ -2962,7 +3017,8 @@ function copyStemFigureOntoSolution(solution, stem) {
   if (
     !/\bFrom the graph\b/i.test(sol) &&
     !/\bas shown in the (?:figure|graph|diagram)\b/i.test(sol) &&
-    !/\bsee (?:the )?(?:fig\.?|figure|graph)\b/i.test(sol)
+    !/\bsee (?:the )?(?:fig\.?|figure|graph)\b/i.test(sol) &&
+    !/\bFor\s+Figure\s*-?\s*\d+\b/i.test(sol)
   ) {
     return sol
   }
@@ -2974,6 +3030,9 @@ function copyStemFigureOntoSolution(solution, stem) {
   const fig = figs[0]
   if (/\bFrom the graph\b/i.test(sol)) {
     return sol.replace(/\bFrom the graph\b/i, (m) => `${m}\n${fig}`).replace(/\n{3,}/g, '\n\n').trim()
+  }
+  if (/\bFor\s+Figure\s*-?\s*\d+\b/i.test(sol)) {
+    return sol.replace(/\bFor\s+Figure\s*-?\s*\d+\b/i, (m) => `${m}\n${fig}`).replace(/\n{3,}/g, '\n\n').trim()
   }
   return `${sol.trim()}\n\n${fig}`.trim()
 }

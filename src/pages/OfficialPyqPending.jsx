@@ -374,7 +374,19 @@ export default function OfficialPyqPending({ kind = 'official', embedded = false
       paperOrId && typeof paperOrId === 'object' ? officialPyqPaperToSummary(paperOrId) : null
     const id = summary ? paperRowKey(summary) : String(paperOrId ?? '').trim()
     if (!id) return
+    // Always refresh the row from the list/store — Approve updates storage, and a
+    // stale openedPaper would keep showing Pending controls on the Approved tab.
+    const opened =
+      summary ||
+      lookupSavedPaperSummary(id) || {
+        id,
+        paperLabel: 'Paper',
+        status: 'pending_review',
+        exam: 'jee-advanced',
+        questionCount: 0,
+      }
     if (id === selectedId) {
+      setOpenedPaper(opened)
       setPreviewOpen((open) => !open)
       return
     }
@@ -383,14 +395,6 @@ export default function OfficialPyqPending({ kind = 'official', embedded = false
     setHealPdfBusy(false)
     setProgressPct(0)
     setProgressLabel('')
-    const opened =
-      summary || {
-        id,
-        paperLabel: 'Paper',
-        status: 'pending_review',
-        exam: 'jee-advanced',
-        questionCount: 0,
-      }
     setOpenedPaper(opened)
     const fresh = getOfficialPyqPendingPaper(id) || (paperOrId && typeof paperOrId === 'object' ? paperOrId : null)
     if (fresh?.exam === 'jee-main') {
@@ -1272,6 +1276,15 @@ export default function OfficialPyqPending({ kind = 'official', embedded = false
         })
         return
       }
+      // Storage is already Approved — refresh the open row so Hybrid AI / Publish show
+      // instead of leaving the Pending “Reviewed — Approve” controls stuck on screen.
+      const next =
+        getOfficialPyqPendingPaper(selected.id) ||
+        result.paper ||
+        { ...selected, status: 'approved' }
+      writeOfficialPyqUi({ filter: 'approved', openId: selected.id })
+      setOpenedPaper(officialPyqPaperToSummary(next))
+      setPreviewOpen(true)
       setMessage(
         `Approved ${result.questionCount} question(s). Students do not see them yet. Next: fill tags, answers, and solutions (by hand or with Hybrid AI), then press Publish.`,
       )

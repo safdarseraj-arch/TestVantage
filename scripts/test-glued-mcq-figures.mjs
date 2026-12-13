@@ -799,6 +799,45 @@ assert.match(
   assert.equal(trimOptionLetterFromOriginalCropUrl(tight), tight, 'tight structure crops stay put')
   const markup = `\\includegraphics{${wide}}`
   assert.match(trimOptionLetterFromOriginalCropMarkup(markup), /x0=0\.0950/)
+  // Fischer A–D rows often start mid letter-column (~0.12–0.18) with (A) still inside.
+  const fischer =
+    '/api/official-pyq/original/crops/demo-p15.png?page=15&x0=0.1750&y0=0.4650&x1=0.9200&y1=0.5720&wash=9'
+  const fischerTrim = trimOptionLetterFromOriginalCropUrl(fischer)
+  assert.match(fischerTrim, /x0=0\.2250/, 'Fischer option crop skips printed (A)')
+  assert.notEqual(fischerTrim, fischer)
+}
+
+// Wide short Fischer A–D rows must stay as page crops — not swapped back to SMILES.
+{
+  const { originalOptionCropLooksClubbed, originalCropLooksClubbedOrWatermarkSlab } = await import(
+    '../src/utils/officialPyqCardTidy.js',
+  )
+  const fischerUrl =
+    '/api/official-pyq/original/crops/q54-a.png?page=15&x0=0.2250&y0=0.4550&x1=0.9200&y1=0.5800'
+  assert.equal(originalOptionCropLooksClubbed(fischerUrl), false, 'Fischer option row is not clubbed')
+  assert.equal(
+    originalCropLooksClubbedOrWatermarkSlab(fischerUrl),
+    true,
+    'stem rule still treats wide rows as clubbed',
+  )
+  const kept = preferOcrSmilesOverBadOptionCrops(
+    {
+      text: 'Which of the following are correct Fischer projections?',
+      options: [
+        `\\includegraphics{${fischerUrl}}`,
+        '\\includegraphics{/api/official-pyq/original/crops/q54-b.png?page=15&x0=0.2250&y0=0.5750&x1=0.9200&y1=0.7000}',
+        '\\includegraphics{/api/official-pyq/original/crops/q54-c.png?page=15&x0=0.2250&y0=0.6950&x1=0.9200&y1=0.8100}',
+        '\\includegraphics{/api/official-pyq/original/crops/q54-d.png?page=15&x0=0.2250&y0=0.8050&x1=0.9200&y1=0.9200}',
+      ],
+      printedNumber: 54,
+    },
+    '54. Which\n(A)\n<smiles>OCC(O)C(O)C(O)C=O</smiles>\n(B)\n<smiles>OCC(O)C(O)C(O)CO</smiles>\n(C)\n<smiles>O=CC(O)C(O)C(O)CO</smiles>\n(D)\n<smiles>OCC(=O)C(O)C(O)CO</smiles>',
+  )
+  assert.equal(
+    kept.options.filter((o) => /original\/crops\/q54/i.test(String(o))).length,
+    4,
+    'good Fischer option crops are kept over OCR SMILES',
+  )
 }
 
 console.log('test-glued-mcq-figures: ok')

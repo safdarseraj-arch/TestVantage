@@ -457,8 +457,18 @@ export function cleanInstituteSolutionBody(text) {
   // `$\\end{itemize}$` / `$\\item[…]$` — drop the whole dollar wrap so we do not leave `$$`.
   s = s.replace(/\$\s*\\item\s*\[[^\]]*\]\s*\$/g, '')
   s = s.replace(/\$\s*\\(?:begin|end)\{(?:itemize|enumerate)\}\s*\$/g, '')
+  // Keep Match-list labels in Sol. (`\\item[(p)] → 3` / `\\item[(P)]`). Stripping the
+  // whole marker left a bare `→ 3, (q) → 1…` (2023 P1 Q33) that Compare this solution
+  // then marked as differs.
+  s = s.replace(/\\item\s*\[\s*\(\s*([p-sP-S])\s*\)\s*\]/g, '\n($1)')
+  s = s.replace(/\\item\s*\[\s*\(?\s*([PQRST1-5A-D])\s*[.:]?\s*\)?\s*\]/gi, '\n($1)')
   s = s.replace(/(?:^|\n)[ \t]*\\item\s*\[[^\]]*\][ \t]*/g, '\n')
   s = s.replace(/\\(?:begin|end)\{(?:itemize|enumerate)\}/g, '')
+  // Already-stripped mapping line: restore the leading (p) when (q)(r)(s) follow.
+  s = s.replace(
+    /(?:^|\n)\s*→\s*(\d+)\s*,\s*\(\s*q\s*\)\s*→\s*(\d+)\s*,\s*\(\s*r\s*\)\s*→\s*(\d+)\s*,\s*\(\s*s\s*\)\s*→\s*(\d+)\s*$/im,
+    '\n(p) → $1, (q) → $2, (r) → $3, (s) → $4',
+  )
   // Keep $$ around aligned — stripping them leaves raw \\mathrm as “code” on screen.
   s = healInstituteSolutionMath(s)
   // Drop a trailing leftover opener `$$` only when the $$ count is odd. An even count
@@ -484,6 +494,16 @@ export function healInstituteSolutionMath(text) {
   // `$$6 $\\mathrm…$` / `$$3=$\\mathrm…$` — digit then a stray `$` before a command (Q72/Q73).
   s = s.replace(/\$\$(\d+)\s+\$\\/g, (_, n) => `$$${n}\\`)
   s = s.replace(/\$\$(\d+)=\$\\/g, (_, n) => `$$${n}\\`)
+  // `$$=3 $\\sqrt{3}…$ .$$$` — wrapBareLatexRuns nested `$` inside a sum-line display
+  // after a single-`$` closer (2023 P2 Math Q3). Collapse back to one $$…$$.
+  s = s.replace(
+    /\$\$=(\d+)\s+\$([^$\n]+?)\$\s*\.\$\$\$+/g,
+    (_, n, body) => `$$=${n} ${body} .$$`,
+  )
+  s = s.replace(/\$\$=(\d+)\s+\$\\/g, (_, n) => `$$=${n}\\`)
+  // Leftover `$ .$$$` / `.$$$` after a nested wrap inside an open display.
+  s = s.replace(/\$\s*\.\$\$\$+/g, '.$$')
+  s = s.replace(/\.\${3,}/g, '.$$')
   // FIITJEE empty-dollar holes where a figure was: ` $ $ $ $ $$…` → one display open.
   // Require a leading space/start so a real closing `$` of inline math is not eaten.
   s = s.replace(/(\s|^)(?:\$[ \t]+){2,}\$\$/g, '$1$$')
@@ -558,11 +578,47 @@ export function healInstituteSolutionMath(text) {
   // `Var. $=$\\frac…$` / bad heal `Var. $= $\\frac…` — empty dollars left `\frac` raw (S2 Q3).
   s = s.replace(/\$=\$\\/g, '$=\\')
   s = s.replace(/\$=\s+\$\\/g, '$=\\')
+  // `$$\frac{…}$=\frac{…}$` — display closed with one `$` then `=` continues as fake inline
+  // (2023 P1 Math Q11 institute Sol.). Restore two displays like the OCR itemize split.
+  s = s.replace(/\$\$([^$]*?)\$=([^$\n]*?)\$/g, (_, a, b) => `$$${a}$$\n$$=${b}$$`)
+  // `\end{aligned}$$\Delta_{\mathrm{z}}=$$\left|…\right|$$=expr$$` — determinant after
+  // aligned lost its opening $$ (2023 P1 Math Q14). Nested `\mathrm{z}` needs brace-safe sub.
+  s = s.replace(
+    /(\\end\{aligned\}\$\$)(\\Delta_\{(?:[^{}]|\{[^}]*\})+\})=\$\$(\\left\|[\s\S]*?\\right\|)\$\$=([^$\n]+)\$\$/g,
+    (_, end, delta, det, expr) => `${end}\n$$${delta}=${det}=${expr}$$`,
+  )
+  // Drop smashed orbital-box `aligned` blocks (2023 P1 Chem Q15): `\hline` as its own
+  // aligned row, or an array glued after `\end{aligned}` inside the same $$…$$.
+  // Keep ordinary matrices that only use `\hline` inside a nested array.
+  s = s.replace(/\$\$[\s\S]*?\$\$/g, (block) => {
+    if (!/\\begin\{aligned\}/.test(block)) return block
+    if (/&\s*\\hline\b/.test(block) || /\\end\{aligned\}\s*\\begin\{array\}/.test(block)) return ''
+    return block
+  })
+  // `\end{aligned}$$\text { S → } 1$$` — prose key glued to the display closer
+  // (digits may sit outside `\text{…}`).
+  s = s.replace(
+    /(\\end\{aligned\})\$\$\\text\s*\{([^}]*)\}\s*([^$\n]*)\$\$/g,
+    (_, end, body, tail) => `${end}$$\n${String(body).trim()}${tail ? ` ${String(tail).trim()}` : ''}`.trimEnd(),
+  )
+  s = s.replace(/\$\$\\text\s*\{([^}]*)\}\s*([^$\n]*)\$\$/g, (_, body, tail) =>
+    `${String(body).trim()}${tail ? ` ${String(tail).trim()}` : ''}`.trim(),
+  )
+  // Leading `)` left when itemize chrome was stripped before a smashed Sol. block.
+  s = s.replace(/^\)\s*/, '')
   // `$$y_1=…$\n$$\\begin` / `$$…=14$` — display opened then closed with a single `$` (S2 Q3/Q51).
   s = s.replace(/\$\$([^$\n]{1,240}?)\$\s*(?=\$\$)/g, (_, inner) => `$$${inner}$$\n`)
   s = s.replace(/\$\$([^$\n]{1,240}?)\$\s*$/gm, (_, inner) => `$$${inner}$$`)
   // `Proteins $$\xrightarrow{…}$ Peptides` — display opened then closed with one `$` (S1 Q66).
   s = s.replace(/\$\$(\\xrightarrow\{[^}]*\}[^$\n]{0,80}?)\$(?!\$)/g, (_, inner) => `$$${inner}$$`)
+  // `$$\left\{\begin{array}…\end{array}\right.$\\mathrm` — piecewise display closed with
+  // one `$` then bare `\mathrm` (2023 P2 Math Q6). Close `$$`, reopen inline `$`.
+  s = s.replace(
+    /(\\end\{array\}\s*\\right\.)\$(?!\$)(?=\\(?:mathrm|mathbf)|f\^)/g,
+    (_, end) => `${end}$$\n$`,
+  )
+  // Trailing prose leftover `wrong$$$` / `…$$$` after a finished inline close (Q6).
+  s = s.replace(/([A-Za-z.])\${2,}\s*$/g, '$1')
   // Open `$$…MeV` / `$$…` at EOF with no closer (S1 Q37 truncated institute Sol.).
   // Do not pair a bare leftover opener `…$$` at EOF — cleanInstituteSolutionBody strips those.
   if (

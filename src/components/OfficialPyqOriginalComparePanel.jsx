@@ -1,8 +1,8 @@
 /**
  * "Compare with original paper" for one PENDING Official PYQ paper.
- * Sends ONLY the questions the local check flagged (red banner), one at a
- * time (gemini-3.7-flash on the FastAPI side). Results go onto each card.
- * Never rewrites questions and never publishes.
+ * Prefer flagged (red banner) cards; when none are flagged, offers a whole-paper
+ * Gemini pass (gemini-3.7-flash). Results go onto each card. Never rewrites
+ * questions and never publishes.
  */
 
 import { useCallback, useEffect, useRef, useState } from 'react'
@@ -169,21 +169,37 @@ export default function OfficialPyqOriginalComparePanel({ paperId, flaggedGoTo =
       setError(ORIGINAL_MISSING_MESSAGE)
       return
     }
-    if (!flagged.length) {
-      setSummary('No flagged questions — nothing was sent to Gemini. Use "Compare this question" on a card for a one-off check.')
-      return
-    }
     if (!status?.gemini_key) {
       setError(GEMINI_KEY_MISSING_MESSAGE)
       return
     }
-    if (
-      typeof window !== 'undefined' &&
-      !window.confirm(
-        `Compare ${flaggedLabel} (Q ${flagged.slice(0, 24).join(', ')}) with the original paper? This sends one Gemini request per flagged question (gemini-3.7-flash). Unflagged questions are not sent. Questions are not changed.`,
-      )
-    ) {
-      return
+    const live = getOfficialPyqPendingPaper(paperId)
+    const filledCount = Array.isArray(live?.questions)
+      ? live.questions.filter((q) => q && !q.placeholder).length
+      : 0
+    /** @type {'flagged'|'all'} */
+    let scope = 'flagged'
+    if (flagged.length) {
+      if (
+        typeof window !== 'undefined' &&
+        !window.confirm(
+          `Compare ${flaggedLabel} (Q ${flagged.slice(0, 24).join(', ')}) with the original paper? This sends one Gemini request per flagged question (gemini-3.7-flash). Unflagged questions are not sent. Questions are not changed.`,
+        )
+      ) {
+        return
+      }
+    } else {
+      // No red-banner flags: offer a full-paper pass so leftovers still get a page check.
+      if (
+        typeof window !== 'undefined' &&
+        !window.confirm(
+          `No flagged questions. Compare all ${filledCount || 'filled'} question(s) with the original PDF? This sends one Gemini request per question (gemini-3.7-flash). Questions are not changed — open a card to accept a suggestion.`,
+        )
+      ) {
+        setSummary('Compare cancelled. Use "Compare this question" on a card for a one-off check.')
+        return
+      }
+      scope = 'all'
     }
     const ctl = new AbortController()
     abortRef.current = ctl
@@ -192,6 +208,7 @@ export default function OfficialPyqOriginalComparePanel({ paperId, flaggedGoTo =
       const out = await compareWholeOfficialPyqPaper(paperId, {
         signal: ctl.signal,
         onProgress: (_done, _total, label) => setProgress(label),
+        scope,
       })
       onChanged?.()
       if (!out.ok) {
@@ -199,8 +216,9 @@ export default function OfficialPyqOriginalComparePanel({ paperId, flaggedGoTo =
         return
       }
       const t = out.tally
+      const kind = scope === 'all' ? 'question(s)' : 'flagged question(s)'
       setSummary(
-        `Compared ${t.matches + t.differs + t.error} flagged question(s): ${t.matches} match, ${t.differs} differ` +
+        `Compared ${t.matches + t.differs + t.error} ${kind}: ${t.matches} match, ${t.differs} differ` +
           (out.differsGoTo?.length ? ` (Go to Q ${out.differsGoTo.join(', ')})` : '') +
           `, ${t.error} could not compare` +
           (out.failedGoTo?.length ? ` (Q ${out.failedGoTo.join(', ')})` : '') +

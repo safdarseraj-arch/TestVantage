@@ -559,6 +559,7 @@ function* officialPyqApproveStages(paperId) {
     errors: [],
     questionCount: Array.isArray(saved.questions) ? saved.questions.length : 0,
     paperId,
+    paper: saved,
   }
 }
 

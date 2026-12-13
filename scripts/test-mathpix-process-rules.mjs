@@ -14,7 +14,7 @@ import {
 } from '../src/utils/mathpixCleanPipeline.js'
 import { expectedPyqTargetFromOcrLite } from '../src/utils/pyqOcrCountLite.js'
 import { paperItemsFromMathpixOcr, splitGluedPaperItemText, extractLatexTabularMcq, recoverOptionsFromStem } from '../src/utils/mathpixQuestionSplit.js'
-import { sanitizeStemForDisplay } from '../src/utils/sanitizeStemForDisplay.js'
+import { sanitizeStemForDisplay, stemLooksIncompleteOnDisplay } from '../src/utils/sanitizeStemForDisplay.js'
 import { latexExtractionIncomplete, linearizeChemReactionAligned } from '../src/utils/healTruncatedLatex.js'
 import { stripLeakedOptionsFromStem } from '../src/utils/stripLeakedOptionsFromStem.js'
 import { stripTrailingOptionMarkerFromStem } from '../src/utils/optionStemLeak.js'
@@ -23,6 +23,7 @@ import { prepareTextForMathTextDisplay, commandLeftOutsideMathSegments } from '.
 import { extractLatexItemizeMcq } from '../src/utils/mathpixQuestionSplit.js'
 import { visibleLatexSourceHits } from '../src/utils/visibleLatexSource.js'
 import { renderSideBySideSheetConfigs, unwrapReactionStepTables } from '../src/utils/latexTabularDisplay.js'
+import { restoreReactionSchemeBodyFromSource } from '../src/utils/extendTruncatedStem.js'
 import { restoreMissingOptionGridGraphs } from '../src/utils/mathpixMedia.js'
 import {
   officialPyqCardAllowsPassage,
@@ -1127,7 +1128,6 @@ assert.match(greekShown, /\$\\alpha\$/, 'alpha renders as inline math')
 assert.match(greekShown, /\$\\beta\$/, 'beta renders as inline math')
 assert.match(greekShown, /\$\\sigma\^\{2\}\$/, 'sigma squared renders as inline math')
 assert.doesNotMatch(greekShown, /\$\$\\alpha\$\$/, 'alpha is not left as raw doubled dollars')
-const { stemLooksIncompleteOnDisplay } = await import('../src/utils/sanitizeStemForDisplay.js')
 const { officialPyqContentReviewMessages, reviewMarkSpans } = await import('../src/utils/officialPyqReviewFlags.js')
 assert.equal(stemLooksIncompleteOnDisplay(greekSentence), false, 'a symbol in $$ is not a cut-off fraction')
 assert.deepEqual(visibleLatexSourceHits(greekSentence), [], 'a symbol in $$ is not raw code')
@@ -1632,6 +1632,65 @@ assert.ok(tolueneLeft.indexOf('Toluene') < tolueneLeft.indexOf('CrO'), 'Toluene 
 assert.ok(tolueneLeft.indexOf('CrO') < tolueneLeft.indexOf('→'), 'both steps sit above the arrow')
 assert.equal(latexExtractionIncomplete(tolueneLeft), false, 'a drawn reaction arrow is not a cut-off fraction')
 assert.deepEqual(visibleLatexSourceHits(tolueneLeft), [], 'a drawn reaction arrow is not raw code')
+// 2023 P1 Q51-style Match List tabular: keep cells intact — reaction-align HTML
+// inside the table smashed dollars and flagged a false cut-off fraction.
+const matchListChemTabular = String.raw`Match List I with List II.
+
+\begin{tabular}{|l|l|}
+\hline
+\multicolumn{1}{|c|}{List-I} & \multicolumn{1}{c|}{List-II} \\
+\hline
+(P) Etard reaction & (1) Acetophenone $\xrightarrow{\mathrm{Zn}-\mathrm{Hg},\ \mathrm{HCl}}$ \\
+\hline
+(Q) Gattermann reaction & (2) Toluene $\xrightarrow[(\mathrm{ii})\ \mathrm{SOCl}_{2}]{(\mathrm{i})\ \mathrm{KMnO}_{4},\ \mathrm{KOH},\ \Delta}$ \\
+\hline
+(R) Gattermann Koch reaction & (3) Benzene $\xrightarrow[\text{anhyd. } \mathrm{AlCl}_{3}]{\mathrm{CH}_{3} \mathrm{Cl}}$ \\
+\hline
+(S) Rosenmund reduction & (4) Aniline $\xrightarrow[273-278 \mathrm{~K}]{\mathrm{NaNO}_{2} / \mathrm{HCl}}$ \\
+\hline
+& (5) Phenol $\xrightarrow{\mathrm{Zn},\ \Delta}$ \\
+\hline
+\end{tabular}`
+const keptMatchTabular = unwrapReactionStepTables(matchListChemTabular)
+assert.doesNotMatch(
+  keptMatchTabular,
+  /reaction-align/,
+  'Match List chem tabular must not get reaction-align HTML in cells',
+)
+assert.match(keptMatchTabular, /\\begin\{tabular\}/, 'Match List chem tabular stays a table')
+assert.equal(
+  latexExtractionIncomplete(keptMatchTabular),
+  false,
+  'Match List chem tabular is not a cut-off fraction before sanitize',
+)
+assert.equal(
+  stemLooksIncompleteOnDisplay(keptMatchTabular, [
+    'P → 2; Q → 4; R → 1; S → 3',
+    'P → 1; Q → 3; R → 5; S → 2',
+    'P → 3; Q → 2; R → 1; S → 4',
+    'P → 3; Q → 4; R → 5; S → 2',
+  ]),
+  false,
+  'Match List chem tabular must stay complete after display sanitize',
+)
+// 2023 P1 Q37: lead sentence alone must regain the OCR Styrene → P → Q / R → S scheme.
+const schemeLead =
+  'Consider the following reaction scheme and choose the correct option(s) for the major products Q, R and S.'
+const schemeOcr = `${schemeLead}
+$$\\text { Styrene } \\xrightarrow[\\text { (ii) } \\mathrm{H}_{2}\\mathrm{O}_{2}]{\\text { (i) } \\mathrm{B}_{2}\\mathrm{H}_{6}} P \\xrightarrow{\\mathrm{CrO}_{3}} Q$$
+$$\\mathbf{P} \\xrightarrow{\\mathrm{SOCl}_{2}} \\mathbf{R} \\xrightarrow{\\mathrm{H}_{2}\\mathrm{SO}_{4}} \\mathbf{S}$$
+<smiles>O=C(O)CCc1ccccc1</smiles>
+Sol.
+`
+const schemeRestored = restoreReactionSchemeBodyFromSource(schemeLead, schemeOcr)
+assert.match(schemeRestored, /Styrene/, 'reaction-scheme stem regains Styrene from OCR')
+assert.match(schemeRestored, /\\xrightarrow/, 'reaction-scheme stem regains arrows from OCR')
+assert.doesNotMatch(schemeRestored, /<smiles>/i, 'scheme restore stops before option SMILES')
+assert.equal(
+  restoreReactionSchemeBodyFromSource(schemeRestored, schemeOcr),
+  schemeRestored,
+  'a stem that already has the scheme is left alone',
+)
 const approvalSrc = readFileSync(new URL('../src/utils/officialPyqApproval.js', import.meta.url), 'utf8')
 const listSrc = readFileSync(new URL('../src/pages/OfficialPyqTabList.jsx', import.meta.url), 'utf8')
 const pendingSrc = readFileSync(new URL('../src/pages/OfficialPyqPending.jsx', import.meta.url), 'utf8')

@@ -1132,6 +1132,8 @@ h3 {
   border: 1px solid #e2e8f0;
   border-radius: 8px;
   background: #fff;
+  /* Default object-fit is fill; keep aspect for wide Fischer / multi-structure rows. */
+  object-fit: contain;
 }
 
 .match-list-item-body .mathpix-paper-figure,
@@ -8701,6 +8703,17 @@ th.teacher-batch-subject-head.teacher-batch-sub--maths {
 .official-pyq-preview {
   margin-top: 0.65rem;
   pointer-events: auto;
+}
+
+/* Wide Fischer / multi-structure / Q–R–S chem option rows need more than 120–220px. */
+.official-pyq-preview .option-content-img,
+.official-pyq-preview .math-figure img,
+.official-pyq-preview .math-content img,
+.official-pyq-preview .official-pyq-options .mathpix-paper-figure,
+.official-pyq-options .mathpix-paper-figure {
+  max-height: 340px;
+  height: auto;
+  object-fit: contain;
 }
 
 .official-pyq-plain-stem {

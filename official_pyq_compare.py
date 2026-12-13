@@ -1515,8 +1515,15 @@ _INK_LEVEL = 200
 _INK_STEP = 0.004
 _INK_REACH = 0.05
 # Option boxes must not grow into the stem line above (Q63/Q71/Q79 hatch + prose leak).
-_INK_REACH_OPTION = 0.02
+# Slightly more than before so Fischer CHO / CH2OH edges are not left clipped.
+_INK_REACH_OPTION = 0.035
 _INK_MARGIN = 0.008
+# Extra vertical pad after ink trim for option A–D (tall Fischer chains).
+_INK_MARGIN_OPTION_V = 0.014
+# Tall option stacks = two A–D rows in one Gemini box. Wide short Fischer rows are OK.
+_OPTION_CLUBBED_H = 0.16
+_OPTION_PAGE_SLAB_W = 0.92
+_OPTION_PAGE_SLAB_H = 0.12
 _LABEL_WORD_RE = re.compile(r"^(?:\([A-Ha-h1-4]\)|Q\.?\d{1,3})$")
 
 Box = tuple[float, float, float, float]
@@ -1599,11 +1606,13 @@ def snap_box_to_ink(
         return None
     used_rows = region.any(axis=1).nonzero()[0]
     used_cols = region.any(axis=0).nonzero()[0]
+    is_option = bool(re.fullmatch(r"[A-H]", str(place or "")))
+    v_pad = _INK_MARGIN_OPTION_V if is_option else _INK_MARGIN
     snapped = (
         max(0.0, (c0 + used_cols[0]) / cols - _INK_MARGIN),
-        max(0.0, (r0 + used_rows[0]) / rows - _INK_MARGIN),
+        max(0.0, (r0 + used_rows[0]) / rows - v_pad),
         min(1.0, (c0 + used_cols[-1] + 1) / cols + _INK_MARGIN),
-        min(1.0, (r0 + used_rows[-1] + 1) / rows + _INK_MARGIN),
+        min(1.0, (r0 + used_rows[-1] + 1) / rows + v_pad),
     )
     for lx0, ly0, lx1, ly1 in labels or []:
         if lx1 > snapped[0] and lx0 < snapped[2] and ly1 > snapped[1] and ly0 < snapped[3]:
@@ -1664,10 +1673,17 @@ def crop_suggested_figures(paper_id: str, pages: list[int], figures: list[Any]) 
         if snapped is None:
             logger.info("Compare figure box holds no drawing: %s", data)
             continue
-        # Reject option/stem boxes that ballooned into a watermark slab or two structures.
+        # Reject boxes that ballooned into a watermark slab or two structures.
+        # Option A–D: wide short Fischer / multi-structure rows are valid — only tall stacks
+        # (two options in one box) or near-page slabs are dropped.
         sx0, sy0, sx1, sy1 = snapped
-        if place in ("text", "passage") or re.fullmatch(r"[A-H]", place or ""):
-            if (sx1 - sx0) >= 0.34 or (sy1 - sy0) >= 0.16 or ((sx1 - sx0) / max(sy1 - sy0, 1e-6) >= 2.4):
+        sw, sh = sx1 - sx0, sy1 - sy0
+        if re.fullmatch(r"[A-H]", place or ""):
+            if sh >= _OPTION_CLUBBED_H or (sw >= _OPTION_PAGE_SLAB_W and sh >= _OPTION_PAGE_SLAB_H):
+                logger.info("Compare option figure box looks clubbed/page slab: %s", data)
+                continue
+        elif place in ("text", "passage"):
+            if sw >= 0.34 or sh >= 0.16 or (sw / max(sh, 1e-6) >= 2.4):
                 logger.info("Compare figure box looks clubbed/watermark slab: %s", data)
                 continue
         try:
@@ -1856,9 +1872,11 @@ def _compare_prompt(body: dict[str, Any], pages: list[int]) -> str:
         "out of the page and they replace that part's old pictures and SMILES. page = the page number "
         "of the image it is on. box_2d = [ymin, xmin, ymax, xmax] scaled 0-1000, around the whole "
         "drawing with its printed labels (e.g. Q, R, S under structures) but never the option letter "
-        "(A) or the question number. A reaction scheme (arrows, reagents, structures) is ONE box. "
-        "Drawings side by side in one option may be one box. Order boxes as read. Leave figures empty "
-        "if the card already draws every picture right.\n"
+        "(A) or the question number. Leave a small margin so CHO / CH2OH / bond tips are not clipped. "
+        "A reaction scheme (arrows, reagents, structures) is ONE box. "
+        "Drawings side by side in one option (Fischer projections with 'and') are ONE wide box for "
+        "that option letter — never one box for A+B+C+D stacked. Order boxes as read. Leave figures "
+        "empty if the card already draws every picture right.\n"
         "- If the problems above say a structure is drawn from the scan's structure code (SMILES), "
         "verdict 'differs' (kind missing_figure) and give figure boxes for EVERY printed structure "
         "drawing of each part that has <smiles> on the card (each option on its own, place 'A'-'D'), "

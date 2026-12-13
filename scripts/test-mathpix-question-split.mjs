@@ -726,6 +726,40 @@ const smilesRec = recoverOptionsFromStem(smilesMcq, [])
 assert.equal(smilesRec.options.filter((o) => /<smiles>/i.test(o)).length, 4, 'SMILES itemize becomes A–D')
 assert.doesNotMatch(smilesRec.stem, /<smiles>/i)
 
+// 2022 P2 Chem Q18: OCR drops (A); structures after "which are", then \\item[(B)]…\\item[(D)].
+const glucoseStem = `Treatment of D-glucose with aqueous NaOH results in a mixture of monosaccharides, which are
+<smiles>O=C[C@H](O)[C@H](O)[C@H](O)[C@H](O)CO</smiles>
+<smiles>O=C[C@H](O)[C@H](O)[C@H](O)[C@H](O)CO</smiles>
+and
+<smiles>O=C[C@H](O)[C@H](O)[C@H](O)[C@H](O)CO</smiles>
+(B)
+<smiles>O=C(CO)C(O)C(O)C(O)CO</smiles>
+<smiles>O=C[C@H](O)[C@H](O)[C@H](O)[C@H](O)CO</smiles>
+and
+<smiles>O=C[C@H](O)[C@H](O)[C@H](O)[C@H](O)CO</smiles>
+(C)
+<smiles>O=C[C@H](O)[C@H](O)[C@H](O)[C@H](O)CO</smiles>
+<smiles>O=C(CO)C(O)C(O)C(O)CO</smiles>
+and
+<smiles>O=C[C@H](O)[C@H](O)[C@H](O)[C@H](O)CO</smiles>
+(D)
+<smiles>O=C[C@H](O)[C@H](O)[C@H](O)[C@H](O)[C@H](O)CO</smiles>
+, and
+<smiles>O=C[C@H](O)[C@H](O)[C@H](O)[C@H](O)CO</smiles>`
+const glucoseBroken = [
+  '<smiles>O=C(CO)C(O)C(O)C(O)CO</smiles>',
+  '<smiles>O=C(CO)C(O)C(O)C(O)CO</smiles>',
+  '<smiles>O=C[C@H](O)[C@H](O)[C@H](O)[C@H](O)[C@H](O)CO</smiles>',
+  '',
+]
+const glucoseRec = recoverOptionsFromStem(glucoseStem, glucoseBroken)
+assert.match(glucoseRec.stem, /which are\s*$/i, 'glucose stem stops at which are')
+assert.doesNotMatch(glucoseRec.stem, /<smiles>|\(B\)/i, 'glucose option SMILES leave the stem')
+assert.equal(glucoseRec.options.filter((o) => String(o).trim()).length, 4, 'glucose recovers A–D')
+assert.match(glucoseRec.options[0], /O=C\[C@H\]/, 'glucose A is aldose block')
+assert.match(glucoseRec.options[1], /O=C\(CO\)/, 'glucose B starts with ketose')
+assert.match(glucoseRec.options[3], /\[C@H\]\(O\)CO/, 'glucose D is filled')
+
 const aspartameDup = `The structure of aspartame is
 <smiles>COC(=O)[C@H](Cc1ccccc1)NC(=O)C[C@H](N)C(=O)O</smiles>
 (A)

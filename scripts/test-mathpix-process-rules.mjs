@@ -822,6 +822,25 @@ const pandemicRestored = prepareTextForMathTextDisplay(pandemicFlat)
 assert.match(pandemicRestored, /\n190 persons had symptom of fever,/, 'flat OCR pandemic list is split back onto lines')
 assert.match(pandemicRestored, /\n220 persons had symptom of cough,/, 'flat OCR restores the cough line')
 
+const boxInventoryLined = [
+  'Suppose that Box-I contains 8 red, 3 blue and 5 green balls,',
+  'Box-II contains 24 red, 9 blue and 15 green balls,',
+  'Box-III contains 1 blue, 12 green and 3 yellow balls,',
+  'Box-IV contains 10 green, 16 orange and 6 white balls,',
+  'A ball is chosen randomly from Box-I; call that ball b.',
+].join('\n')
+const boxShown = prepareTextForMathTextDisplay(boxInventoryLined)
+assert.match(boxShown, /\nBox-II contains 24 red/, 'Box-II stays on its own line')
+assert.match(boxShown, /\nBox-III contains 1 blue/, 'Box-III stays on its own line')
+assert.match(boxShown, /\nBox-IV contains 10 green/, 'Box-IV stays on its own line')
+assert.match(boxShown, /\nA ball is chosen randomly/, 'sentence after Box-IV stays on its own line')
+const boxFlat = boxInventoryLined.replace(/\n/g, ' ')
+const boxRestored = prepareTextForMathTextDisplay(boxFlat)
+assert.match(boxRestored, /\nBox-II contains 24 red/, 'flat OCR Box inventory splits Box-II onto its line')
+assert.match(boxRestored, /\nBox-III contains 1 blue/, 'flat OCR restores Box-III line')
+assert.match(boxRestored, /\nBox-IV contains 10 green/, 'flat OCR restores Box-IV line')
+assert.match(boxRestored, /\nA ball is chosen randomly/, 'flat OCR puts the next sentence under Box-IV')
+
 const graphPage = 'https://cdn.mathpix.com/cropped/44b2be98-b84d-4b5e-b570-0805a68e7887-24.jpg'
 const graphTable = [
   'The correct graphical representation(s) for this reaction is(are)',

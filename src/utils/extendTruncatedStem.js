@@ -2947,6 +2947,37 @@ export function healUploadQuestionCard(q, source, map) {
   return stampOneQuestionTypeFromSectionMap(healCardSolutionFigures(healed, src, map), src, map)
 }
 
+/**
+ * When Sol. says "From the graph" / "as shown in the figure" but has no crop, and
+ * the stem already holds that OCR plot (2022 P2 Q39), put the stem figure on Sol.
+ * Never invents URLs — only reuses \\includegraphics / ![](…) already on the card.
+ */
+function copyStemFigureOntoSolution(solution, stem) {
+  const sol = String(solution ?? '')
+  const text = String(stem ?? '')
+  if (!sol.trim() || !text.trim()) return sol
+  if (/\\includegraphics|!\[[^\]]*\]\([^)]+\)|cdn\.mathpix|original-crop|data:image\//i.test(sol)) {
+    return sol
+  }
+  if (
+    !/\bFrom the graph\b/i.test(sol) &&
+    !/\bas shown in the (?:figure|graph|diagram)\b/i.test(sol) &&
+    !/\bsee (?:the )?(?:fig\.?|figure|graph)\b/i.test(sol)
+  ) {
+    return sol
+  }
+  const figs = [
+    ...(text.match(/\\includegraphics(?:\[[^\]]*\])?\{[^}]+\}/gi) || []),
+    ...(text.match(/!\[[^\]]*\]\([^)]+\)/g) || []),
+  ]
+  if (figs.length !== 1) return sol
+  const fig = figs[0]
+  if (/\bFrom the graph\b/i.test(sol)) {
+    return sol.replace(/\bFrom the graph\b/i, (m) => `${m}\n${fig}`).replace(/\n{3,}/g, '\n\n').trim()
+  }
+  return `${sol.trim()}\n\n${fig}`.trim()
+}
+
 /** Drop Sol. CDN crops that belong to another question (two-column glue / wrong span). */
 export function healCardSolutionFigures(q, source, map) {
   if (!q || typeof q !== 'object') return q
@@ -2954,12 +2985,15 @@ export function healCardSolutionFigures(q, source, map) {
   const stemProbe = String(q.text ?? q.stem ?? '').slice(0, 160)
   const rawSolution = String(q.solution ?? '')
   const rawInst = String(q.solutionInstitute ?? '')
-  const solution = rawSolution.trim()
+  let solution = rawSolution.trim()
     ? healSolutionFigureOwnership(rawSolution, source, printedN, map, stemProbe)
     : rawSolution
-  const solutionInstitute = rawInst.trim()
+  let solutionInstitute = rawInst.trim()
     ? healSolutionFigureOwnership(rawInst, source, printedN, map, stemProbe)
     : rawInst
+  const stem = String(q.text ?? q.stem ?? '')
+  solution = copyStemFigureOntoSolution(solution, stem)
+  solutionInstitute = copyStemFigureOntoSolution(solutionInstitute, stem)
   const sameSol = solution === rawSolution
   const sameInst = solutionInstitute === rawInst
   if (sameSol && sameInst) return q

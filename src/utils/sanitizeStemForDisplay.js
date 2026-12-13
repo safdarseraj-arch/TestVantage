@@ -24,7 +24,9 @@ import {
   stripEmptyImageMarkdown,
 } from './mathpixMedia.js'
 import {
+  keepStructuredQuestionLines,
   repairArrayBodiesMissingRowBreaks,
+  restoreVerticalStatisticListLines,
   unwrapProseTabular,
 } from './repairMatrixStem.js'
 import { stripPageBreakAndSectionGlue, stripTrailingPyqSectionHeader } from './bulkExtractClean.js'
@@ -192,7 +194,16 @@ export function sanitizeStemForDisplay(text, options = []) {
     if (/\bGiven\s*:/i.test(t)) {
       t = t.replace(/([.?!])[ \t]+(\$[^$\n]{1,16}\$\s+is the\s)/g, '$1\n$2')
     }
-    return t.replace(/---\s*page\s*---/gi, '\n').replace(/[ \t]{2,}/g, ' ').trim()
+    // Pandemic count lists / Box-I…IV inventory rows: restore paper line breaks so
+    // upload, storage, and quality heal keep the same layout as preview (MathText).
+    t = restoreVerticalStatisticListLines(t)
+    if (keepStructuredQuestionLines(t)) {
+      t = t.replace(/[^\S\n]+/g, ' ').replace(/\n{3,}/g, '\n\n')
+    } else {
+      // Ordinary prose may still use spaces; do not invent breaks.
+      t = t.replace(/[ \t]{2,}/g, ' ')
+    }
+    return t.replace(/---\s*page\s*---/gi, '\n').trim()
   } catch (err) {
     console.error('sanitizeStemForDisplay failed', err)
     return raw.replace(/---\s*page\s*---/gi, '\n').replace(/[ \t]{2,}/g, ' ').trim()

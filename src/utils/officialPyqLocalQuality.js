@@ -33,6 +33,10 @@ import {
 import { peelOfficialPyqCardForDisplay } from './passage.js'
 import { sanitizeStemForDisplay, stemLooksIncompleteOnDisplay } from './sanitizeStemForDisplay.js'
 import {
+  keepStructuredQuestionLines,
+  restoreVerticalStatisticListLines,
+} from './repairMatrixStem.js'
+import {
   extractMathpixImageUrls,
   normalizeBrokenMathpixGraphics,
   stripEmptyFigureShells,
@@ -1150,7 +1154,32 @@ function scanTidyReason(q, ocr) {
     return 'A graph’s axis label or a stray letter is loose text between the list rows; it is removed'
   }
   if (withEnglishSpacing(q, ocr) !== q) return 'Words are glued together (“whichpasses”, “,as”); the spaces are put back'
+  if (withStructuredListLinesRestored(q) !== q) {
+    return 'A vertical list (Box-I / Box-II… or count rows) was one paragraph; paper line breaks are put back'
+  }
   return ''
+}
+
+/**
+ * Box-I…IV inventory / pandemic-style count lists: OCR often glues paper lines into one
+ * paragraph. Put the newlines back on text/passage so quality heal matches MathText preview.
+ */
+function withStructuredListLinesRestored(q) {
+  if (!q || typeof q !== 'object') return q
+  const fix = (raw) => {
+    const s = String(raw ?? '')
+    if (!s.trim()) return s
+    const restored = restoreVerticalStatisticListLines(s)
+    if (restored === s || !keepStructuredQuestionLines(restored)) return s
+    return restored.replace(/[^\S\n]+/g, ' ').replace(/\n{3,}/g, '\n\n').trim()
+  }
+  let next = q
+  for (const key of ['text', 'passageText']) {
+    if (typeof q?.[key] !== 'string') continue
+    const fixed = fix(q[key])
+    if (fixed !== q[key]) next = { ...next, [key]: fixed }
+  }
+  return next
 }
 
 /** The card with the scan's lost spaces put back in its text, passage and options (the same card when none). */
@@ -1434,6 +1463,7 @@ function withDamageRepaired(q, fresh, siblingPassage, items = [], ocr = '') {
     if (unlabelled) next = { ...next, [key]: unlabelled }
   }
   next = withEnglishSpacing(next, ocr)
+  next = withStructuredListLinesRestored(next)
   const found = textWithLostWords(next, fresh)
   if (found) next = { ...next, text: found }
   const pictured = stemMissingScanFigures(next, fresh)
@@ -1453,6 +1483,9 @@ function withDamageRepaired(q, fresh, siblingPassage, items = [], ocr = '') {
     if (restored === next[key] && stemStartCutOff(restored)) restored = stemWithCapitalisedStart(restored, ocr) || restored
     if (restored !== next[key]) next = { ...next, [key]: restored }
   }
+  // After any scan-prefer / start-heal, re-apply Box / count list line breaks so a flat
+  // fresh stem cannot leave the card as one smashed paragraph.
+  next = withStructuredListLinesRestored(next)
   if (siblingPassage && !FIGURE_IN_TEXT_RE.test(String(next.passageText ?? ''))) next = { ...next, passageText: siblingPassage }
   return next
 }

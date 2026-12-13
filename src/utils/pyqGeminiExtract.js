@@ -1715,14 +1715,20 @@ export function fillMissingPyqMcqOptions(q, sourceText = '') {
     }
     if (!changed) return false
     options = next
+    // Peel option bodies that OCR left in the stem: labelled (A)/(B)… or unlabeled
+    // SMILES after "which are" when \\item[(B)] starts the list (2022 P2 Chem Q18).
     if (
       peelStem &&
       recStem &&
       String(recStem).trim().length >= 12 &&
-      /\(\s*A\s*\)/i.test(stem) &&
-      !/\(\s*A\s*\)/i.test(String(recStem))
+      String(recStem).trim().length < String(stem).trim().length
     ) {
-      stem = String(recStem).trim()
+      const nextStem = String(recStem).trim()
+      const peeledLabel =
+        (/\(\s*[A-D]\s*\)/i.test(stem) && !/\(\s*[A-D]\s*\)/i.test(nextStem)) ||
+        (/\\item\s*\[\s*\(?\s*[A-D]/i.test(stem) && !/\\item\s*\[\s*\(?\s*[A-D]/i.test(nextStem))
+      const peeledSmiles = /<smiles>/i.test(stem) && !/<smiles>/i.test(nextStem)
+      if (peeledLabel || peeledSmiles) stem = nextStem
     }
     return true
   }

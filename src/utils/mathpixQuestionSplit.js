@@ -815,6 +815,31 @@ export function extractLatexItemizeMcq(raw) {
       options = [aBody, ...options].slice(0, 4)
     }
   }
+  // OCR drops the (A) label: structures after "which are" / "respectively" sit in the
+  // stem, then \\item[(B)]… (2022 P2 Chem Q18 D-glucose). Peel that block as option A
+  // so B–D do not shift left and D is not left empty. Keep only the first three
+  // itemize parts as B–D when a long OCR window left junk after \\item[(D)].
+  if (
+    itemStartsAtB &&
+    options.length >= 2 &&
+    !/^\(\s*A\s*\)/i.test(options[0] || '') &&
+    /<smiles>|\\includegraphics|!\[[^\]]*\]\(/i.test(stem)
+  ) {
+    const cue = stem.match(
+      /^([\s\S]*?\b(?:which are|respectively|given below|as follows)\s*[,.]?\s*)([\s\S]*)$/i,
+    )
+    const aBody = String(cue?.[2] ?? '').trim()
+    const peeledStem = String(cue?.[1] ?? '').trim()
+    if (
+      cue &&
+      peeledStem.length >= 12 &&
+      aBody.length >= 8 &&
+      /<smiles>|\\includegraphics|!\[[^\]]*\]\(/i.test(aBody)
+    ) {
+      stem = peeledStem
+      options = [aBody, ...options.slice(0, 3)].slice(0, 4)
+    }
+  }
   while (options.length < 4) options.push('')
   if (options.filter((o) => String(o).trim()).length < 2) return null
   return {
@@ -1280,21 +1305,45 @@ function looksLikeInstructionOnly(text) {
 function labelledLineOptions(raw) {
   const t = String(raw ?? '')
   const marks = [...t.matchAll(/(?:^|\n)[ \t]*(?:\\item\s*)?\(\s*([A-D])\s*\)[ \t]*/g)]
-  if (marks.length !== 4 || marks.map((m) => m[1]).join('') !== 'ABCD') return null
-  const options = marks.map((m, k) => {
+  const letters = marks.map((m) => String(m[1] || '').toUpperCase()).join('')
+  // Full A–D, or OCR that skipped the (A) label and starts at (B) (2022 P2 Chem Q18).
+  const startsAtB = letters === 'BCD' || letters === 'BCDE'
+  if (!(letters === 'ABCD' || startsAtB)) return null
+  const sliceOption = (from, to) => {
     const lines = t
-      .slice(m.index + m[0].length, k < 3 ? marks[k + 1].index : undefined)
+      .slice(from, to)
       .replace(/\\end\{itemize\}[\s\S]*$/, '')
       .split('\n')
     const keep = [lines[0]]
     for (const line of lines.slice(1)) {
-      if (!/^\s*(?:<smiles>|!\[|\\includegraphics)/i.test(line)) break
+      if (!/^\s*(?:<smiles>|!\[|\\includegraphics|,?\s*and\b)/i.test(line) && line.trim()) break
       keep.push(line)
     }
     return keep.join('\n').trim()
-  })
+  }
+  let options = marks.map((m, k) =>
+    sliceOption(m.index + m[0].length, k < marks.length - 1 ? marks[k + 1].index : undefined),
+  )
+  let stemStartEnd = marks[0].index
+  if (startsAtB) {
+    const head = t.slice(0, marks[0].index)
+    const cue = head.match(
+      /^([\s\S]*?\b(?:which are|respectively|given below|as follows)\s*[,.]?\s*)([\s\S]*)$/i,
+    )
+    const aBody = String(cue?.[2] ?? '').trim()
+    if (cue && /<smiles>|\\includegraphics|!\[[^\]]*\]\(/i.test(aBody)) {
+      options = [aBody, ...options].slice(0, 4)
+      stemStartEnd = cue[1].length
+    } else {
+      return null
+    }
+  }
   if (options.filter(Boolean).length < 3) return null
-  return { stem: stripVisibleItemizeCommands(t.slice(0, marks[0].index).trim()), options }
+  while (options.length < 4) options.push('')
+  return {
+    stem: stripVisibleItemizeCommands(t.slice(0, stemStartEnd).trim()),
+    options: options.slice(0, 4),
+  }
 }
 
 function peelSmilesAsOptions(raw) {
@@ -1387,7 +1436,15 @@ export function recoverOptionsFromStem(stem, options) {
   const realOpts = opts.filter((o) => String(o).trim() && !looksLikeMarkingSchemeOption(o))
   const optionsOwnSmiles =
     realOpts.length >= 3 && (!/<smiles>/i.test(stem) || !realOpts.some((o) => /<smiles>/i.test(o)))
-  const smiles = optionsOwnSmiles ? null : peelSmilesAsOptions(joined) || peelSmilesAsOptions(stem)
+  // Prefer the stem alone when it already carries (B)/(C)/(D) (or A–D) structure
+  // markers — joining broken option boxes onto the end pollutes the last choice
+  // (2022 P2 Chem Q18 empty D / duplicate SMILES).
+  const stemHasOptionMarks = /(?:^|\n)\s*(?:\\item\s*)?\(\s*[A-D]\s*\)/i.test(stem)
+  const smiles = optionsOwnSmiles
+    ? null
+    : stemHasOptionMarks
+      ? peelSmilesAsOptions(stem) || peelSmilesAsOptions(joined)
+      : peelSmilesAsOptions(joined) || peelSmilesAsOptions(stem)
   if (
     smiles &&
     smiles.options.length >= 2 &&

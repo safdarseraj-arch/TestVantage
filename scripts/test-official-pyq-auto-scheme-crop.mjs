@@ -59,6 +59,22 @@ assert.equal(
   false,
   'good original crop is not replaced',
 )
+assert.equal(
+  cardNeedsReactionSchemeCrop({
+    text: 'The structure of X is <smiles>CCO</smiles>',
+    options: ['A', 'B'],
+  }),
+  true,
+  'stem SMILES without a page crop needs printed pixels',
+)
+assert.equal(
+  cardNeedsReactionSchemeCrop({
+    text: `The structure of X is\n\\includegraphics{${CROP}}`,
+    options: ['A'],
+  }),
+  false,
+  'page crop already replaces stem structure',
+)
 
 const placed = placeReactionSchemeCropOnStem(orphanIii, CROP)
 assert.match(placed, /Consider the following reaction scheme/)

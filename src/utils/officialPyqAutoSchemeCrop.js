@@ -90,6 +90,8 @@ export function cardNeedsReactionSchemeCrop(card, reasons = []) {
     return true
   }
   if (stemHasOrphanReactionIii(text) || stemHasExplodedSchemeLines(text)) return true
+  // Stem still draws from a SMILES code with no original-page crop — prefer printed pixels.
+  if (/<smiles\b/i.test(text) && !ORIGINAL_CROP_RE.test(text)) return true
   if (!stemMentionsReactionScheme(text)) return false
   // Mentions a scheme but has no figure at all, or only broken LaTeX arrows.
   if (!FIGURE_MARKUP_RE.test(text)) return true

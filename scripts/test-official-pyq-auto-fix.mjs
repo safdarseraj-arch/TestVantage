@@ -379,6 +379,31 @@ await test('cheap local repairs fill empty MCQ options and clear truncated solut
   assert.match(String(card.editSource || ''), /^auto_/)
 })
 
+await test('SMILES structure cards stay on the Auto-fix to-do after one miss', async () => {
+  const paper = freshPaper(2098, {
+    flagged: [2],
+    edit: {
+      1: {
+        text: 'The major product is <smiles>CCO</smiles>',
+        options: ['$1$', '$2$', '$3$', '$4$'],
+        autoFix: { tried: ['999:dead'], at: Date.now() - 1000, outcome: 'needs_admin', structureTries: 0 },
+        adminEdited: true,
+        editSource: 'auto_compare',
+      },
+    },
+  })
+  // Signature must match so alreadyTried would normally skip — structure retry overrides that.
+  const live = getOfficialPyqPendingPaper(paper.id)
+  const sig = (await import('../src/utils/officialPyqAutoFix.js')).officialPyqAutoFixSignature(live.questions[1])
+  updateOfficialPyqPendingPaper(paper.id, {
+    questions: live.questions.map((q, i) =>
+      i === 1 ? { ...q, autoFix: { ...q.autoFix, tried: [sig] } } : q,
+    ),
+  })
+  const todo = officialPyqAutoFixTodo(getOfficialPyqPendingPaper(paper.id))
+  assert.ok(todo.includes(2), `structure card must stay on to-do; todo=${JSON.stringify(todo)}`)
+})
+
 if (failed) {
   console.error(`\n${failed} auto-fix test(s) failed`)
   process.exit(1)

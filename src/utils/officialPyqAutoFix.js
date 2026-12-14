@@ -44,6 +44,11 @@ import {
   fillPlaceholderSlotsFromOcrSplit,
 } from './officialPyqCheapLocalRepair.js'
 import {
+  listOfficialPyqSavedPdfHealGaps,
+  maybeAutoHealOfficialPyqGapsFromSavedPdf,
+} from './officialPyqHealFromSavedPdf.js'
+import { officialPyqScanStructureReason } from './officialPyqScanStructures.js'
+import {
   maybeRebuildPendingFromSolutionsOcr,
   ocrLooksLikeInstituteSolutionsBooklet,
   rebuildOfficialPyqFromInstituteSolutionsOcr,
@@ -58,6 +63,8 @@ export const OFFICIAL_PYQ_AUTO_FIX_ERROR_RETRIES = 2
 export const OFFICIAL_PYQ_AUTO_FIX_MAX = 30
 /** Tries at the answer printed on the page for a card still missing it; the scan often drops an "ANSWER : C" line (2012 P2 Q9). */
 export const OFFICIAL_PYQ_AUTO_FIX_KEY_TRIES = 2
+/** Compare retries for cards that still draw from SMILES / scan structure codes. */
+export const OFFICIAL_PYQ_AUTO_FIX_STRUCTURE_TRIES = 2
 
 const MCQ_TYPES = /single_correct|multiple_correct|matrix_match/
 
@@ -161,6 +168,10 @@ export function officialPyqAutoFixTodo(paper) {
     if (!card || isOfficialPyqPlaceholder(card)) return false
     if (keyOnly.has(goTo) && storedKeyPatch(card)) return true
     if (storedNewerCorrection(card)) return true
+    const structureRetry =
+      Boolean(officialPyqScanStructureReason(card)) &&
+      (Number(card?.autoFix?.structureTries) || 0) < OFFICIAL_PYQ_AUTO_FIX_STRUCTURE_TRIES
+    if (structureRetry) return !officialPyqCardHumanEdited(card) || keyOnly.has(goTo)
     if (alreadyTried(card, keyOnly.has(goTo))) return false
     return !officialPyqCardHumanEdited(card) || keyOnly.has(goTo)
   })
@@ -216,9 +227,13 @@ function markAttempt(paperId, index, signatures, info) {
   const paper = getOfficialPyqPendingPaper(paperId)
   const questions = Array.isArray(paper?.questions) ? paper.questions.slice() : null
   if (!questions?.[index]) return
-  const prior = Array.isArray(questions[index].autoFix?.tried) ? questions[index].autoFix.tried : []
+  const priorFix = questions[index].autoFix && typeof questions[index].autoFix === 'object' ? questions[index].autoFix : {}
+  const prior = Array.isArray(priorFix.tried) ? priorFix.tried : []
   const tried = [...new Set([...signatures, ...prior])].slice(0, 8)
-  questions[index] = { ...questions[index], autoFix: { ...info, tried, at: Date.now() } }
+  questions[index] = {
+    ...questions[index],
+    autoFix: { ...priorFix, ...info, tried, at: Date.now() },
+  }
   updateOfficialPyqPendingPaper(paperId, { questions })
 }
 /**
@@ -293,7 +308,7 @@ export async function autoFixFlaggedOfficialPyqCards(paperId, opts = {}) {
   } catch {
     /* paper-wide rebuild is best-effort */
   }
-  /** @type {{ stemsFilled: number } | null} */
+  /** @type {{ stemsFilled: number, fromSavedPdf?: boolean } | null} */
   let gapsFilled = null
   // Cheap: fill empty placeholder slots from OCR before spending Gemini (even when
   // an institute booklet rebuild already ran and blocked a full re-split).
@@ -315,6 +330,44 @@ export async function autoFixFlaggedOfficialPyqCards(paperId, opts = {}) {
   } catch {
     /* gap fill is best-effort */
   }
+  // Empty seats solutions OCR never had: Mathpix the attached original PDF and fill
+  // only real gaps (never invent). Auto-fix used to skip this and leave 53/57 forever.
+  try {
+    const emptyStems = listOfficialPyqSavedPdfHealGaps(paper.questions).filter((g) => g.kind === 'empty_stem')
+    if (emptyStems.length && String(paper.status) === 'pending_review') {
+      onProgress?.(0, 1, 'Auto-fix · Filling empty questions from the original PDF…')
+      const pdfHeal = await maybeAutoHealOfficialPyqGapsFromSavedPdf(paperId, {
+        force: true,
+        signal,
+        reason: 'auto_fix',
+        onProgress: (pct, label) =>
+          onProgress?.(0, 1, label || `Auto-fix · Original PDF gaps (${Math.round(Number(pct) || 0)}%)`),
+      })
+      if (pdfHeal?.ok && !pdfHeal.skipped) {
+        paper = getOfficialPyqPendingPaper(paperId) || paper
+        ocr = getOfficialPyqPendingOcrText(paperId) || String(paper.preparedText ?? '') || ocr
+        const stems = Math.max(0, Math.floor(Number(pdfHeal.stemsFilled) || 0))
+        const figs = Math.max(0, Math.floor(Number(pdfHeal.figuresFilled) || 0))
+        if (stems || figs) {
+          gapsFilled = {
+            stemsFilled: (gapsFilled?.stemsFilled || 0) + stems,
+            fromSavedPdf: true,
+          }
+        }
+        try {
+          persistOfficialPyqQualityRun(paper)
+          paper = getOfficialPyqPendingPaper(paperId) || paper
+        } catch {
+          /* PDF gap fill kept */
+        }
+      }
+    }
+  } catch (err) {
+    if (err instanceof DOMException && err.name === 'AbortError') {
+      return { ok: false, aborted: true, error: 'Stopped.', rebuilt, gapsFilled, paperWideRebuild }
+    }
+    /* saved-PDF gap heal is best-effort; Compare may still help filled cards */
+  }
   const out = {
     ok: true,
     rebuilt,
@@ -332,11 +385,18 @@ export async function autoFixFlaggedOfficialPyqCards(paperId, opts = {}) {
   for (const goTo of officialPyqAlertGoTo(paper)) {
     const card = paper.questions[goTo - 1]
     if (!card || isOfficialPyqPlaceholder(card)) continue
-    if (officialPyqCardHumanEdited(card) && !keyOnly.has(goTo)) out.skippedAdminEdited.push(goTo)
-    else if (
+    // SMILES / scan structure codes: retry Compare a few times until a page crop replaces them.
+    // Skipping "already tried" left figure flags forever after one miss.
+    const structureRetry =
+      Boolean(officialPyqScanStructureReason(card)) &&
+      (Number(card?.autoFix?.structureTries) || 0) < OFFICIAL_PYQ_AUTO_FIX_STRUCTURE_TRIES
+    if (officialPyqCardHumanEdited(card) && !keyOnly.has(goTo) && !structureRetry) {
+      out.skippedAdminEdited.push(goTo)
+    } else if (
       alreadyTried(card, keyOnly.has(goTo)) &&
       !(keyOnly.has(goTo) && storedKeyPatch(card)) &&
-      !storedNewerCorrection(card)
+      !storedNewerCorrection(card) &&
+      !structureRetry
     ) {
       out.skippedTried.push(goTo)
     }
@@ -468,12 +528,18 @@ export async function autoFixFlaggedOfficialPyqCards(paperId, opts = {}) {
       compared = saveOfficialPyqCompareResult(paperId, index, result, liveCard)?.questions?.[index]?.originalCompare
     }
     const verdict = String(result?.verdict ?? 'error')
-    const keyInfo = keyOnly.has(goTo)
-      ? {
-          keyRead: String(compared?.printedAnswer ?? '').trim() !== '',
-          keyTries: (Number(liveCard.autoFix?.keyTries) || 0) + 1,
-        }
-      : {}
+    const hadStructure = Boolean(officialPyqScanStructureReason(liveCard))
+    const keyInfo = {
+      ...(keyOnly.has(goTo)
+        ? {
+            keyRead: String(compared?.printedAnswer ?? '').trim() !== '',
+            keyTries: (Number(liveCard.autoFix?.keyTries) || 0) + 1,
+          }
+        : {}),
+      ...(hadStructure
+        ? { structureTries: (Number(liveCard.autoFix?.structureTries) || 0) + 1 }
+        : {}),
+    }
     const note = (reason) => {
       out.needsAdmin.push({ goTo, reason })
       markAttempt(paperId, index, [signature], { outcome: 'needs_admin', reason, ...keyInfo })

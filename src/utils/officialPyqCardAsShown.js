@@ -41,8 +41,8 @@ export function officialPyqCardAsShown(q, rawSourceText = '') {
       ).length
       // When options already hold the drawings (Q75 bond-line crops), do not pull a neighbouring
       // OCR figure into the stem — that pasted the wrong reaction scheme above the options.
-      // When the stem already has the page crop (Q78 A–D halides), skip OCR figure restore
-      // and SMILES prefer — those replaced the full drawing with one benzyl SMILES.
+      // When the stem already has the page crop (Q78 A–D halides / Q36 P–S schemes), skip OCR
+      // figure restore and stem rewrites — those replaced the drawing with a neighbour's scheme.
       if (!stemHasCrop && optionFigs < 2) {
         const printed = Number(q?.printedNumber ?? q?.questionNumber)
         const nextText = restoreMissingFiguresFromSource(healed?.text ?? q?.text, sourceText, printed)
@@ -52,9 +52,10 @@ export function officialPyqCardAsShown(q, rawSourceText = '') {
       }
       // Figure restore can copy option drawings into the stem; peel when options already hold them.
       healed = restoreLabelledFigureOptions(healed, sourceText)
-      // Still apply OCR option/assertion fixes. Stem SMILES-prefer no longer replaces a
-      // good wide A–D crop (Q78); keep applyStoredOcrCardFixes for option heals.
-      if (sourceText.length >= 40) {
+      // Still apply OCR option/assertion fixes when the stem is not a locked page crop.
+      // A Compare/admin crop must stay (2023 P1 Q36) — applyStoredOcrCardFixes can paste the
+      // next question's LaTeX scheme over it via restoreReactionSchemeBodyFromSource.
+      if (sourceText.length >= 40 && !stemHasCrop) {
         healed = applyStoredOcrCardFixes(healed, sourceText)
       }
     } else {

@@ -1205,8 +1205,9 @@ function includePrecedingFigure(text, head) {
   ) {
     return head
   }
-  // Row crop after "(IV) text…" belongs on that List-I row, not pulled into List-II.
-  // Do not treat \caption{(P)} as a row body (figure-only List-I/II cards still need the pull).
+  // Row crop after "(IV) text…" / "(S) (single enantiomer)…" belongs on that List-I row,
+  // not pulled into List-II (2023 P1 Chem Q16). Do not treat \caption{(P)} as a row body
+  // (figure-only List-I/II cards still need the pull).
   const beforeFig = before.slice(Math.max(0, at - 500))
   if (!/\\caption\s*\{\s*\(\s*[PQRS]\s*\)\s*\}\s*$/i.test(beforeFig.replace(/\s+$/, ''))) {
     const roman = [...beforeFig.matchAll(/\(\s*(I{1,3}|IV)\s*\)/gi)]
@@ -1219,6 +1220,18 @@ function includePrecedingFigure(text, head) {
         .replace(/\s+/g, ' ')
         .trim()
       if (prose.length >= 12) return head
+    }
+    const letter = [...beforeFig.matchAll(/\(\s*([PQRS])\s*\)/gi)]
+    const lastLetter = letter[letter.length - 1]
+    if (lastLetter && lastLetter.index != null) {
+      const afterMark = beforeFig.slice(lastLetter.index + lastLetter[0].length)
+      // Any non-empty List-I row body (even a short “single enantiomer” remnant) owns the crop.
+      const prose = afterMark
+        .replace(/\\includegraphics(?:\[[^\]]*\])?\{[^}]*\}/gi, '')
+        .replace(/!\[[^\]]*\]\([^)]*\)/g, '')
+        .replace(/\s+/g, ' ')
+        .trim()
+      if (prose.length >= 1) return head
     }
   }
   return { ...head, index: at }
@@ -1733,6 +1746,168 @@ export function placeAsShownFiguresIntoListIRows(text) {
   if (ui < 2) return s
 
   return [stripOrphans(intro).trim(), parts.join('').trim(), stripOrphans(tail).trim()]
+    .filter(Boolean)
+    .join('\n\n')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim()
+}
+
+/**
+ * True when a List-I row body is missing its structure drawing (empty, or only
+ * “(single enantiomer)” / an arrow left after Mathpix stole the figure into List-II).
+ * @param {unknown} body
+ */
+function listIRowNeedsFigure(body) {
+  const t = String(body ?? '')
+  if (/\\includegraphics|!\[[^\]]*\]\(/.test(t)) return false
+  const prose = t
+    .replace(/\$[^$]*\$/g, ' ')
+    .replace(/\\[a-zA-Z]+\s*\{[^{}]*\}/g, ' ')
+    .replace(/\\[a-zA-Z]+/g, ' ')
+    .replace(/[{}$]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+  if (!prose) return true
+  if (/^(?:single enantiomer)$/i.test(prose)) return true
+  if (prose.length <= 28 && /enantiomer/i.test(prose)) return true
+  return false
+}
+
+const LIST_II_PROSE_VALUE_RE =
+  /\b(?:Inversion|Retention|Mixture|configuration|enantiomers?|diastereomers?|structural isomers?)\b/i
+
+/**
+ * Trailing List-I figures that Mathpix left after List-II (or glued onto “Mixture of
+ * diastereomers”) go back onto thin List-I rows (2023 P1 Chem Q16 / paper Q50).
+ * Does not invent drawings — only moves figures already on the card.
+ * @param {unknown} text
+ */
+export function giveOrphanFiguresToThinListIRows(text) {
+  const s = String(text ?? '')
+  if (!extractMathpixImageUrls(s).length) return s
+  const listIHead = findStandaloneHeader(s, LIST_I_RE, /^\s*\(\s*[APQR]/)
+  if (!listIHead) return s
+  const afterI = s.slice(listIHead.index)
+  const listIIHead = findStandaloneHeader(afterI, LIST_II_RE, /^\s*\(\s*[1-5PQRS]/)
+  const listIIRel =
+    listIIHead?.index ?? afterI.search(/(?:^|\n)\s*(?:List|Column)\s*[-–]?\s*II\b/i)
+  if (listIIRel < 0) return s
+  const intro = s.slice(0, listIHead.index)
+  let listI = afterI.slice(0, listIIRel)
+  let listII = afterI.slice(listIIRel)
+
+  /** @type {string[]} */
+  const orphans = []
+  const takeFigChunk = (chunk) => {
+    for (const url of extractMathpixImageUrls(chunk)) {
+      if (!orphans.includes(url)) orphans.push(url)
+    }
+    return ''
+  }
+
+  // Figures glued after a prose List-II value (row 5 “Mixture of diastereomers” + crops).
+  listII = listII.replace(
+    /(\(\s*[1-5]\s*\)[^\n]*\n?[^\n]*?)((?:\s*(?:\\includegraphics(?:\[[^\]]*\])?\{[^}]+\}|!\[[^\]]*\]\([^)]+\)))+)/g,
+    (full, prose, figs) => {
+      if (!LIST_II_PROSE_VALUE_RE.test(prose)) return full
+      if (/\\includegraphics|!\[[^\]]*\]\(/.test(prose)) return full
+      takeFigChunk(figs)
+      return prose.replace(/\s+$/, '')
+    },
+  )
+
+  // Bare trailing figure block after the lists.
+  listII = listII.replace(
+    /(?:\n[ \t]*)((?:\\includegraphics(?:\[[^\]]*\])?\{[^}]+\}|!\[[^\]]*\]\([^)]+\))(?:[ \t]*\n[ \t]*(?:\\includegraphics(?:\[[^\]]*\])?\{[^}]+\}|!\[[^\]]*\]\([^)]+\)))*)[ \t]*$/i,
+    (_, figs) => {
+      takeFigChunk(figs)
+      return ''
+    },
+  )
+  if (!orphans.length) return s
+
+  /** @type {{ letter: string, start: number, end: number, bodyStart: number }[]} */
+  const rows = []
+  for (const m of listI.matchAll(/\(\s*([PQRS])\s*\)/gi)) {
+    if (m.index == null) continue
+    const lineStart = listI.lastIndexOf('\n', m.index - 1) + 1
+    if (m.index > lineStart && /[^\s]/.test(listI.slice(lineStart, m.index))) continue
+    rows.push({
+      letter: String(m[1] || '').toUpperCase(),
+      start: m.index,
+      end: m.index + m[0].length,
+      bodyStart: m.index + m[0].length,
+    })
+  }
+  rows.sort((a, b) => a.start - b.start)
+  if (rows.length < 2) return s
+
+  const bodyOf = (i) => {
+    const next = rows[i + 1]
+    return listI.slice(rows[i].bodyStart, next ? next.start : listI.length)
+  }
+  const reactionTextRow = (body) =>
+    !/\\includegraphics|!\[[^\]]*\]\(/.test(body) && /\\xrightarrow/i.test(body)
+
+  let needy = rows
+    .map((row, i) => (listIRowNeedsFigure(bodyOf(i)) ? i : -1))
+    .filter((i) => i >= 0)
+
+  // Three trailing Mathpix row crops are (Q)(R)(S) on the paper (2023 P1 Chem Q16).
+  // Prefer those bitmaps over KaTeX text so List-I arrows/structures stay aligned.
+  const qIdx = rows.findIndex((r) => r.letter === 'Q')
+  const rIdx = rows.findIndex((r) => r.letter === 'R')
+  const sIdx = rows.findIndex((r) => r.letter === 'S')
+  if (
+    orphans.length >= 3 &&
+    qIdx >= 0 &&
+    rIdx >= 0 &&
+    sIdx >= 0 &&
+    reactionTextRow(bodyOf(qIdx)) &&
+    reactionTextRow(bodyOf(rIdx)) &&
+    (listIRowNeedsFigure(bodyOf(sIdx)) || reactionTextRow(bodyOf(sIdx)))
+  ) {
+    needy = [qIdx, rIdx, sIdx]
+  }
+  if (!needy.length) return s
+
+  // (Q)(R)(S) crops stay in scan order; otherwise use the last N orphans for thin rows.
+  const assign =
+    needy.length === 3 && orphans.length >= 3 && needy[0] === qIdx
+      ? orphans.slice(0, 3)
+      : orphans.slice(Math.max(0, orphans.length - needy.length))
+  let ui = 0
+  /** @type {string[]} */
+  const parts = []
+  let cursor = 0
+  for (let i = 0; i < rows.length; i += 1) {
+    const row = rows[i]
+    const next = rows[i + 1]
+    const bodyEnd = next ? next.start : listI.length
+    parts.push(listI.slice(cursor, row.bodyStart))
+    let body = listI.slice(row.bodyStart, bodyEnd)
+    if (needy.includes(i) && ui < assign.length) {
+      // Row crop already holds name/structure + arrow; drop thin remnant text.
+      const fig = `\\includegraphics{${assign[ui++]}}`
+      body = `${fig}\n`
+    }
+    parts.push(body)
+    cursor = bodyEnd
+  }
+  parts.push(listI.slice(cursor))
+  if (ui < 1) return s
+
+  const used = new Set(assign.slice(0, ui))
+  const stripUsed = (chunk) =>
+    String(chunk ?? '')
+      .replace(/\\includegraphics(?:\[[^\]]*\])?\{[^}]+\}|!\[[^\]]*\]\([^)]+\)/gi, (block) => {
+        const urls = extractMathpixImageUrls(block)
+        if (urls.length && urls.every((u) => used.has(u))) return ''
+        return block
+      })
+      .replace(/\n{3,}/g, '\n\n')
+
+  return [intro.trim(), parts.join('').trim(), stripUsed(listII).trim()]
     .filter(Boolean)
     .join('\n\n')
     .replace(/\n{3,}/g, '\n\n')

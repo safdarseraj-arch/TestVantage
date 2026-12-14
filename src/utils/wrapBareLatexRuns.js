@@ -31,11 +31,49 @@ import {
   normalizeBrokenMathpixGraphics,
 } from './mathpixMedia.js'
 
-/** OCR sometimes stores `\\begin` / `\\in` (two backslashes). Collapse those, never row-breaks. */
+/** True when offset sits inside \substack{…} or a row-bearing math env (matrix/array/aligned…). */
+function offsetInsideStackOrMatrix(text, offset) {
+  const s = String(text ?? '')
+  const at = Math.max(0, Number(offset) || 0)
+  const before = s.slice(0, at)
+  const stackOpen = before.lastIndexOf('\\substack{')
+  if (stackOpen >= 0) {
+    let depth = 0
+    for (let i = stackOpen + '\\substack{'.length - 1; i < s.length; i += 1) {
+      if (s[i] === '{') depth += 1
+      else if (s[i] === '}') {
+        depth -= 1
+        if (depth === 0) {
+          if (at < i) return true
+          break
+        }
+      }
+    }
+  }
+  const envs = ['matrix', 'pmatrix', 'bmatrix', 'vmatrix', 'Vmatrix', 'smallmatrix', 'array', 'aligned', 'align', 'align*', 'cases', 'gather', 'gather*']
+  for (const env of envs) {
+    const openRe = new RegExp(`\\\\begin\\{${env.replace('*', '\\*')}\\}`, 'gi')
+    let m
+    while ((m = openRe.exec(before))) {
+      const closeAt = s.toLowerCase().indexOf(`\\end{${env.toLowerCase()}}`, m.index)
+      if (closeAt > at) return true
+    }
+  }
+  return false
+}
+
+/**
+ * OCR sometimes stores `\\begin` / `\\in` (two backslashes). Collapse those.
+ * Never eat a real row-break `\\` before \text/\mathrm inside \substack or a matrix
+ * (2023 P1 Q37: (iii) under the arrow).
+ */
 export function unescapeAccidentalDoubleBackslash(text) {
   return String(text ?? '').replace(
     /\\\\(begin|end|in|mathbb|mathbf|mathrm|quad|qquad|text|log|ln|frac|sqrt|neq|leq|geq|left|right|sin|cos|tan|cdot|times|infty|partial|sum|int|rightarrow|leftarrow)(?![a-zA-Z])/g,
-    '\\$1',
+    (full, cmd, offset, whole) => {
+      if (offsetInsideStackOrMatrix(whole, offset)) return full
+      return `\\${cmd}`
+    },
   )
 }
 

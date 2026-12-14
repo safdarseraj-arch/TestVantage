@@ -1517,14 +1517,32 @@ _INK_REACH = 0.05
 # Option boxes must not grow into the stem line above (Q63/Q71/Q79 hatch + prose leak).
 # Slightly more than before so Fischer CHO / CH2OH edges are not left clipped.
 _INK_REACH_OPTION = 0.035
-_INK_MARGIN = 0.008
+# Stem/passage pad after ink trim. Slightly taller than before so three-line
+# reagent stacks under scheme arrows (2023 P1 Q37 (iii) H3O+/Δ) are not shaved.
+_INK_MARGIN = 0.012
 # Extra vertical pad after ink trim for option A–D (tall Fischer chains).
 _INK_MARGIN_OPTION_V = 0.014
 # Tall option stacks = two A–D rows in one Gemini box. Wide short Fischer rows are OK.
 _OPTION_CLUBBED_H = 0.16
 _OPTION_PAGE_SLAB_W = 0.92
 _OPTION_PAGE_SLAB_H = 0.12
+# Stem / passage: reject page-wide watermark slabs, but allow stacked reaction schemes
+# (2023 P1 Q36 P–S is ~0.35×0.20 — older 0.34 / 0.16 cuts dropped Gemini's usable crop).
+_TEXT_PAGE_SLAB_W = 0.55
+_TEXT_PAGE_SLAB_H = 0.32
+_TEXT_WIDE_BAND_W = 0.42
+_TEXT_WIDE_BAND_H = 0.14
+_TEXT_WIDE_ASPECT = 2.6
 _LABEL_WORD_RE = re.compile(r"^(?:\([A-Ha-h1-4]\)|Q\.?\d{1,3})$")
+
+
+def text_figure_looks_clubbed(sw: float, sh: float) -> bool:
+    """True when a stem/passage box is a page slab or wide watermark band — not a scheme stack."""
+    if sw >= _TEXT_PAGE_SLAB_W or sh >= _TEXT_PAGE_SLAB_H:
+        return True
+    if sw >= _TEXT_WIDE_BAND_W and sh >= _TEXT_WIDE_BAND_H and (sw / max(sh, 1e-6)) >= _TEXT_WIDE_ASPECT:
+        return True
+    return False
 
 Box = tuple[float, float, float, float]
 
@@ -1683,7 +1701,7 @@ def crop_suggested_figures(paper_id: str, pages: list[int], figures: list[Any]) 
                 logger.info("Compare option figure box looks clubbed/page slab: %s", data)
                 continue
         elif place in ("text", "passage"):
-            if sw >= 0.34 or sh >= 0.16 or (sw / max(sh, 1e-6) >= 2.4):
+            if text_figure_looks_clubbed(sw, sh):
                 logger.info("Compare figure box looks clubbed/watermark slab: %s", data)
                 continue
         try:
@@ -1698,6 +1716,342 @@ def crop_suggested_figures(paper_id: str, pages: list[int], figures: list[Any]) 
     if options:
         out["options"] = [options.get(i, []) for i in range(max(options) + 1)]
     return out
+
+
+# Auto reaction-scheme crop (P0): printed pixels only — never invent chemistry.
+# Extra bottom pad keeps (iii) reagents under arrows (2023 P1 Q37 lesson).
+_SCHEME_BOTTOM_PAD = 0.018
+# Keep two scheme lines together, but do not bridge the white gap before option drawings
+# (2023 P1 Q37: scheme ~0.12–0.22, option structures ~0.24+).
+_SCHEME_GAP_ALLOW = 0.022
+_SCHEME_MIN_H = 0.040
+_SCHEME_MAX_H = 0.28
+_SCHEME_MIN_W = 0.32
+_SCHEME_SIDE_INSET = 0.08
+_SCHEME_CUE_RE = re.compile(
+    r"(?i)\b(?:reaction\s+scheme|reaction\s+sequence|following\s+reaction|multistep\s+reaction)\b"
+)
+_SCHEME_WORD_RE = re.compile(r"(?i)^(?:scheme|sequence|scheme:)$")
+
+
+def _page_words_frac(page: fitz.Page) -> list[tuple[float, float, float, float, str]]:
+    """(x0, y0, x1, y1, word) as page fractions."""
+    rect = page.rect
+    w, h = rect.width or 1.0, rect.height or 1.0
+    out: list[tuple[float, float, float, float, str]] = []
+    for word in page.get_text("words") or []:
+        try:
+            out.append((word[0] / w, word[1] / h, word[2] / w, word[3] / h, str(word[4])))
+        except (TypeError, ValueError, ZeroDivisionError, IndexError):
+            continue
+    return out
+
+
+def _is_marking_scheme_word(
+    words: list[tuple[float, float, float, float, str]], index: int
+) -> bool:
+    """True for the 'scheme' in 'marking scheme:' (instructions), not a reaction scheme."""
+    _x0, y0, _x1, _y1, text = words[index]
+    if not _SCHEME_WORD_RE.match(text):
+        return False
+    nearby = [
+        w[4].lower()
+        for w in words
+        if abs(w[1] - y0) < 0.012 and w[4]
+    ]
+    blob = " ".join(nearby)
+    if re.search(r"\bmarking\b", blob):
+        return True
+    if re.search(r"\bgiven\s+below\b|\breaction\b|\bfollowing\b", blob):
+        return False
+    return False
+
+
+def _scheme_window_on_page(
+    page: fitz.Page, printed_number: int = 0, card_text: str = ""
+) -> tuple[float, float] | None:
+    """(y_after_lead, y_before_options) for a reaction-scheme stem, or None if unsure."""
+    words = _page_words_frac(page)
+    if not words:
+        return None
+    q_starts: list[tuple[float, int]] = []
+    for x0, y0, _x1, _y1, text in words:
+        n = 0
+        m = _QUESTION_MARKER_RE.match(text)
+        if m and (x0 < 0.3 or 0.5 <= x0 < 0.8):
+            n = int(m.group(1))
+        else:
+            alt = re.match(r"^\*{0,2}(\d{1,3})\.?$", text)
+            if alt and x0 < 0.3:
+                n = int(alt.group(1))
+        if n > 0:
+            q_starts.append((y0, n))
+    q_starts.sort()
+
+    def region_for_number(num: int) -> tuple[float, float] | None:
+        hits = [i for i, (_y, n) in enumerate(q_starts) if n == num]
+        if not hits and num >= 10:
+            # FIITJEE text layer sometimes splits Q.37 → "Q.3" (seen on 2023 P1 p29).
+            prefix = num // 10
+            hits = [i for i, (_y, n) in enumerate(q_starts) if n == prefix]
+        if not hits:
+            return None
+        i = hits[0]
+        y0 = q_starts[i][0]
+        y1 = q_starts[i + 1][0] if i + 1 < len(q_starts) else 0.95
+        return y0, y1
+
+    region = region_for_number(int(printed_number)) if printed_number > 0 else None
+    # Slot numbers (37/38) often differ from subject-local print (Q.3 / Q.4). When the
+    # exact marker is missing, use a real reaction-scheme cue (never "marking scheme").
+    if region is None:
+        cue_y = None
+        for i, (_x0, y0, _x1, y1, text) in enumerate(words):
+            if not _SCHEME_WORD_RE.match(text):
+                continue
+            if _is_marking_scheme_word(words, i):
+                continue
+            cue_y = y1
+            break
+        if cue_y is None and _SCHEME_CUE_RE.search(card_text or ""):
+            for _x0, y0, _x1, y1, text in words:
+                if text.lower() in ("reaction", "sequence") and y0 < 0.9:
+                    cue_y = y1
+                    break
+        if cue_y is not None:
+            above = [y for y, _n in q_starts if y <= cue_y + 0.01]
+            below = [y for y, _n in q_starts if y > cue_y + 0.02]
+            region = (above[-1] if above else max(0.02, cue_y - 0.08), below[0] if below else 0.95)
+
+    if region is None:
+        return None
+    ry0, ry1 = region
+
+    lead_y = None
+    for i, (_x0, y0, _x1, y1, text) in enumerate(words):
+        if y0 < ry0 - 0.005 or y0 > min(ry1, ry0 + 0.22):
+            continue
+        if _SCHEME_WORD_RE.match(text) and not _is_marking_scheme_word(words, i):
+            lead_y = max(lead_y or 0.0, y1)
+        elif text.lower() in ("reaction", "following", "consider", "given", "below"):
+            lead_y = max(lead_y or 0.0, y1)
+    if lead_y is None:
+        # Lead line is often the first text row after the Q marker.
+        first_rows = [y1 for _x0, y0, _x1, y1, _t in words if ry0 - 0.005 <= y0 <= ry0 + 0.06]
+        lead_y = max(first_rows) if first_rows else ry0 + 0.02
+
+    opt_y = None
+    for _x0, y0, _x1, _y1, text in words:
+        if y0 <= lead_y + 0.015 or y0 >= ry1:
+            continue
+        if _OPTION_WORD_RE.match(text):
+            opt_y = y0 if opt_y is None else min(opt_y, y0)
+    if opt_y is None:
+        opt_y = min(ry1, lead_y + 0.22)
+    if opt_y - lead_y < 0.045:
+        return None
+    return float(lead_y), float(opt_y)
+
+
+def _ink_row_clusters(
+    ink: Any, y0: float, y1: float, *, gap_allow: float = _SCHEME_GAP_ALLOW
+) -> list[tuple[float, float]]:
+    """Merged vertical ink bands (page fractions) inside [y0, y1]."""
+    rows, cols = ink.shape
+    r0 = max(0, min(rows - 1, int(round(y0 * rows))))
+    r1 = max(r0 + 1, min(rows, int(round(y1 * rows))))
+    xs = int(cols * _SCHEME_SIDE_INSET)
+    xe = int(cols * (1.0 - _SCHEME_SIDE_INSET))
+    thr = max(18, int(cols * 0.022))
+    active = [y for y in range(r0, r1) if bool(ink[y, xs:xe].sum() >= thr)]
+    if not active:
+        return []
+    gap_px = max(2, int(round(gap_allow * rows)))
+    clusters: list[tuple[float, float]] = []
+    start = prev = active[0]
+    for y in active[1:]:
+        if y - prev <= gap_px:
+            prev = y
+            continue
+        clusters.append((start / rows, (prev + 1) / rows))
+        start = prev = y
+    clusters.append((start / rows, (prev + 1) / rows))
+    return clusters
+
+
+def scheme_figure_looks_bad(sw: float, sh: float) -> bool:
+    """True when a scheme crop is blank-sized or a near-page slab — not a printed scheme strip.
+
+    Wide short strips (2023 P1 Q37/Q38 ~0.8×0.11) are valid; ``text_figure_looks_clubbed``
+    would reject them as page-wide watermark bands.
+    """
+    if sw < _SCHEME_MIN_W or sh < _SCHEME_MIN_H or sh > _SCHEME_MAX_H:
+        return True
+    if sw >= 0.95 and sh >= 0.20:
+        return True
+    if sh >= _TEXT_PAGE_SLAB_H:
+        return True
+    return False
+
+
+def find_reaction_scheme_box(
+    ink: Any,
+    y_lead: float,
+    y_options: float,
+    labels: list[Box] | None = None,
+    *,
+    bottom_pad: float = _SCHEME_BOTTOM_PAD,
+) -> Box | None:
+    """Ink-box the printed scheme between the lead sentence and the options.
+
+    Prefers the topmost substantial band (scheme sits under the lead; option
+    structure drawings sit lower). Pads the bottom so (iii) reagents are not clipped.
+    """
+    y0 = max(0.0, float(y_lead) + 0.002)
+    y1 = min(1.0, float(y_options) - 0.006)
+    if y1 - y0 < _SCHEME_MIN_H:
+        return None
+    clusters = _ink_row_clusters(ink, y0, y1)
+    scored: list[tuple[float, float, float, float]] = []
+    for a, b in clusters:
+        h = b - a
+        if h < _SCHEME_MIN_H or h > _SCHEME_MAX_H:
+            continue
+        dist = max(0.0, a - y0)
+        scored.append((dist, -h, a, b))
+    if not scored:
+        # Soft fallback: whole window ink trim (still refuses blank / page slabs).
+        seed = (_SCHEME_SIDE_INSET, y0, 1.0 - _SCHEME_SIDE_INSET, min(1.0, y1 + bottom_pad))
+        snapped = snap_box_to_ink(ink, seed, labels, place="text")
+        if snapped is None:
+            return None
+        sw, sh = snapped[2] - snapped[0], snapped[3] - snapped[1]
+        if scheme_figure_looks_bad(sw, sh):
+            return None
+        return snapped
+    scored.sort()
+    _dist, _neg_h, a, b = scored[0]
+    # Keep only the near-lead cluster when a later option-structure band also scores.
+    near = [(d, nh, aa, bb) for d, nh, aa, bb in scored if d <= 0.055]
+    if near:
+        near.sort()
+        _dist, _neg_h, a, b = near[0]
+    # Hard ceiling: never grow into option drawings under the scheme (snap reach is 0.05).
+    cap_y1 = min(float(y_options) - 0.010, b + max(0.0, float(bottom_pad)))
+    box_y0 = max(y0, a - 0.008)
+    seed = (0.06, box_y0, 0.94, cap_y1)
+    # Mask ink below the scheme so snap cannot expand into A–D structure plates.
+    rows = int(getattr(ink, "shape", (0, 0))[0] or 0)
+    ink_for_snap = ink
+    if rows > 0:
+        try:
+            import numpy as np
+
+            ink_for_snap = np.array(ink, copy=True)
+            r_cap = max(0, min(rows, int(round(cap_y1 * rows)) + 1))
+            ink_for_snap[r_cap:, :] = False
+            r_top = max(0, min(rows, int(round(max(0.0, float(y_lead)) * rows))))
+            ink_for_snap[:r_top, :] = False
+        except Exception:
+            ink_for_snap = ink
+    # Only keep Q-number labels above the scheme — option (A) labels sit lower and
+    # would shove the left edge into "Styrene" if snap first grew downward.
+    scheme_labels = [lab for lab in (labels or []) if lab[3] <= float(y_lead) + 0.025]
+    snapped = snap_box_to_ink(ink_for_snap, seed, scheme_labels, place="text")
+    if snapped is None:
+        return None
+    # Keep a generous left margin for lead words / boxed schemes; clamp bottom hard.
+    x0 = min(float(snapped[0]), 0.12)
+    x1 = max(float(snapped[2]), x0 + _SCHEME_MIN_W)
+    y_top = max(float(y_lead) + 0.001, min(float(snapped[1]), box_y0))
+    y_bot = min(cap_y1, max(float(snapped[3]), b + bottom_pad * 0.65))
+    padded = (max(0.0, x0), max(0.0, y_top), min(1.0, x1), min(1.0, y_bot))
+    sw, sh = padded[2] - padded[0], padded[3] - padded[1]
+    if scheme_figure_looks_bad(sw, sh):
+        return None
+    return tuple(float(v) for v in padded)
+
+
+def auto_crop_reaction_scheme(
+    paper_id: str,
+    *,
+    page: int | None = None,
+    pages: list[int] | None = None,
+    printed_number: int = 0,
+    card_text: str = "",
+    occurrence: int = 0,
+    same_number_count: int = 1,
+) -> dict[str, Any]:
+    """Find the printed reaction scheme on the attached PDF and crop it (pixels only).
+
+    Tries locate pages when ``page`` / ``pages`` are omitted. Never invents chemistry.
+    """
+    path = _raw_original_file(paper_id) or _original_file(paper_id)
+    if path is None:
+        raise OriginalMissingError(ORIGINAL_MISSING_MESSAGE)
+    if path.suffix != ".pdf":
+        return {"ok": False, "reason": "not_pdf", "url": ""}
+
+    try_pages: list[int] = []
+    if page and int(page) > 0:
+        try_pages.append(int(page))
+    for p in pages or []:
+        try:
+            n = int(p)
+        except (TypeError, ValueError):
+            continue
+        if n > 0 and n not in try_pages:
+            try_pages.append(n)
+    if not try_pages:
+        located = locate_question_local(
+            paper_id, int(printed_number or 0), card_text or "", occurrence, same_number_count
+        )
+        for p in located.get("pages") or []:
+            try:
+                n = int(p)
+            except (TypeError, ValueError):
+                continue
+            if n > 0 and n not in try_pages:
+                try_pages.append(n)
+    if not try_pages:
+        return {"ok": False, "reason": "page_not_found", "url": ""}
+
+    last_reason = "no_scheme_ink"
+    with fitz.open(str(path)) as doc:
+        page_count = doc.page_count
+    for pno in try_pages:
+        if not 1 <= pno <= page_count:
+            last_reason = "bad_page"
+            continue
+        # Window from the raw text layer (washed view often has no words).
+        with fitz.open(str(path)) as doc:
+            window = _scheme_window_on_page(doc[pno - 1], int(printed_number or 0), card_text or "")
+        if window is None:
+            last_reason = "no_scheme_window"
+            continue
+        y_lead, y_options = window
+        ink, labels = _page_ink_and_labels(path, pno)
+        box = find_reaction_scheme_box(ink, y_lead, y_options, labels)
+        if box is None:
+            last_reason = "no_scheme_ink"
+            continue
+        try:
+            crop = crop_original_page(
+                paper_id, pno, {"x0": box[0], "y0": box[1], "x1": box[2], "y1": box[3]}
+            )
+        except (ValueError, OriginalMissingError) as exc:
+            last_reason = str(exc)[:120]
+            continue
+        return {
+            "ok": True,
+            "reason": "cropped",
+            "page": pno,
+            "box": {"x0": box[0], "y0": box[1], "x1": box[2], "y1": box[3]},
+            "y_lead": y_lead,
+            "y_options": y_options,
+            **crop,
+        }
+    return {"ok": False, "reason": last_reason, "url": ""}
 
 
 _OPTION_LABEL_RE = re.compile(r"^\s*(?:\(\s*[A-Za-z1-9]\s*\)|[A-Da-d][.)])\s*")

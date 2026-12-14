@@ -1143,6 +1143,43 @@ h3 {
   max-width: 100%;
 }
 
+/* Match-list reaction rows: Mathpix row crops (name/structure + arrow) stay one band
+   like the paper table — left-aligned under the (P)–(S) label, no card padding crush. */
+.match-list-item-body:has(.mathpix-paper-figure),
+.match-list-item-body:has(img[src*="cdn.mathpix.com"]) {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 0.25rem;
+  width: 100%;
+  min-width: 0;
+}
+
+.match-list-item-body .mathpix-paper-figure,
+.match-list-item-body img[src*='cdn.mathpix.com'] {
+  display: block;
+  width: auto;
+  max-width: 100%;
+  height: auto;
+  margin: 0.15rem 0;
+  border: none;
+  border-radius: 0;
+  background: transparent;
+  object-fit: contain;
+  object-position: left center;
+}
+
+/* Text + \\xrightarrow rows: keep the arrow on one line with the reactant when space allows. */
+.match-list-item-body {
+  flex: 1 1 auto;
+  min-width: 0;
+  line-height: 1.45;
+}
+
+.match-list-columns .match-list-cell {
+  align-items: center;
+}
+
 .smiles-structure {
   display: inline-block;
   vertical-align: middle;

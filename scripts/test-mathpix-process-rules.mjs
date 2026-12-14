@@ -15,7 +15,13 @@ import {
 import { expectedPyqTargetFromOcrLite } from '../src/utils/pyqOcrCountLite.js'
 import { paperItemsFromMathpixOcr, splitGluedPaperItemText, extractLatexTabularMcq, recoverOptionsFromStem } from '../src/utils/mathpixQuestionSplit.js'
 import { sanitizeStemForDisplay, stemLooksIncompleteOnDisplay } from '../src/utils/sanitizeStemForDisplay.js'
-import { latexExtractionIncomplete, linearizeChemReactionAligned } from '../src/utils/healTruncatedLatex.js'
+import {
+  foldOrphanedReactionIiiSteps,
+  foldStyreneSchemeToTwoLines,
+  latexExtractionIncomplete,
+  linearizeChemReactionAligned,
+  normalizeSmashedChemDollars,
+} from '../src/utils/healTruncatedLatex.js'
 import { stripLeakedOptionsFromStem } from '../src/utils/stripLeakedOptionsFromStem.js'
 import { stripTrailingOptionMarkerFromStem } from '../src/utils/optionStemLeak.js'
 import { wrapBareLatexRuns } from '../src/utils/wrapBareLatexRuns.js'
@@ -994,6 +1000,63 @@ assert.equal(latexExtractionIncomplete(droppedShown), false, 'the repaired react
 assert.match(droppedShown, /\n\(1: 5 ratio\)\n/, 'the ratio note has no spare space')
 const equationAligned = '$$\\begin{aligned} x &= 1 \\\\ y &= 2 \\end{aligned}$$'
 assert.equal(linearizeChemReactionAligned(equationAligned), equationAligned, 'an equation block stays aligned')
+
+// 2023 P1 Q37: Mathpix dumps (iii) beside the scheme; fold into the (ii) arrow via substack.
+const orphanIii = [
+  'Consider the following reaction scheme and choose the correct option(s) for the major products Q, R and S.',
+  '$$\\text { Styrene } \\xrightarrow[\\text { (ii) } \\mathrm{NaOH}, \\mathrm{H}_{2} \\mathrm{O}_{2}, \\mathrm{H}_{2} \\mathrm{O}]{\\text { (i) } \\mathrm{B}_{2} \\mathrm{H}_{6}} \\quad P \\xrightarrow[\\text { (ii) } \\mathrm{Cl}_{2} \\text {, Red phosphorus }]{\\text { (i) } \\mathrm{CrO}_{3}, \\mathrm{H}_{2} \\mathrm{SO}_{4}} Q$$',
+  '',
+  '(iii) $\\mathrm{H}_{2} \\mathrm{O}$',
+  '$$\\mathbf{P} \\xrightarrow[\\text { (ii) } \\mathrm{NaCN}]{\\text { (i) } \\mathrm{SOCl}_{2}} \\mathbf{R} \\xrightarrow{\\text { conc. } \\mathrm{H}_{2} \\mathrm{SO}_{4}} \\mathbf{S}$$',
+  '(iii) $\\mathrm{H}_{3} \\mathrm{O}^{+}, \\Delta$',
+].join('\n')
+const foldedIii = normalizeSmashedChemDollars(orphanIii)
+assert.equal((foldedIii.match(/\\substack/g) || []).length, 2, 'both orphaned (iii) steps fold under their arrows')
+assert.doesNotMatch(foldedIii, /^\(iii\)/m, 'no bare (iii) line remains')
+assert.match(foldedIii, /Red phosphorus[\s\S]*\\text\{\(iii\) \}[\s\S]*H\}_\{2\}/, '(iii) H2O joins the P→Q arrow')
+assert.match(foldedIii, /NaCN[\s\S]*\\text\{\(iii\) \}[\s\S]*H\}_\{3\}/, '(iii) H3O+ joins the P→R arrow')
+assert.match(foldedIii, /\\xrightarrow\[\\substack/, 'uses xrightarrow+substack (not underset/matrix)')
+assert.equal(foldOrphanedReactionIiiSteps(foldedIii), foldedIii, 'folding twice does not invent more steps')
+const shownIii = prepareTextForMathTextDisplay(orphanIii)
+assert.equal((shownIii.match(/\\substack/g) || []).length, 2, 'display prep keeps both substack folds')
+assert.doesNotMatch(shownIii, /^\(iii\)/m, 'display prep leaves no bare (iii) line')
+assert.match(
+  shownIii,
+  /\\substack\{[\s\S]*?\\\\[\s\S]*?\\text\{\(iii\) \}/,
+  'display prep keeps the \\\\ row break so (iii) stacks under (ii), not left-wrap',
+)
+
+// 2023 P1 Q37: two-line styrene aligned stays aligned (do not explode into orphan rows).
+const styreneAligned = [
+  'Consider the following reaction scheme and choose the correct option(s) for the major products Q, R and S.',
+  '$$\\begin{aligned}',
+  '\\text{Styrene} & \\xrightarrow[(ii)]{(i)} P \\xrightarrow[(ii)]{(i)} Q \\\\',
+  '\\mathbf{P} & \\xrightarrow[(ii)]{(i)} \\mathbf{R} \\xrightarrow{\\mathrm{H}_{2}\\mathrm{SO}_{4}} \\mathbf{S}',
+  '\\end{aligned}$$',
+].join('\n')
+assert.equal(
+  linearizeChemReactionAligned(styreneAligned),
+  styreneAligned,
+  'two-line styrene scheme stays one aligned block (paper prints two lines)',
+)
+const styreneExploded = [
+  'Consider the following reaction scheme and choose the correct option(s) for the major products Q, R and S.',
+  '$$\\text{Styrene} \\xrightarrow{(i)} P \\xrightarrow{(i)} Q$$',
+  '$$\\mathbf{P} \\xrightarrow{(i)} \\mathbf{R}$$',
+  '$$\\mathbf{R} \\xrightarrow{\\mathrm{H}_{2}\\mathrm{SO}_{4}} \\mathbf{S}$$',
+].join('\n')
+const styreneFolded = foldStyreneSchemeToTwoLines(styreneExploded)
+assert.equal(
+  (styreneFolded.match(/\$\$/g) || []).length,
+  4,
+  'three orphan scheme rows fold back to two display lines',
+)
+assert.match(styreneFolded, /Styrene[\s\S]*Q\$\$\n\$\$\\mathbf\{P\}[\s\S]*\\mathbf\{S\}/, 'line1 Styrene→Q; line2 P→S')
+assert.equal(
+  foldStyreneSchemeToTwoLines('scheme\\includegraphics{/api/official-pyq/original/crops/x.png?page=29}'),
+  'scheme\\includegraphics{/api/official-pyq/original/crops/x.png?page=29}',
+  'page crops are not rewritten by the styrene fold',
+)
 
 const isotherm = [
   'Assume, the adsorption follows Freundlich isotherm,',

@@ -60,4 +60,27 @@ check("wide short Fischer option row is not clubbed", not option_clubbed(0.75, 0
 check("tall stacked A+B option box is clubbed", option_clubbed(0.75, 0.22))
 check("near-page option slab is clubbed", option_clubbed(0.95, 0.14))
 
+from official_pyq_compare import (  # noqa: E402
+    find_reaction_scheme_box,
+    scheme_figure_looks_bad,
+    text_figure_looks_clubbed,
+)
+
+check("stacked P–S reaction schemes are not clubbed", not text_figure_looks_clubbed(0.35, 0.20))
+check("wide watermark band is clubbed", text_figure_looks_clubbed(0.50, 0.15))
+check("near-page stem slab is clubbed", text_figure_looks_clubbed(0.60, 0.18))
+
+# Wide short styrene / metal-halide strips are valid scheme crops (not watermark slabs).
+check("wide short scheme strip is allowed", not scheme_figure_looks_bad(0.80, 0.11))
+check("near-page tall scheme slab is rejected", scheme_figure_looks_bad(0.96, 0.22))
+
+# Auto scheme crop: topmost band under the lead (not lower option-structure ink).
+scheme_ink = np.zeros((1000, 800), dtype=bool)
+scheme_ink[120:210, 80:720] = True  # scheme under lead (~0.12–0.21)
+scheme_ink[250:310, 100:350] = True  # option structure drawings lower down
+scheme_box = find_reaction_scheme_box(scheme_ink, 0.105, 0.320)
+check("scheme box prefers the top band under the lead", scheme_box is not None and scheme_box[1] < 0.14 and scheme_box[3] < 0.25)
+check("scheme box pads below the ink (iii reagents)", scheme_box is not None and scheme_box[3] >= 0.21)
+check("blank scheme window rejected", find_reaction_scheme_box(np.zeros((1000, 800), dtype=bool), 0.10, 0.30) is None)
+
 print("\nAll figure box tests passed")

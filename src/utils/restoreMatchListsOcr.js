@@ -7,8 +7,10 @@
 import { parseMatchColumnUpload, looksLikeMatchColumnUpload } from './parseMatchColumnUpload.js'
 import { hasOriginalPageCrop } from './mathpixMedia.js'
 import { isMatrixGridCard } from './matrixGridPyq.js'
+import { cleanMathpixCardText } from './mathpixCleanPipeline.js'
 import {
   flattenTabularMatchLists,
+  giveOrphanFiguresToThinListIRows,
   parseMatchingListForDisplay,
   rewriteLatexItemLabels,
 } from './parseMatchingListDisplay.js'
@@ -107,8 +109,9 @@ export function looksLikeTruncatedMainMatchList(text) {
 function matchListOcrWindow(src, printed) {
   const n = Number(printed)
   if (!(n > 0)) return ''
+  // Paper order (`\\item[16.]`) or subject order (`\\item[Q.] 16 Match…`, 2023 P1 Chem).
   const re = new RegExp(
-    String.raw`\\item\s*\[\s*${n}\s*\.?\s*\]|(?:^|\n)\s*(?:\\item\s*\[\s*\]\s*)?\*?\s*${n}\s*\.`,
+    String.raw`\\item\s*\[\s*${n}\s*\.?\s*\]|\\item\s*\[\s*Q\s*\.?\s*\]\s*${n}\b|(?:^|\n)\s*(?:\\item\s*\[\s*\]\s*)?\*?\s*${n}\s*\.`,
     'gi',
   )
   const m = re.exec(src)
@@ -117,13 +120,13 @@ function matchListOcrWindow(src, printed) {
   const tail = src.slice(start + m[0].length)
   // Cut before the next question; keep option rows that sit above Ans./Sol.
   const nextQ = tail.search(
-    /\n\s*(?:\\item\s*\[[^\]]*\]\s*)?(?:\*\s*)?\d{1,3}\s*\.|\\item\s*\[\s*\d{1,3}\s*\.?\]/i,
+    /\n\s*(?:\\item\s*\[[^\]]*\]\s*)?(?:\*\s*)?\d{1,3}\s*\.|\\item\s*\[\s*(?:\d{1,3}|Q)\s*\.?\]/i,
   )
   let chunk = nextQ > 40 ? src.slice(start, start + m[0].length + nextQ) : src.slice(start, start + 3500)
   const ansAt = chunk.search(/\n\s*Ans\.\s*\(/i)
   if (ansAt > 80) chunk = chunk.slice(0, ansAt)
   // Drop the item wrapper so flatten sees the tabular body.
-  return chunk.replace(/^[\s\S]*?(?=Match\s+List)/i, '')
+  return chunk.replace(/^[\s\S]*?(?=Match\s+(?:the|each|List))/i, '')
 }
 
 /**
@@ -150,7 +153,10 @@ function rebuildMatchListStemFromOcr(text, src, printed = 0) {
     }
   }
   if (!window) return ''
-  const flat = tidyMatchListText(rewriteLatexItemLabels(flattenTabularMatchLists(window)))
+  // multirow[t]{(S)![](…)} smash must heal before flatten (2023 P1 Chem Q16).
+  const flat = tidyMatchListText(
+    rewriteLatexItemLabels(flattenTabularMatchLists(cleanMathpixCardText(window))),
+  )
   const parsed = parseMatchingListForDisplay(flat)
   if (!parsed?.listI?.length || parsed.listI.length < 2) return ''
   if (!parsed.listII?.length || parsed.listII.length < 2) return ''
@@ -197,39 +203,155 @@ function matchOptionsFromOcrWindow(src, printed) {
  * @param {object} q
  * @param {unknown} source
  */
+/**
+ * List-I reaction-row crops were dumped after the table / onto List-II while List-I
+ * rows still show thin text (2023 P1 Chem Q16 / paper Q50). Rebuild from the OCR
+ * tabular so (Q)(R)(S) keep the paper-aligned Mathpix row crops.
+ * @param {unknown} text
+ */
+export function matchListFiguresStolenOntoListII(text) {
+  const t = String(text ?? '')
+  if (!/(?:List|Column)\s*[-–]?\s*I/i.test(t) || !/(?:List|Column)\s*[-–]?\s*II/i.test(t)) return false
+  const figRe = /\\includegraphics(?:\[[^\]]*\])?\{[^}]+\}|!\[[^\]]*\]\([^)]+\)/gi
+  const urls = t.match(figRe) || []
+  if (urls.length < 1) return false
+
+  // (S) cell / sequential row: remnant text, no figure before the next row / & / List-II.
+  const sCell = t.match(
+    /\(\s*S\s*\)([\s\S]{0,420}?)(?=\(\s*[PQR1-5]\s*\)|(?:^|\n)\s*(?:List|Column)\s*[-–]?\s*II\b|&\s*\(\s*[1-5]\s*\)|\\end\{tabular\})/i,
+  )
+  const sBody = String(sCell?.[1] ?? '')
+  const sHasFig = figRe.test(sBody)
+  figRe.lastIndex = 0
+  const sLooksThin =
+    !sHasFig &&
+    (/\(\s*single enantiomer\s*\)|single enantiomer/i.test(sBody) ||
+      (/\\xrightarrow/i.test(sBody) && sBody.replace(/\$[^$]*\$/g, '').trim().length < 80) ||
+      !sBody.replace(/[\s$\\&]/g, '').trim())
+
+  const trailingAfterTable =
+    /\\end\{tabular\}[\s\S]{0,200}?(?:\\includegraphics|!\[[^\]]*\]\()/i.test(t) ||
+    /(?:List|Column)\s*[-–]?\s*II[\s\S]+?(?:\\includegraphics(?:\[[^\]]*\])?\{[^}]+\}|!\[[^\]]*\]\([^)]+\))\s*$/i.test(
+      t,
+    )
+  const gluedOnListII =
+    /\(\s*[1-5]\s*\)[^\n]{0,80}?(?:Mixture of (?:diastereomers|enantiomers|structural isomers)|Inversion|Retention)[\s\S]{0,120}?(?:\\includegraphics|!\[[^\]]*\]\()/i.test(
+      t,
+    )
+
+  // Text names on (Q)/(R) while 2+ row crops sit after the table → paper alignment lost.
+  const qRAreText =
+    /\(\s*Q\s*\)[^&\n]{8,120}?\\xrightarrow/i.test(t) &&
+    /\(\s*R\s*\)[^&\n]{8,120}?\\xrightarrow/i.test(t) &&
+    !/\(\s*Q\s*\)[^&]*?(?:\\includegraphics|!\[[^\]]*\]\()/i.test(t) &&
+    !/\(\s*R\s*\)[^&]*?(?:\\includegraphics|!\[[^\]]*\]\()/i.test(t)
+  const misalignedReactionRows = trailingAfterTable && qRAreText && urls.length >= 2
+
+  return (sLooksThin && (trailingAfterTable || gluedOnListII)) || misalignedReactionRows
+}
+
+/**
+ * True when OCR still has figure rows for (Q)/(R)/(S) but the card shows KaTeX
+ * reaction names on (Q) (partial heal left paper alignment wrong).
+ * @param {object} q
+ * @param {unknown} source
+ */
+export function matchListKatexWhereOcrHasRowCrops(q, source) {
+  const text = String(q?.text ?? '')
+  const src = String(source ?? '')
+  if (!text || src.length < 40) return false
+  if (hasOriginalPageCrop(text) || hasOriginalPageCrop(q?.passageText)) return false
+  if (!/\(\s*Q\s*\)[^&\n]{8,160}?\\xrightarrow/i.test(text)) return false
+  if (/\(\s*Q\s*\)[^&\n]{0,160}?(?:\\includegraphics|!\[[^\]]*\]\()/i.test(text)) return false
+  const printed = Number(q?.printedNumber ?? q?.questionNumber ?? q?.pyqSlot) || 0
+  const ocrWindow = matchListOcrWindow(src, printed)
+  if (!ocrWindow) return false
+  return /(?:\\includegraphics|!\[[^\]]*\]\()[^)]*(?:Q|R|S)|(?:\(\s*[QRS]\s*\))\s*(?:\\includegraphics|!\[)/i.test(
+    ocrWindow,
+  )
+}
+
+/**
+ * Shared heal / Auto-fix / Approve gate: List-I paper alignment is wrong.
+ * @param {object} q
+ * @param {unknown} [source]
+ */
+export function matchListPaperAlignmentBroken(q, source = '') {
+  if (!q || typeof q !== 'object' || q.placeholder === true || isMatrixGridCard(q)) return false
+  const text = String(q.text ?? '')
+  if (matchListFiguresStolenOntoListII(text)) return true
+  return matchListKatexWhereOcrHasRowCrops(q, source)
+}
+
+/**
+ * Move orphan List-I row crops from after the table / List-II back onto (Q)/(R)/(S).
+ * Persists the same placement the review page already shows via sanitize.
+ * @param {string} text
+ */
+function persistOrphanListIRowCrops(text) {
+  const raw = String(text ?? '')
+  if (!/(?:List|Column)\s*[-–]?\s*I/i.test(raw)) return raw
+  if (!/\\includegraphics|!\[[^\]]*\]\(/.test(raw)) return raw
+  const flat = flattenTabularMatchLists(raw)
+  const aligned = giveOrphanFiguresToThinListIRows(flat)
+  return aligned || raw
+}
+
+/**
+ * @param {object} q
+ * @param {string} text
+ * @param {unknown} [options]
+ */
+function finishMatchListCard(q, text, options) {
+  const aligned = persistOrphanListIRowCrops(text)
+  const opts = options !== undefined ? options : q.options
+  if (aligned === String(q.text ?? '') && opts === q.options) return q
+  return {
+    ...q,
+    text: aligned,
+    ...(opts !== q.options ? { options: opts } : {}),
+    cleanStatus: undefined,
+    cleanNotes: undefined,
+  }
+}
+
 export function enrichMatchListsFromOcr(q, source) {
   if (!q || typeof q !== 'object' || q.placeholder === true || isMatrixGridCard(q)) return q
   const src = String(source ?? '')
   let text = String(q.text ?? '').trim()
-  if (!text || src.length < 40) return q
-  if (hasOriginalPageCrop(text) || hasOriginalPageCrop(q.passageText)) return q
+  if (!text) return q
+  // Even without OCR, persist orphan→row placement so storage matches the preview.
+  if (src.length < 40) return finishMatchListCard(q, text)
+  if (hasOriginalPageCrop(text) || hasOriginalPageCrop(q.passageText)) return finishMatchListCard(q, text)
 
   const stripped = looksLikeStrippedMatchShell(text)
   const truncatedMain = looksLikeTruncatedMainMatchList(text)
-  const stemRomanII = (text.match(/\(\s*(?:I{1,3}|IV)\s*\)/g) || []).length
-  const stemArabicII =
-    /(?:List|Column)\s*[-–]?\s*II\b/i.test(text) &&
-    (text.match(/(?:^|\n)\s*\(\s*[1-4]\s*\)/g) || []).length >= 2 &&
-    stemRomanII < 2
+  const stolenFigs = matchListFiguresStolenOntoListII(text)
   const printed = Number(q.printedNumber ?? q.questionNumber ?? q.pyqSlot) || 0
-  // Truncated Main stems ("Match List…\n\nList-I") never carry Arabic List-II rows in the
-  // card text, so stemArabicII alone missed Q36/Q65 — always rebuild from the OCR tabular.
-  if (
-    stripped ||
-    truncatedMain ||
-    (MATCH_WORD_RE.test(text) && stemArabicII && /Match\s+List/i.test(text))
-  ) {
+  // Truncated Main stems ("Match List…\n\nList-I") rebuild from the OCR tabular (Q36/Q65).
+  // Stolen List-I crops on List-II (2023 P1 Chem Q16) also rebuild from the scan window.
+  // Do NOT rebuild every complete "Match List" card that already has Arabic List-II —
+  // that rewrote good tabular stems from a weaker OCR window (2014 P2 Q20).
+  if (stripped || truncatedMain || stolenFigs) {
     const rebuilt = rebuildMatchListStemFromOcr(text, src, printed)
-    if (rebuilt && (stripped || truncatedMain || rebuilt.length >= 80)) {
+    if (rebuilt && (stripped || truncatedMain || stolenFigs || rebuilt.length >= 80)) {
       const fromOcr = matchOptionsFromOcrWindow(src, printed)
-      const options = fromOcr || q.options
-      return { ...q, text: rebuilt, options, cleanStatus: undefined, cleanNotes: undefined }
+      return finishMatchListCard(q, rebuilt, fromOcr || q.options)
+    }
+  }
+
+  // Even after a partial local heal left (S) as a figure, rebuild when OCR still has
+  // figure rows for (Q)/(R) and the card shows KaTeX names instead (paper alignment).
+  if (matchListKatexWhereOcrHasRowCrops(q, src)) {
+    const rebuilt = rebuildMatchListStemFromOcr(text, src, printed)
+    if (rebuilt && /\\includegraphics|!\[/.test(rebuilt) && rebuilt.length >= 80) {
+      return finishMatchListCard(q, rebuilt, q.options)
     }
   }
 
   const needI = matchQuestionMissingListI({ text, options: q.options })
   const needII = MATCH_WORD_RE.test(text) && !hasListTwo(text)
-  if (!needI && !needII) return q
+  if (!needI && !needII) return finishMatchListCard(q, text)
   const rowP = text.match(/\(\s*P\s*\)\s+[^\n]{8,70}/)
   const distinctive = text.match(
     /(?:One mole of a|Four identical thin|A light ray is incident|The circuit shown in the figure|Let\s+\$\\alpha|Based on VSEPR|List-I contains various reaction sequences and List-II contains the possible|List-I contains various reaction sequences and List-II contains different phenolic|Among the following phenolic|In a conductometric)[^\n]{0,40}/i,
@@ -247,9 +369,11 @@ export function enrichMatchListsFromOcr(q, source) {
     nextStem > 40 ? rawWindow.slice(0, (needII && !needI ? 24 : 0) + nextStem) : rawWindow
   const heading = idx >= 0 ? window.slice(idx - from).search(PAPER_HEADING_RE) : -1
   if (heading > 0) window = window.slice(0, idx - from + heading)
-  if (!looksLikeMatchColumnUpload(window) && !looksLikeMatchColumnUpload(text)) return q
+  if (!looksLikeMatchColumnUpload(window) && !looksLikeMatchColumnUpload(text)) {
+    return finishMatchListCard(q, text)
+  }
   const parsed = parseMatchColumnUpload(window.length > 80 ? window : text)
-  if (!parsed) return q
+  if (!parsed) return finishMatchListCard(q, text)
   if (needI) {
     const block = formatListIFromMatchParse(parsed)
     if (block && !/\(\s*[PQRSABCD]\s*\)\s+(?!\(\s*[PQRSABCD1-5]\s*\))\S/.test(text)) {
@@ -268,6 +392,5 @@ export function enrichMatchListsFromOcr(q, source) {
     const blockII = formatListIIFromMatchParse(parsed)
     if (blockII && !hasListTwo(text)) text = `${text.trim()}\n\n${blockII}`
   }
-  if (text === q.text) return q
-  return { ...q, text }
+  return finishMatchListCard(q, text)
 }

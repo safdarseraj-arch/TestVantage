@@ -273,16 +273,24 @@ export function withPrintedAnswerDifference(result, card) {
   const verdict = String(result?.verdict ?? '')
   if (verdict !== 'matches' && verdict !== 'differs') return result
   const patch = officialPyqPrintedAnswerPatch(card, result)
-  if (!patch) return result
+  const differences = Array.isArray(result?.differences) ? result.differences : []
+  // Drop Gemini "answer differ" noise when the key already matches (e.g. "(C, D)" vs "C, D").
+  const withoutCosmetic = differences.filter((d) => String(d?.kind ?? '') !== 'wrong_answer' || Boolean(patch))
+  if (!patch) {
+    return withoutCosmetic.length !== differences.length ? { ...result, differences: withoutCosmetic } : result
+  }
   const onCard = formatOfficialPyqAnswerKey(card)
   const detail = onCard
     ? `The page prints answer ${String(result.printed_answer).trim()}; the card says ${onCard}.`
     : `The page prints answer ${String(result.printed_answer).trim()}; the card has no answer.`
-  const differences = Array.isArray(result?.differences) ? result.differences : []
   if (verdict === 'matches') {
     return { ...result, verdict: 'differs', textMatches: true, differences: [{ kind: 'wrong_answer', detail }] }
   }
-  return { ...result, differences: [...differences, { kind: 'wrong_answer', detail }] }
+  const already = withoutCosmetic.some((d) => String(d?.kind ?? '') === 'wrong_answer')
+  return {
+    ...result,
+    differences: already ? withoutCosmetic : [...withoutCosmetic, { kind: 'wrong_answer', detail }],
+  }
 }
 
 /** @param {any} q */

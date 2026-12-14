@@ -372,12 +372,27 @@ export async function healOfficialPyqGapsFromSavedPdf(paperId, opts = {}) {
   })
   if (!saved) return { ok: false, error: 'Could not save the healed paper.' }
 
-  onProgress?.(94, 'Keeping Mathpix pictures local…')
+  onProgress?.(90, 'Keeping Mathpix pictures local…')
   try {
     const { keepPaperPicturesLocal } = await import('./officialPyqOriginalCompare.js')
     await keepPaperPicturesLocal(paperId)
   } catch {
     /* local picture keep is best-effort */
+  }
+
+  // P0: reaction-scheme page crops from the attached PDF (pixels only). Runs after
+  // Mathpix gap fill so missing-scheme / orphan-(iii) stems get a real figure.
+  let schemesFixed = 0
+  try {
+    onProgress?.(93, 'Cropping reaction schemes from the original PDF…')
+    const { autoCropReactionSchemesOnPaper } = await import('./officialPyqAutoSchemeCrop.js')
+    const schemeOut = await autoCropReactionSchemesOnPaper(paperId, {
+      signal: opts.signal,
+      max: 12,
+    })
+    schemesFixed = Array.isArray(schemeOut?.fixed) ? schemeOut.fixed.length : 0
+  } catch {
+    schemesFixed = 0
   }
 
   let quality = null
@@ -430,6 +445,11 @@ export async function healOfficialPyqGapsFromSavedPdf(paperId, opts = {}) {
   } else {
     noteParts.push('Saved-PDF Mathpix re-read finished. No empty stems were left to fill.')
   }
+  if (schemesFixed) {
+    noteParts.push(
+      `Placed ${schemesFixed} reaction-scheme crop(s) from the original PDF page (lead sentence kept).`,
+    )
+  }
   if (stillEmpty) {
     noteParts.push(
       `${stillEmpty} empty slot(s) remain. A clearer Mathpix scan (or a different PDF that actually contains those pages) is still needed.`,
@@ -444,6 +464,7 @@ export async function healOfficialPyqGapsFromSavedPdf(paperId, opts = {}) {
     paper: saved,
     stemsFilled: stemsFilledFinal,
     figuresFilled: figuresFilledFinal,
+    schemesFixed,
     stillEmpty,
     markersBefore: oldMarkers,
     markersAfter: newMarkers,

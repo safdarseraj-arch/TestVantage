@@ -1314,6 +1314,17 @@ class OfficialPyqCropRequest(BaseModel):
     y1: float = Field(..., ge=0, le=1)
 
 
+class OfficialPyqAutoSchemeCropRequest(BaseModel):
+    """Find and crop a printed reaction scheme (pixels only). Page optional — locate uses card text."""
+
+    page: int | None = Field(None, ge=1)
+    pages: list[int] = Field(default_factory=list)
+    printed_number: int = Field(0, ge=0)
+    card_text: str = ""
+    occurrence: int = Field(0, ge=0)
+    same_number_count: int = Field(1, ge=1)
+
+
 class OfficialPyqCompareQuestionRequest(BaseModel):
     """One card vs the original page. Reports differences only; never rewrites the card."""
 
@@ -1408,6 +1419,31 @@ async def official_pyq_original_crop(paper_id: str, body: OfficialPyqCropRequest
     except (opc.OriginalMissingError, ValueError) as exc:
         raise _compare_http_error(exc) from exc
     return {"ok": True, **result}
+
+
+@app.post("/api/official-pyq/original/{paper_id}/auto-scheme-crop", tags=["Official PYQ"])
+async def official_pyq_auto_scheme_crop(
+    paper_id: str, body: OfficialPyqAutoSchemeCropRequest
+) -> dict[str, Any]:
+    """Ink-box the printed reaction scheme on the attached PDF and crop it. Pixels only; no Gemini."""
+    import asyncio
+
+    import official_pyq_compare as opc
+
+    try:
+        result = await asyncio.to_thread(
+            opc.auto_crop_reaction_scheme,
+            paper_id,
+            page=body.page,
+            pages=list(body.pages or []),
+            printed_number=body.printed_number,
+            card_text=body.card_text,
+            occurrence=body.occurrence,
+            same_number_count=body.same_number_count,
+        )
+    except (opc.OriginalMissingError, ValueError) as exc:
+        raise _compare_http_error(exc) from exc
+    return result
 
 
 class OfficialPyqMathpixCropsRequest(BaseModel):

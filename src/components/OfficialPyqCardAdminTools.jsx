@@ -765,7 +765,7 @@ export default function OfficialPyqCardAdminTools({ paperId, index, card, onSave
             : `Compare finished at ${at}: Q${goTo} differs from the original — see the list above.${
                 officialPyqCompareHasSuggestion(out.card?.originalCompare)
                   ? ' Click Fix it now to save the corrected version, or Edit question to check it first.'
-                  : ''
+                  : ' No Fix it now — Compare did not return pictures/text to apply. Use Show original page + Edit question, or Compare again.'
               }`
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Compare failed.')
@@ -889,6 +889,12 @@ export default function OfficialPyqCardAdminTools({ paperId, index, card, onSave
               {hasSuggestion ? (
                 <p data-testid="official-pyq-open-suggestion">
                   Click Fix it now to save the corrected version (you can Undo), or Edit question to check it first.
+                </p>
+              ) : compare.verdict === 'differs' ? (
+                <p data-testid="official-pyq-no-suggestion" className="form-hint">
+                  {(compare.differences || []).some((d) => /missing_figure/i.test(String(d?.kind ?? '')))
+                    ? 'Compare flagged a missing or broken figure, but did not cut usable pictures from the page — Fix it now is not available. Press Show original page, then Edit question to place the schemes, or press Compare this question again.'
+                    : 'Compare found a difference but has no corrected text or pictures to apply — Fix it now is not available. Press Show original page and Edit question, or Compare this question again.'}
                 </p>
               ) : null}
             </>

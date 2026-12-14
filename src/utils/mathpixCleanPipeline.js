@@ -19,6 +19,8 @@
 import {
   closedChemReactionDisplays,
   finishedMathReviewView,
+  foldOrphanedReactionIiiSteps,
+  foldStyreneSchemeToTwoLines,
   hasUnclosedDisplayMath,
   latexExtractionIncomplete,
   splitGluedChemDisplayEquations,
@@ -679,20 +681,17 @@ export function tidyMatchListRowLabels(text) {
 export function cleanMathpixCardText(text) {
   let t = tidyMatchListRowLabels(htmlReactionsToMath(String(text ?? '')))
   // `$\\multirow[t]{2}{*}{(S)$\\includegraphics{…}$}` — Mathpix multirow smash around a
-  // List-I (S) figure (2023 P1 Chem Q16). Closer may be `$}` or `}$`.
+  // List-I (S) figure (2023 P1 Chem Q16). Closer may be `$}` or `}$`; OCR often omits
+  // the `$` after `(S)` and uses `![](…)` instead of `\\includegraphics`.
   t = t.replace(
-    /\$?\\multirow\[[^\]]*\]\{[^}]*\}\{[^}]*\}\{\(S\)\$(\\includegraphics\{[^}]+\})\$?\}/g,
+    /\$?\\multirow\[[^\]]*\]\{[^}]*\}\{[^}]*\}\{\(S\)\$?(\\includegraphics\{[^}]+\}|!\[[^\]]*\]\([^)]+\))\$?\}/g,
     '(S)$1',
   )
   t = t.replace(
-    /\$?\\multirow\[[^\]]*\]\{[^}]*\}\{[^}]*\}\{\(S\)\$(!\[[^\]]*\]\([^)]+\))\$?\}/g,
+    /\$\\multirow\\lfloor[\s\S]*?\{\(S\)\$?(\\includegraphics\{[^}]+\}|!\[[^\]]*\]\([^)]+\))\$?\}/g,
     '(S)$1',
   )
-  t = t.replace(
-    /\$\\multirow\\lfloor[\s\S]*?\{\(S\)\$(\\includegraphics\{[^}]+\})\$?\}/g,
-    '(S)$1',
-  )
-  t = splitGluedChemDisplayEquations(t)
+  t = foldStyreneSchemeToTwoLines(foldOrphanedReactionIiiSteps(splitGluedChemDisplayEquations(t)))
   t = inlineSingleSymbolDisplayMath(t)
   t = restoreDroppedMsOnGivenLine(t)
   t = t.replace(/\$\$\s*(?=\\includegraphics\b)/g, (full, offset, whole) => {

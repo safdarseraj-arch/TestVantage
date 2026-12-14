@@ -560,8 +560,20 @@ const PRINTED_ANSWER_FIELDS = [
  * @param {unknown} printed
  * @param {any} [card]
  */
+/** Strip outer answer parens: "(C)" → "C", "(C, D)" → "C, D" (Gemini often quotes keys that way). */
+function normalizePrintedAnswerRaw(raw) {
+  const s = String(raw ?? '').trim()
+  const multi = s.match(/^\(\s*([A-H](?:\s*,\s*[A-H])+)\s*\)$/i)
+  if (multi) return multi[1].replace(/\s*,\s*/g, ', ')
+  const one = s.match(/^\(\s*([A-H])\s*\)$/i)
+  if (one) return one[1]
+  return s.replace(/^\(?([A-H])\)?$/i, '$1')
+}
+
 export function officialPyqPrintedAnswerFields(printed, card) {
-  const raw = String(printed ?? '').trim().replace(/^(?:ANSWER|Ans(?:wer)?|Key)\s*[:.\-=]?\s*/i, '').replace(/[.;]\s*$/, '')
+  const raw = normalizePrintedAnswerRaw(
+    String(printed ?? '').trim().replace(/^(?:ANSWER|Ans(?:wer)?|Key)\s*[:.\-=]?\s*/i, '').replace(/[.;]\s*$/, ''),
+  )
   if (!raw) return null
   const type = String(card?.questionType ?? '')
   const multi = /multiple/i.test(type) || Array.isArray(card?.correctIndices)
@@ -572,7 +584,7 @@ export function officialPyqPrintedAnswerFields(printed, card) {
     : /integer/i.test(type) || card?.correctInteger != null
       ? { correctInteger: 0 }
       : card
-  const typed = parseOfficialPyqAnswerKey(raw.replace(/^\(?([A-H])\)?$/i, '$1'), hint)
+  const typed = parseOfficialPyqAnswerKey(raw, hint)
   /** @type {Record<string, unknown>} */
   const fields = {}
   const read = typed.ok ? typed.patch : detectAnswerFromPaper(`ANSWER : ${raw}`)

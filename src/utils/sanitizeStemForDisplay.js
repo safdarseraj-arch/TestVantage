@@ -8,6 +8,7 @@
 
 import {
   flattenTabularMatchLists,
+  giveOrphanFiguresToThinListIRows,
   looksLikeMatchingListStem,
   normalizeMatchAnswerKey,
   optionsLookLikeMatchAnswers,
@@ -104,6 +105,8 @@ export function sanitizeStemForDisplay(text, options = []) {
     // Plural “figures” → per List-I row; singular “the figure” → stem before lists.
     t = placeAsShownFiguresIntoListIRows(t)
     t = placeAsShownStemFigureBeforeLists(t)
+    // Trailing / List-II-stolen List-I crops (2023 P1 Chem Q16 row S).
+    t = giveOrphanFiguresToThinListIRows(t)
     t = peelForeignComprehensionFromStem(t)
     t = stripOfficialPyqPaperChrome(t)
     t = normalizeBrokenMathpixGraphics(t)

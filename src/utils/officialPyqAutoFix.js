@@ -34,6 +34,11 @@ import {
   officialPyqPrintedKeyMissingGoTo,
   persistOfficialPyqQualityRun,
 } from './officialPyqLocalQuality.js'
+import {
+  applyAutoSchemeCropToCard,
+  cardNeedsReactionSchemeCrop,
+} from './officialPyqAutoSchemeCrop.js'
+import { enrichMatchListsFromOcr, matchListPaperAlignmentBroken } from './restoreMatchListsOcr.js'
 
 export const OFFICIAL_PYQ_AUTO_FIX_SOURCE = 'auto_compare'
 /** Runs that may retry a card after a timeout or network failure. */
@@ -62,10 +67,13 @@ const drawnProblems = officialPyqDrawnProblems
  */
 export function officialPyqAlertGoTo(paper) {
   const questions = Array.isArray(paper?.questions) ? paper.questions : []
+  const ocr = String(paper?.preparedText ?? '')
   const out = new Set(officialPyqFlaggedGoTo(paper))
   questions.forEach((q, i) => {
     if (!q || isOfficialPyqPlaceholder(q) || q.adminApproved === true) return
     if (drawnProblems(q).length) out.add(i + 1)
+    // List-I row crops after the table / KaTeX where OCR has paper figures.
+    if (matchListPaperAlignmentBroken(q, ocr)) out.add(i + 1)
   })
   return [...out].sort((a, b) => a - b)
 }
@@ -265,8 +273,66 @@ export async function autoFixFlaggedOfficialPyqCards(paperId, opts = {}) {
     const card = getOfficialPyqPendingPaper(paperId)?.questions?.[index]
     if (!card) continue
     const signature = officialPyqAutoFixSignature(card)
-    const keyOnStore = keyOnly.has(goTo) && storedKeyPatch(card)
-    const stored = keyOnStore ? null : storedNewerCorrection(card)
+    // Cheap List-I paper alignment: put orphan row crops back / rebuild from OCR before Gemini.
+    if (!officialPyqCardHumanEdited(card) && matchListPaperAlignmentBroken(card, ocr)) {
+      const aligned = enrichMatchListsFromOcr(card, ocr)
+      if (aligned && String(aligned.text ?? '') !== String(card.text ?? '')) {
+        const draft = {
+          ...officialPyqDraftFromCard(card),
+          text: aligned.text,
+          options: Array.isArray(aligned.options)
+            ? aligned.options.map((o) => String(o ?? ''))
+            : Array.isArray(card?.options)
+              ? card.options.map((o) => String(o ?? ''))
+              : [],
+          source: 'auto_match_list_align',
+        }
+        const saved = saveOfficialPyqCardEdit(paperId, index, draft)
+        if (saved.ok) {
+          const freshAlign = getOfficialPyqPendingPaper(paperId)?.questions?.[index]
+          markAttempt(paperId, index, [officialPyqAutoFixSignature(freshAlign), signature], {
+            outcome: 'fixed',
+            source: 'auto_match_list_align',
+          })
+          const rechecked = recheckOfficialPyqCardQuality(paperId, index)
+          const still = (rechecked?.localQuality?.failedGoTo || []).map(Number).includes(goTo)
+          if (!still && !matchListPaperAlignmentBroken(freshAlign, ocr)) {
+            out.fixed.push(goTo)
+            continue
+          }
+          // Alignment improved but another alert remains — fall through.
+        }
+      }
+    }
+    // P0 scheme crop: place printed PDF pixels before spending Gemini, when the alert is
+    // a missing / exploded / orphan-(iii) reaction scheme. Never rewrites option crops.
+    if (!officialPyqCardHumanEdited(card) && cardNeedsReactionSchemeCrop(card, cardReasons(card, ocr))) {
+      try {
+        const scheme = await applyAutoSchemeCropToCard(paperId, index, card, { signal })
+        if (scheme.ok && scheme.saved) {
+          const freshScheme = getOfficialPyqPendingPaper(paperId)?.questions?.[index]
+          markAttempt(paperId, index, [officialPyqAutoFixSignature(freshScheme), signature], {
+            outcome: 'fixed',
+            source: 'auto_scheme_crop',
+          })
+          const rechecked = recheckOfficialPyqCardQuality(paperId, index)
+          const still = (rechecked?.localQuality?.failedGoTo || []).map(Number).includes(goTo)
+          if (!still) {
+            out.fixed.push(goTo)
+            continue
+          }
+          // Scheme placed but another alert remains — fall through to Compare.
+        }
+      } catch (err) {
+        if (err instanceof DOMException && err.name === 'AbortError') {
+          return { ...out, ok: false, aborted: true, error: 'Stopped.' }
+        }
+        /* scheme crop is best-effort; Compare may still help */
+      }
+    }
+    const liveCard = getOfficialPyqPendingPaper(paperId)?.questions?.[index] || card
+    const keyOnStore = keyOnly.has(goTo) && storedKeyPatch(liveCard)
+    const stored = keyOnStore ? null : storedNewerCorrection(liveCard)
     let result
     let compared
     if (keyOnStore || stored) {
@@ -274,19 +340,19 @@ export async function autoFixFlaggedOfficialPyqCards(paperId, opts = {}) {
       result = { verdict: String(compared?.verdict ?? 'differs'), differences: compared?.differences, pages: compared?.pages }
     } else {
       try {
-        result = await compare(paperId, index, card, { signal })
+        result = await compare(paperId, index, liveCard, { signal })
       } catch (err) {
         if (err instanceof DOMException && err.name === 'AbortError') return { ...out, ok: false, aborted: true, error: 'Stopped.' }
         if (err?.code) return { ...out, ok: false, error: err.message || 'Compare stopped.' }
         result = { verdict: 'error', error: err instanceof Error ? err.message : 'Compare failed.' }
       }
-      compared = saveOfficialPyqCompareResult(paperId, index, result, card)?.questions?.[index]?.originalCompare
+      compared = saveOfficialPyqCompareResult(paperId, index, result, liveCard)?.questions?.[index]?.originalCompare
     }
     const verdict = String(result?.verdict ?? 'error')
     const keyInfo = keyOnly.has(goTo)
       ? {
           keyRead: String(compared?.printedAnswer ?? '').trim() !== '',
-          keyTries: (Number(card.autoFix?.keyTries) || 0) + 1,
+          keyTries: (Number(liveCard.autoFix?.keyTries) || 0) + 1,
         }
       : {}
     const note = (reason) => {
@@ -295,7 +361,7 @@ export async function autoFixFlaggedOfficialPyqCards(paperId, opts = {}) {
     }
     if (verdict === 'error') {
       // A timeout or network failure does not use up the card's one try, up to OFFICIAL_PYQ_AUTO_FIX_ERROR_RETRIES runs.
-      const errors = (Number(card.autoFix?.errors) || 0) + 1
+      const errors = (Number(liveCard.autoFix?.errors) || 0) + 1
       if (errors < OFFICIAL_PYQ_AUTO_FIX_ERROR_RETRIES) {
         out.needsAdmin.push({ goTo, reason: `Compare failed: ${result?.error || 'no answer'} It will be tried again next run.` })
         markAttempt(paperId, index, [], { outcome: 'error', errors, reason: String(result?.error || '') })
@@ -304,8 +370,8 @@ export async function autoFixFlaggedOfficialPyqCards(paperId, opts = {}) {
       }
       continue
     }
-    const answer = compared ? officialPyqPrintedAnswerPatch(card, compared) : null
-    const human = officialPyqCardHumanEdited(card)
+    const answer = compared ? officialPyqPrintedAnswerPatch(liveCard, compared) : null
+    const human = officialPyqCardHumanEdited(liveCard)
     if (!compared || (!answer && (human || verdict === 'matches' || !officialPyqCompareHasSuggestion(compared)))) {
       const lost =
         result?.notFound === true ||
@@ -325,11 +391,11 @@ export async function autoFixFlaggedOfficialPyqCards(paperId, opts = {}) {
     }
     let draft
     if (human || keyOnStore) {
-      draft = { ...officialPyqDraftFromCard(card), answerKey: formatOfficialPyqAnswerKey(answer), answerFromPage: true }
+      draft = { ...officialPyqDraftFromCard(liveCard), answerKey: formatOfficialPyqAnswerKey(answer), answerFromPage: true }
     } else {
-      const shown = officialPyqCardForAdmin(paperId, card)
+      const shown = officialPyqCardForAdmin(paperId, liveCard)
       draft = officialPyqDraftFromSuggestion(shown, compared)
-      const reject = officialPyqAutoFixRejectReason(shown, draft, { ocr, printedNumber: officialPyqPrintedNumber(card, index) })
+      const reject = officialPyqAutoFixRejectReason(shown, draft, { ocr, printedNumber: officialPyqPrintedNumber(liveCard, index) })
       if (reject) {
         note(`Correction not used: ${reject}`)
         continue

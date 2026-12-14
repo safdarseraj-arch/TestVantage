@@ -37,7 +37,7 @@ import {
   officialPyqPaperSourceText,
   prepareOfficialPyqHealContext,
 } from './extendTruncatedStem.js'
-import { enrichMatchListsFromOcr } from './restoreMatchListsOcr.js'
+import { enrichMatchListsFromOcr, matchListPaperAlignmentBroken } from './restoreMatchListsOcr.js'
 import { gridFieldsOf, isMatrixGridCard } from './matrixGridPyq.js'
 import { addImportedPyqs } from './pyqStore.js'
 import {
@@ -461,6 +461,20 @@ function officialPyqApproveCheck(paper, preHealed) {
     if (matchMissingListI.length) {
       errors.push(
         `Do not approve: ${matchMissingListI.length} match-the-column question(s) are missing List-I. Re-parse stored OCR or upload again.`,
+      )
+    }
+    const matchAlignBroken = healed.filter(
+      (q) => !isOfficialPyqPlaceholder(q) && matchListPaperAlignmentBroken(q, ocr),
+    )
+    if (matchAlignBroken.length) {
+      const nums = matchAlignBroken
+        .map((q) => Number(q?.pyqSlot ?? q?.questionNumber) || 0)
+        .filter((n) => n > 0)
+        .slice(0, 24)
+      errors.push(
+        `Do not approve: ${matchAlignBroken.length} match-list question(s) still have List-I row pictures out of place${
+          nums.length ? ` (Go to Q ${nums.join(', ')})` : ''
+        }. Run Quality check or Auto-fix, then try again.`,
       )
     }
     const missingList = officialPyqMissingListMessage(healed, (q, i) =>

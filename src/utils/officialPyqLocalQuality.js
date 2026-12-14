@@ -4,7 +4,12 @@
  * Does not approve, publish, or invent missing text.
  */
 
-import { cutPrintedSolutionTail, peelPrintedAnswerFromStem, readPrintedAnswerAndSolution } from './answerProvenance.js'
+import {
+  cutPrintedSolutionTail,
+  peelMatchingSolutionProseFromStem,
+  peelPrintedAnswerFromStem,
+  readPrintedAnswerAndSolution,
+} from './answerProvenance.js'
 import { readEndAnswerSection } from './printedEndSolutions.js'
 import { closedChemReactionDisplays } from './healTruncatedLatex.js'
 import {
@@ -56,7 +61,7 @@ import {
   factsForPaper,
   typeHasNoOptions,
 } from './officialPyqAdminFacts.js'
-import { enrichMatchListsFromOcr } from './restoreMatchListsOcr.js'
+import { enrichMatchListsFromOcr, matchListPaperAlignmentBroken } from './restoreMatchListsOcr.js'
 import { officialPyqStructureDamage } from './officialPyqCardStructure.js'
 import {
   SCRAP_OPTION_RE,
@@ -692,6 +697,12 @@ function stemMissingScanFigures(card, fresh) {
     })
   if (!missing.length) return ''
   const restored = `${have.trim()}\n${missing.join('\n')}`
+  // Do not undo a joined whole-scheme crop by pasting the scan's cut pieces back
+  // (2014 P2 Q37 peroxyester: five pieces → one box, then missing-fig restore used to
+  // append the pieces again and re-flag "shown in pieces").
+  if (!stemWithJoinedFigurePieces(have) && stemWithJoinedFigurePieces(restored)) {
+    return ''
+  }
   const kept = extractMathpixImageUrls(dropOptionFigureRepeatingStem({ ...card, text: restored }).text)
   const added = missing.filter((token) => extractMathpixImageUrls(token).every((url) => kept.includes(url)))
   return added.length ? `${have.trim()}\n${added.join('\n')}` : ''
@@ -816,9 +827,25 @@ const squashSpace = (text) => String(text ?? '').replace(/\s+/g, ' ').trim()
 function printedSolutionInStem(q) {
   if (q?.adminEdited === true || isMatrixGridCard(q)) return null
   const cut = cutPrintedSolutionTail(q?.text)
-  if (!cut?.head.trim()) return null
-  const read = readPrintedAnswerAndSolution(cut.tail)
-  return read.solution || read.answer?.answerSource === 'from_paper' ? { head: cut.head, ...read } : null
+  if (cut?.head.trim()) {
+    const read = readPrintedAnswerAndSolution(cut.tail)
+    if (read.solution || read.answer?.answerSource === 'from_paper') {
+      return {
+        head: cut.head.replace(/\n\s*\\item\s*\[\s*\]\s*$/i, '').trimEnd(),
+        ...read,
+      }
+    }
+  }
+  // Sol. chrome already stripped; worked steps still match the saved solution (2023 P1 Q13).
+  const overlapHead = peelMatchingSolutionProseFromStem(q?.text, q?.solution)
+  if (overlapHead) {
+    return {
+      head: overlapHead,
+      solution: String(q?.solution ?? '').trim() || undefined,
+      answer: { answerSource: 'unknown', answerConfidence: 0 },
+    }
+  }
+  return null
 }
 
 function optionsWithoutSolutionText(q) {
@@ -1015,7 +1042,7 @@ function withInstituteNotes(result, questions) {
   return lines.length ? { ...result, lines: [...result.lines, ...lines] } : result
 }
 
-function stemLeakReason(q, fresh, items) {
+function stemLeakReason(q, fresh, items, ocr = '') {
   const foreign = listRowsFromAnotherQuestion(q, fresh, items)
   if (foreign) {
     const n = Number(items[foreign.source]?.printedNumber) || foreign.source + 1
@@ -1032,7 +1059,7 @@ function stemLeakReason(q, fresh, items) {
     const n = Number(items[figure.source]?.printedNumber) || figure.source + 1
     return `The picture of printed question ${n} is on this card; the scan's own picture is put back`
   }
-  return matchListReason(q, fresh, items)
+  return matchListReason(q, fresh, items, ocr)
 }
 
 /** "4/4" for a card whose lists read as four and four rows; '' when no lists are read. */
@@ -1070,7 +1097,7 @@ function listsDifferFromScan(q, fresh, items) {
 }
 
 /** Answer codes without P–S, list rows read wrong, or lists unlike the scan's (2014 P2 Q37–Q40, Q57–Q60). */
-function matchListReason(q, fresh, items) {
+function matchListReason(q, fresh, items, ocr = '') {
   if (codeOptionsAsPairs(q?.options, q?.text)) {
     return 'The answer codes are shown without P, Q, R, S; they are written as P-1, Q-2, …'
   }
@@ -1082,11 +1109,14 @@ function matchListReason(q, fresh, items) {
   if (listsDifferFromScan(q, fresh, items)) return "List rows of other questions are on this card; the scan's lists are put back"
   if (withoutHeadingOnRowLabel(q?.text) !== String(q?.text ?? '')) return 'A List heading is printed inside a list row; it is removed'
   if (scanListsWhenLayoutBroken(q, fresh)) return "The List-I / List-II rows are broken on this card; the scan's lists are put back"
+  if (matchListPaperAlignmentBroken(q, ocr)) {
+    return 'List-I row pictures sit after the table or on List-II while the rows still show typed text; paper alignment is put back'
+  }
   return ''
 }
 
 /** Tidied lists and written-out codes; the scan's lists on a card nobody edited when it shows other questions' rows. */
-function withMatchListsRepaired(q, fresh, items) {
+function withMatchListsRepaired(q, fresh, items, ocr = '') {
   let next = q
   if (codeOptionsAsPairs(next.options, next.text)) next = tidyMatchListCard(next)
   const tidy = tidyMatchListCard(next)
@@ -1102,6 +1132,11 @@ function withMatchListsRepaired(q, fresh, items) {
   if (unheaded !== String(next.text ?? '')) next = { ...next, text: unheaded }
   const scanLists = scanListsWhenLayoutBroken(next, fresh)
   if (scanLists) next = scanLists
+  // Paper row crops dumped after the table / KaTeX where OCR has figures — put List-I back.
+  if (matchListPaperAlignmentBroken(next, ocr) || matchListPaperAlignmentBroken(next, '')) {
+    const aligned = enrichMatchListsFromOcr(next, ocr)
+    if (aligned && String(aligned.text ?? '') !== String(next.text ?? '')) next = aligned
+  }
   return next
 }
 
@@ -1124,7 +1159,7 @@ function chapterReason(q) {
 }
 
 /** The scan's own text replaces foreign list rows on a card nobody edited; an edited card only loses the foreign rows. */
-function withStemLeaksRepaired(q, fresh, items) {
+function withStemLeaksRepaired(q, fresh, items, ocr = '') {
   let next = q
   const foreign = listRowsFromAnotherQuestion(next, fresh, items)
   if (foreign) {
@@ -1137,7 +1172,7 @@ function withStemLeaksRepaired(q, fresh, items) {
   if (choices) next = { ...next, text: withoutForeignListRows(next.text, choices.lines) }
   const figure = figureFromAnotherQuestion(next, fresh, items)
   if (figure) next = { ...next, text: String(next.text).split(figure.url).join(figure.replacement) }
-  next = withMatchListsRepaired(next, fresh, items)
+  next = withMatchListsRepaired(next, fresh, items, ocr)
   if (chapterIsNotAName(next)) next = { ...next, chapter: 'General' }
   return next
 }
@@ -1259,7 +1294,7 @@ function cardDamageReason(q, fresh, passageLostFigure, solutionRules = true, ite
     return 'The solution still shows raw maths code on screen; it is cleaned for display'
   }
   if (isMatrixGridCard(q)) return drawnReason(q)
-  const leak = stemLeakReason(q, fresh, items)
+  const leak = stemLeakReason(q, fresh, items, ocr)
   if (leak) return leak
   const tidy = scanTidyReason(q, ocr)
   if (tidy) return tidy
@@ -1451,7 +1486,7 @@ function withDamageRepaired(q, fresh, siblingPassage, items = [], ocr = '') {
     }
     return next
   }
-  next = withStemLeaksRepaired(next, fresh, items)
+  next = withStemLeaksRepaired(next, fresh, items, ocr)
   const unnumbered = stemWithoutPrintedNumber(next, ocr)
   if (unnumbered) next = { ...next, text: unnumbered }
   const swapped = choicesLeftInStem(next)
@@ -2628,7 +2663,7 @@ export function persistOfficialPyqQualityRun(paper) {
           const source = ocr || String(full?.preparedText ?? '')
           const fresh = freshCardFor(stored, i, source)
           const items = freshCardsFromOcr(source)
-          if (stemLeakReason(stored[i], fresh, items) && !stemLeakReason(q, fresh, items)) return i
+          if (stemLeakReason(stored[i], fresh, items, source) && !stemLeakReason(q, fresh, items, source)) return i
           if (scanTidyReason(stored[i], source) && !scanTidyReason(q, source)) return i
           if (drawnReason(stored[i]) && !drawnReason(q)) return i
           if (chapterReason(stored[i]) && !chapterReason(q)) return i

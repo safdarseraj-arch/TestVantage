@@ -109,7 +109,11 @@ import {
 } from './passage.js'
 import { stemLooksIncompleteOnDisplay } from './sanitizeStemForDisplay.js'
 import { visibleLatexSourceHits } from './visibleLatexSource.js'
-import { peelPrintedAnswerFromStem } from './answerProvenance.js'
+import {
+  cutPrintedSolutionTail,
+  peelMatchingSolutionProseFromStem,
+  peelPrintedAnswerFromStem,
+} from './answerProvenance.js'
 import { restoreDroppedMsOnGivenLine } from './mathpixCleanPipeline.js'
 import { repairSmashedWeightSubscripts } from './wrapBareLatexRuns.js'
 import { assignUniqueOfficialPyqNumbers } from './officialPyqMissingSlots.js'
@@ -263,7 +267,11 @@ export function stemLooksCutOff(text) {
       /\bthen\b[\s\S]{0,48}(?:is equal to|equals?)\s*(?:_{2,}|\.{3}|…|____|\\underline)\s*$/i.test(
         after,
       ) ||
-      /\bthen\b[\s\S]{0,48}(?:_{2,}|\.{3}|…|____|\\underline)\s*$/i.test(after)
+      /\bthen\b[\s\S]{0,48}(?:_{2,}|\.{3}|…|____|\\underline)\s*$/i.test(after) ||
+      // Integer / fill-blank ask: "then the value of 2b is" is complete (2023 P1 Q13).
+      /\bthen\b[\s\S]{0,80}\b(?:value|number|sum|product|amount|result)\b[\s\S]{0,48}\bis\s*$/i.test(
+        after,
+      )
     if (
       !finishedCloser &&
       after.length < 28 &&
@@ -467,8 +475,13 @@ function sliceUntilStemEnd(taken) {
   const nextBlankEnglish = t.slice(40).search(/\n{2,}(?:The|A|An) [A-Za-z]/)
   if (nextBlankEnglish >= 0) end = Math.min(end, 40 + nextBlankEnglish)
   // Printed key / solution after the stem must not ride along (Q13/Q26 over-extend).
-  const ansAt = t.slice(20).search(/\n\s*(?:Ans(?:wer)?\.?|Sol(?:ution)?\.?)\b/i)
+  // FIITJEE scans print "\\item[] Sol. 3" — stop before that chrome, not only bare "Sol.".
+  const ansAt = t
+    .slice(20)
+    .search(/\n\s*(?:\\item\s*\[\s*\]\s*)?(?:Ans(?:wer)?\.?|Sol(?:ution)?\.?)\b/i)
   if (ansAt >= 0) end = Math.min(end, 20 + ansAt)
+  const nextItemQStar = t.slice(20).search(/\n\s*\\item\s*\[\s*\]\s*\*?Q\s*\.\s*\d{1,3}\b/i)
+  if (nextItemQStar >= 0) end = Math.min(end, 20 + nextItemQStar)
   const itemizeEnd = t.slice(20).search(/\\end\{itemize\}/i)
   if (itemizeEnd >= 0) end = Math.min(end, 20 + itemizeEnd)
   return stripPageBreakAndSectionGlue(t.slice(0, end))
@@ -2080,16 +2093,23 @@ export function restoreReactionSchemeBodyFromSource(stem, source) {
   const text = String(stem ?? '').trim()
   const src = String(source ?? '')
   if (!text || src.length < 80) return text
+  // Only LaTeX "reaction scheme" stems (styrene-style). Image-based "following reactions"
+  // (2023 P1 Q36 P–S) are joined elsewhere — never paste a neighbour's scheme over a crop.
   if (!/following reaction scheme|consider the following reaction\b/i.test(text)) return text
+  if (/\/api\/official-pyq\/original\/crops\//i.test(text)) return text
   // Already has the scheme arrows / styrene body.
   if (/\\xrightarrow\b/.test(text) && /Styrene|\\mathrm\{B\}_\{2\}|\\mathbf\{P\}/i.test(text)) {
     return text
   }
   const probes = [
     text.replace(/\$+/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 64),
-    'Consider the following reaction scheme',
-    'following reaction scheme and choose the correct option',
   ]
+  if (/consider the following reaction/i.test(text)) {
+    probes.push('Consider the following reaction scheme')
+  }
+  if (/following reaction scheme/i.test(text)) {
+    probes.push('following reaction scheme and choose the correct option')
+  }
   for (const probe of probes) {
     const needle = String(probe || '').replace(/\s+/g, ' ').trim()
     if (needle.length < 20) continue
@@ -3756,6 +3776,16 @@ export function extendOfficialPyqHealCard(q, source) {
     q.options,
     source,
   )
+  // Extend must not keep a printed Sol. tail (\\item[] Sol. / Sol. …) on the stem.
+  {
+    const cut = cutPrintedSolutionTail(text)
+    if (cut?.head?.trim()) {
+      text = cut.head.replace(/\n\s*\\item\s*\[\s*\]\s*$/i, '').trimEnd()
+    } else {
+      const overlap = peelMatchingSolutionProseFromStem(text, q?.solution)
+      if (overlap) text = overlap
+    }
+  }
   text = ensureStemMathDelimiters(stripPageBreakAndSectionGlue(text))
   let options = joinBleedingOptions(Array.isArray(q.options) ? q.options : []).map(stripKeyLeakFromOption)
   options = dropStemRepeatOptions(options, text)

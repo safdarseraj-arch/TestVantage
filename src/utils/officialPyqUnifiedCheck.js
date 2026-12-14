@@ -105,6 +105,35 @@ function cardHasFigure(q) {
   }
 }
 
+/**
+ * Mathpix often dumps "(iii) …" on its own line after a \\xrightarrow that only
+ * holds (i)/(ii). That left-wraps under Styrene/P on screen (2023 P1 Q37). A page
+ * crop of the printed scheme is preferred; otherwise foldOrphanedReactionIiiSteps
+ * must have already stacked (iii) under the arrow.
+ */
+function orphanedReactionIiiLeftWrap(text) {
+  const t = String(text ?? '')
+  if (!/\\xrightarrow\b/.test(t)) return false
+  if (/\/api\/official-pyq\/original\/crops\//i.test(t)) return false
+  // Bare "(iii) …" line still outside any arrow stack (fold should have removed these).
+  if (!/(?:^|\n)\s*\(\s*iii\s*\)\s*(?:\$|\\mathrm|\\ce|\\text|[A-Za-z])/im.test(t)) return false
+  return /\\xrightarrow\s*\[[^\]]*\(\s*ii\s*\)/i.test(t)
+}
+
+/**
+ * Styrene / P–Q / R–S scheme split into 3+ orphan $$ rows (paper prints two).
+ * Prefer a page crop; otherwise foldStyreneSchemeToTwoLines should have joined them.
+ */
+function styreneSchemeExplodedToThreeLines(text) {
+  const t = String(text ?? '')
+  if (!/Styrene/i.test(t) || !/following reaction scheme/i.test(t)) return false
+  if (/\/api\/official-pyq\/original\/crops\//i.test(t)) return false
+  const chem = [...t.matchAll(/\$\$([^$]+)\$\$/g)].filter((m) =>
+    /\\(?:xrightarrow|longrightarrow)/.test(m[1]),
+  )
+  return chem.length >= 3
+}
+
 /** True when solution text expects a drawing. */
 function solutionMentionsFigure(solution) {
   const s = String(solution ?? '')
@@ -404,6 +433,16 @@ export function reviewOfficialPyqCards(questions, ocr = '', facts = null, checkO
       !cardHasFigure(q)
     ) {
       reasons.push('The question points at a reaction scheme, and there is no figure')
+    }
+    if (orphanedReactionIiiLeftWrap(text)) {
+      reasons.push(
+        'A multi-step reaction arrow left (iii) on its own line (it will wrap left) — crop the printed scheme from the page, or fold (iii) under the arrow',
+      )
+    }
+    if (styreneSchemeExplodedToThreeLines(text)) {
+      reasons.push(
+        'The reaction scheme is split into three or more lines (the paper prints two) — crop the printed scheme from the page, or fold into two lines',
+      )
     }
     // Key-only Ans. lines often keep OCR bleed like "as shown in the figure" with no drawing.
     if (

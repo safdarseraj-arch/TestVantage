@@ -10,11 +10,14 @@ import {
   stripMarkdownBoldOutsideMath,
   rewriteLatexItemLabels,
   flattenTabularMatchLists,
+  giveOrphanFiguresToThinListIRows,
   repairMatchListOcrGlitches,
 } from '../src/utils/parseMatchingListDisplay.js'
 import {
   enrichMatchListsFromOcr,
   looksLikeTruncatedMainMatchList,
+  matchListFiguresStolenOntoListII,
+  matchListPaperAlignmentBroken,
 } from '../src/utils/restoreMatchListsOcr.js'
 import { sanitizeStemForDisplay } from '../src/utils/sanitizeStemForDisplay.js'
 import { splitSmilesDisplaySegments } from '../src/utils/smilesDisplay.js'
@@ -980,5 +983,40 @@ assert.deepEqual(
   ['Ziegler catalyst', 'Blood Pigment', 'Wilkinson catalyst', 'Vitamin $B_{12}$'],
 )
 assert.equal(optionsLookLikeMatchAnswers(rebuilt65.options), true, 'Main A-IV keys detected')
+
+// 2023 P1 Chem Q16 / paper Q50: List-I row crops dumped after List-II while (Q)/(R)/(S) stay KaTeX.
+const Q50_MISALIGNED = String.raw`List-I contains various reaction sequences and List-II contains the possible products.
+List-I
+(P) $\mathrm{CH}_3\mathrm{CH}_2\mathrm{Br} \xrightarrow{\mathrm{NaCN}} $
+(Q) $\mathrm{CH}_3\mathrm{CH}_2\mathrm{Br} \xrightarrow{\mathrm{AgCN}} $
+(R) $\mathrm{CH}_3\mathrm{CH}_2\mathrm{Br} \xrightarrow{\mathrm{KCN}} $
+(S) single enantiomer $\xrightarrow{\mathrm{H}_2\mathrm{O}} $
+List-II
+(1) Inversion
+(2) Retention
+(3) Racemisation
+(4) Mixture of structural isomers
+(5) Mixture of diastereomers
+\includegraphics{https://cdn.mathpix.com/cropped/q50-q.png}
+\includegraphics{https://cdn.mathpix.com/cropped/q50-r.png}
+\includegraphics{https://cdn.mathpix.com/cropped/q50-s.png}`
+assert.equal(matchListFiguresStolenOntoListII(Q50_MISALIGNED), true, 'Q50 stolen List-I crops detected')
+assert.equal(
+  matchListPaperAlignmentBroken({ text: Q50_MISALIGNED, printedNumber: 50 }, ''),
+  true,
+  'Q50 paper alignment broken without OCR',
+)
+const q50Healed = enrichMatchListsFromOcr({ text: Q50_MISALIGNED, printedNumber: 50, pyqSlot: 50 }, '')
+assert.equal(matchListFiguresStolenOntoListII(q50Healed.text), false, 'heal moves crops off List-II trail')
+assert.match(q50Healed.text, /\(\s*Q\s*\)[\s\S]{0,80}?q50-q\.png/, 'Q row gets paper crop')
+assert.match(q50Healed.text, /\(\s*R\s*\)[\s\S]{0,80}?q50-r\.png/, 'R row gets paper crop')
+assert.match(q50Healed.text, /\(\s*S\s*\)[\s\S]{0,80}?q50-s\.png/, 'S row gets paper crop')
+assert.doesNotMatch(
+  q50Healed.text,
+  /Mixture of diastereomers[\s\S]{0,40}?\\includegraphics/,
+  'List-II (5) no longer holds stolen crops',
+)
+const q50Orphans = giveOrphanFiguresToThinListIRows(Q50_MISALIGNED)
+assert.match(q50Orphans, /\(\s*Q\s*\)[\s\S]{0,80}?q50-q\.png/, 'orphan assign prefers paper rows')
 
 console.log('ok matching-list display + arrow repair')

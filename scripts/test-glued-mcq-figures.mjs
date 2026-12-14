@@ -840,4 +840,24 @@ assert.match(
   )
 }
 
+// 2023 P1 Q36: stacked P–S scheme slices with stray PhMgBr OCR between them → one figure.
+{
+  const { stemWithJoinedFigurePieces } = await import('../src/utils/officialPyqCardTidy.js')
+  const base = 'https://cdn.mathpix.com/cropped/demo-q36-28.jpg'
+  const stem = [
+    'In the following reactions, P, Q, R, and S are the major products.',
+    `\\includegraphics{${base}?height=226&width=740&top_left_y=295&top_left_x=367}`,
+    `\\includegraphics{${base}?height=129&width=696&top_left_y=524&top_left_x=364}`,
+    '(i) PhMgBr , then $\\mathrm{H}_{2} \\mathrm{O}$',
+    `\\includegraphics{${base}?height=149&width=722&top_left_y=696&top_left_x=366}`,
+    'The correct statement(s) about P, Q, R, and S is (are)',
+  ].join('\n')
+  const joined = stemWithJoinedFigurePieces(stem)
+  assert.ok(joined, 'fragmented P–S schemes join into one picture')
+  assert.equal((joined.match(/\\includegraphics/g) || []).length, 1, 'one joined scheme figure')
+  assert.doesNotMatch(joined, /PhMgBr/, 'stray reagent OCR between pieces is dropped')
+  assert.match(joined, /top_left_y=295/, 'joined crop starts at the first piece')
+  assert.match(joined, /height=550/, 'joined crop spans first top through last bottom')
+}
+
 console.log('test-glued-mcq-figures: ok')

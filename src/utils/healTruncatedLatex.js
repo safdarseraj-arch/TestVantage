@@ -167,9 +167,24 @@ function arrowArgsEnd(body, arrow) {
   }
 }
 
+/**
+ * Paper letter-schemes (Styrene→P→Q / P→R→S) must stay one display line.
+ * Splitting them into orphan arrow rows left-wraps into three misaligned lines
+ * when the print is two (2023 P1 Q37). Xe-style rows with "+ reagent" reactants
+ * still split when glued.
+ */
+function isCompactLetterSchemeChain(body) {
+  const s = String(body ?? '')
+  if (!/\\(?:longrightarrow|xrightarrow)/.test(s)) return false
+  if (/\+\s*(?:\\|\\mathrm|[A-Za-z])/.test(s)) return false
+  return /Styrene|\\mathbf\s*\{\s*[PQRS]\s*\}|(?:^|[\s$,])[PQRS](?:\s|\\|\$|$)/i.test(s)
+}
+
 function splitMultiArrowChem(body) {
   const arrows = [...String(body ?? '').matchAll(/\\(?:longrightarrow|xrightarrow)/g)]
   if (arrows.length < 2) return null
+  // Keep Styrene→P→Q and P→R→S as one paper line (do not explode into orphans).
+  if (isCompactLetterSchemeChain(body)) return null
   const cuts = [0]
   for (let n = 1; n < arrows.length; n += 1) {
     const at = reactantChainStart(body, arrows[n].index)
@@ -246,8 +261,55 @@ export function splitGluedChemDisplayEquations(text) {
   return s
 }
 
+/**
+ * Fold a bare "(iii) …" line into the preceding \\xrightarrow that already has (ii)
+ * below. Mathpix cannot put three reagents on one arrow, so the third step falls out
+ * and wraps left on screen (2023 P1 Q37). Rebuilds as underset/overset + substack —
+ * never invents reagents. Avoid \\begin{matrix}: display prep's matrix &-repair
+ * smashes reagent text into columns.
+ * @param {unknown} text
+ */
+export function foldOrphanedReactionIiiSteps(text) {
+  let s = String(text ?? '')
+  if (!/\(\s*iii\s*\)/i.test(s) || !/\\xrightarrow\b/.test(s)) return s
+  s = s
+    .replace(/\\begin\{itemize\}\s*/gi, '\n')
+    .replace(/\\end\{itemize\}\s*/gi, '\n')
+    .replace(/\\item\s*\[\s*\(\s*iii\s*\)\s*\]\s*/gi, '(iii) ')
+  return s.replace(
+    /(\$\$[^$]*\\xrightarrow\b[^$]*\$\$)\s*\n+\s*\(\s*iii\s*\)\s*((?:\$+)?)([^$\n]+?)((?:\$+)?)\s*(?=\n|$)/g,
+    (full, display, _open, body) => {
+      const iiiInner = String(body ?? '').trim()
+      if (!iiiInner || iiiInner.length > 160) return full
+      if (!/\\(?:mathrm|ce|text|mathbf)|[A-Za-z]/.test(iiiInner)) return full
+      return foldIiiIntoLastIiArrow(display, iiiInner) || full
+    },
+  )
+}
+
+/**
+ * Put orphaned (iii) under the last \\xrightarrow that already has (ii) below.
+ * Uses \\substack in the under-arg (not matrix — display prep's matrix &-repair
+ * smashes reagent text into columns). Space after \\\\ so unescapeAccidentalDoubleBackslash
+ * cannot eat the row break before \\text.
+ * @param {string} display @param {string} iiiInner
+ */
+function foldIiiIntoLastIiArrow(display, iiiInner) {
+  const re = /\\xrightarrow\s*\[((?:[^\[\]]|\[[^\]]*\])*)\]\s*\{((?:[^{}]|\{[^{}]*\})*)\}/g
+  let hit = null
+  let m
+  while ((m = re.exec(display))) {
+    if (/\(\s*ii\s*\)/i.test(m[1]) && !/\(\s*iii\s*\)/i.test(m[1])) hit = m
+  }
+  if (!hit) return null
+  const newArrow = `\\xrightarrow[\\substack{${hit[1]}\\\\ \\text{(iii) }${iiiInner}}]{${hit[2]}}`
+  return `${display.slice(0, hit.index)}${newArrow}${display.slice(hit.index + hit[0].length)}`
+}
+
 export function normalizeSmashedChemDollars(text) {
-  let s = splitGluedChemDisplayEquations(text)
+  let s = foldStyreneSchemeToTwoLines(
+    foldOrphanedReactionIiiSteps(splitGluedChemDisplayEquations(text)),
+  )
   if (!s.includes('$')) return s
   s = s.replace(/^\s*\$\s*$/gm, '')
   // $$\mathrm{H}_{2}O_{2}$ (double-open, single-close). Never eat a real $$…$$ block.
@@ -517,6 +579,9 @@ function unwrapChemUndersets(piece, notes) {
 /**
  * A chemistry aligned-block is one reaction per line.
  * An equation aligned-block (with =) is left as written.
+ * Two-line letter schemes (Styrene→P→Q // P→R→S) stay aligned — exploding them
+ * into separate $$ rows wraps into three misaligned lines on screen (2023 P1 Q37).
+ * Prefer a page crop of the printed scheme when available.
  * @param {unknown} text
  */
 export function linearizeChemReactionAligned(text) {
@@ -531,6 +596,14 @@ export function linearizeChemReactionAligned(text) {
         .map((row) => row.replace(/&/g, ' ').trim())
         .filter(Boolean)
       if (rows.length < 2) return full
+      // Printed two-line scheme: keep one aligned block (do not orphan into 3+ wraps).
+      if (
+        rows.length === 2 &&
+        /Styrene/i.test(body) &&
+        rows.every((row) => /\\(?:xrightarrow|longrightarrow|stackrel)/.test(row))
+      ) {
+        return full
+      }
       const blocks = []
       for (const row of rows) {
         const notes = []
@@ -553,6 +626,34 @@ export function linearizeChemReactionAligned(text) {
       return blocks.join('\n')
     },
   )
+}
+
+/**
+ * If a styrene letter-scheme was split into three+ orphan $$ rows (P→R alone,
+ * then R→S alone), fold the trailing letter-chain rows back into two paper lines.
+ * Never invents reagents — only joins existing display math. Skips page crops.
+ * @param {unknown} text
+ */
+export function foldStyreneSchemeToTwoLines(text) {
+  let s = String(text ?? '')
+  if (!/following reaction scheme|Styrene/i.test(s)) return s
+  if (/\/api\/official-pyq\/original\/crops\//i.test(s)) return s
+  const displays = [...s.matchAll(/\$\$([^$]+)\$\$/g)]
+  if (displays.length < 3) return s
+  const chem = displays.filter((m) => /\\(?:xrightarrow|longrightarrow)/.test(m[1]))
+  if (chem.length < 3) return s
+  if (!chem.some((m) => /Styrene/i.test(m[1]))) return s
+  // Keep first chem display (Styrene→…→Q); join the rest into one second line.
+  const first = chem[0]
+  const rest = chem.slice(1)
+  if (rest.length < 2) return s
+  const joined = rest
+    .map((m) => String(m[1]).trim())
+    .join(' ')
+    .replace(/\s+/g, ' ')
+  const start = first.index
+  const end = rest[rest.length - 1].index + rest[rest.length - 1][0].length
+  return `${s.slice(0, start)}$$${first[1].trim()}$$\n$$${joined}$$${s.slice(end)}`
 }
 
 /** If a math-run would swallow a one-argument \frac, clip to just before it. */

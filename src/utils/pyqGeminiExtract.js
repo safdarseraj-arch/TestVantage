@@ -712,7 +712,7 @@ function pyqTrimSubjectHint(q) {
     return 'chemistry'
   }
   if (
-    /electric field|electromagnetic|capacitor|radioactive|thermodynamic|newton|velocity|magnetic|monochromatic light|glass slab|refractive/i.test(
+    /electric field|electromagnetic|capacitor|radioactive|thermodynamic|newton|velocity|magnetic|monochromatic light|glass slab|refractive|thin rod|free to rotate|hollow spherical|black bod(?:y|ies)|evacuated hollow|angular momentum|moment of inertia/i.test(
       stem,
     )
   ) {

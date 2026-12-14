@@ -89,7 +89,12 @@ import {
   healMissingOfficialPyqSlotsFromSolutionsOcr,
   maybeRebuildPendingFromSolutionsOcr,
   ocrLooksLikeInstituteSolutionsBooklet,
+  rebuildOfficialPyqFromInstituteSolutionsOcr,
 } from './officialPyqInstituteSolutions.js'
+import {
+  fillPlaceholderSlotsFromOcrSplit,
+  repairTruncatedSolutionTeX,
+} from './officialPyqCheapLocalRepair.js'
 import { codeOptionsAsPairs, tidyMatchListCard, withoutRepeatedListTwoText } from './matchListTidy.js'
 import { parseMatchingListForDisplay } from './parseMatchingListDisplay.js'
 import {
@@ -1365,16 +1370,23 @@ function withInstituteSolutionRepaired(q) {
     delete next.solutionSource
     return next
   }
-  if (cleaned === raw.trim() || cleaned === raw) return q
+  if (cleaned === raw.trim() || cleaned === raw) {
+    return repairTruncatedSolutionTeX(q)
+  }
   // Prefer a version that no longer shows raw commands.
   if (
     visibleLatexSourceHits(cleaned).length > 0 &&
     visibleLatexSourceHits(cleaned).length >= visibleLatexSourceHits(raw).length &&
     cleaned.length < raw.length * 0.5
   ) {
-    return q
+    return repairTruncatedSolutionTeX(q)
   }
-  return { ...q, solution: cleaned }
+  const candidate = { ...q, solution: cleaned }
+  // Healed text still cannot draw (e.g. closed $$ but truncated `\cot ^`) — clear scrap.
+  if (mathDrawFailure(cleaned) || visibleLatexSourceHits(cleaned).length > 0) {
+    return repairTruncatedSolutionTeX(candidate)
+  }
+  return candidate
 }
 
 /** Named after every other problem: one reason shows per card, and a missing key is fixed without touching the wording. */
@@ -2500,6 +2512,27 @@ export function persistOfficialPyqQualityRun(paper) {
       ocr = getOfficialPyqPendingOcrText(paper.id) || String(full?.preparedText ?? '')
     }
   }
+  // Older booklet rebuilds sorted by printed number only and mixed Physics/Chem/Math.
+  // Re-run once with subject-ordered continuous slots when the flag is missing.
+  if (
+    String(full?.status ?? '') === 'pending_review' &&
+    full?.instituteSolutions?.rebuiltFromOcr &&
+    !full?.instituteSolutions?.subjectOrdered &&
+    ocrLooksLikeInstituteSolutionsBooklet(ocr)
+  ) {
+    try {
+      const ordered = rebuildOfficialPyqFromInstituteSolutionsOcr(full.id, {
+        institute: full.instituteSolutions?.institute || full.sourceLabel,
+        ocrText: ocr,
+      })
+      if (ordered?.ok && ordered.paper) {
+        full = getOfficialPyqPendingPaper(paper.id) || ordered.paper
+        ocr = getOfficialPyqPendingOcrText(paper.id) || String(full?.preparedText ?? '') || ocr
+      }
+    } catch {
+      /* keep prior cards; later Auto-fix may still rebuild */
+    }
+  }
   if (String(full?.status ?? '') === 'pending_review' && ocrLooksLikeInstituteSolutionsBooklet(ocr)) {
     const expectedHeal = Math.max(
       Math.floor(Number(full?.adminFacts?.totalQuestions) || 0),
@@ -2517,6 +2550,22 @@ export function persistOfficialPyqQualityRun(paper) {
           ocr = getOfficialPyqPendingOcrText(paper.id) || String(full?.preparedText ?? '')
         }
       }
+    }
+  }
+  // Even after an institute booklet rebuild (which skips a full OCR re-split), fill
+  // remaining empty placeholder slots from a fresh Mathpix split of the same OCR.
+  if (String(full?.status ?? '') === 'pending_review') {
+    try {
+      const gap = fillPlaceholderSlotsFromOcrSplit(full?.questions, ocr, full?.adminFacts)
+      if (gap.stemsFilled > 0) {
+        const savedGap = updateOfficialPyqPendingPaper(full.id, { questions: gap.questions })
+        if (savedGap) {
+          full = getOfficialPyqPendingPaper(paper.id) || savedGap
+          ocr = getOfficialPyqPendingOcrText(paper.id) || String(full?.preparedText ?? '') || ocr
+        }
+      }
+    } catch {
+      /* gap fill is best-effort */
     }
   }
   const previousFailedGoTo = Array.isArray(full?.localQuality?.failedGoTo)

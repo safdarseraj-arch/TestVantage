@@ -1348,6 +1348,75 @@ await test('2023 P1 smash heals: $$…$=…$, Delta_z after aligned, orbital hli
   assert.match(mapBare, /\(p\)\s*→\s*3,\s*\(q\)\s*→\s*1/)
 })
 
+await test('Advanced restart OCR rebuilds Physics→Chem→Math with continuous slots (not mixed Q.1s)', () => {
+  const ocr = [
+    'PHYSICS',
+    'Q.1 A Vernier calipers question about physics only.',
+    '(A) 1 (B) 2 (C) 3 (D) 4',
+    'Ans. (A)',
+    'Sol. Physics vernier.',
+    'Q.2 A thin rod of mass M rotates about O.',
+    '(A) 1 (B) 2 (C) 3 (D) 4',
+    'Ans. (B)',
+    'Sol. Physics rod.',
+    'CHEMISTRY',
+    'Q.1 The spin only magnetic moment of a complex.',
+    '(A) 1 (B) 2 (C) 3 (D) 4',
+    'Ans. (C)',
+    'Sol. Chemistry moment.',
+    'Q.2 Colloids related statement.',
+    '(A) 1 (B) 2 (C) 3 (D) 4',
+    'Ans. (D)',
+    'Sol. Chemistry colloid.',
+    'MATHEMATICS',
+    'Q.1 Let $S_n$ be defined by a sum of cot inverse.',
+    '(A) 1 (B) 2 (C) 3 (D) 4',
+    'Ans. (A)',
+    'Sol. Mathematics sum.',
+    'Q.2 Determinant of a 3x3 matrix M.',
+    '(A) 1 (B) 2 (C) 3 (D) 4',
+    'Ans. (B)',
+    'Sol. Mathematics det.',
+  ].join('\n')
+  const paper = addOfficialPyqPendingPaper({
+    exam: 'jee-advanced',
+    year: 2021,
+    status: 'pending_review',
+    preparedText: ocr,
+    expectedQuestionCount: 6,
+    adminFacts: {
+      version: 1,
+      confirmedAt: Date.now(),
+      confirmedBy: 'admin',
+      totalQuestions: 6,
+      numbering: 'restart',
+      subjectOrder: ['physics', 'chemistry', 'mathematics'],
+      samePattern: true,
+      bySubject: {
+        physics: { rows: [{ from: 1, to: 2, type: 'single_correct', options: 4 }], passages: '' },
+        chemistry: { rows: [{ from: 1, to: 2, type: 'single_correct', options: 4 }], passages: '' },
+        mathematics: { rows: [{ from: 1, to: 2, type: 'single_correct', options: 4 }], passages: '' },
+      },
+      pattern: { rows: [{ from: 1, to: 2, type: 'single_correct', options: 4 }], passages: '' },
+    },
+    questions: [{ id: 'seed', text: 'seed', printedNumber: 1 }],
+  })
+  const rebuilt = rebuildOfficialPyqFromInstituteSolutionsOcr(paper.id, { institute: 'FIITJEE', ocrText: ocr })
+  assert.equal(rebuilt.ok, true, rebuilt.error || 'rebuild ok')
+  const qs = rebuilt.paper?.questions || []
+  const filled = qs.filter((q) => q && !q.placeholder && String(q.text || '').trim())
+  assert.ok(filled.length >= 6, `built ${filled.length}`)
+  const bySlot = (n) => qs.find((q) => Number(q.pyqSlot) === n) || qs[n - 1]
+  assert.match(String(bySlot(1)?.text || ''), /Vernier/i)
+  assert.equal(String(bySlot(1)?.subject || '').toLowerCase(), 'physics')
+  assert.match(String(bySlot(2)?.text || ''), /thin rod/i)
+  assert.equal(String(bySlot(3)?.subject || '').toLowerCase(), 'chemistry')
+  assert.match(String(bySlot(3)?.text || ''), /magnetic moment|complex/i)
+  assert.equal(String(bySlot(5)?.subject || '').toLowerCase(), 'mathematics')
+  assert.match(String(bySlot(5)?.text || ''), /S_n|cot/i)
+  assert.equal(rebuilt.paper?.instituteSolutions?.subjectOrdered, true)
+})
+
 resetAll()
 if (failed) {
   console.error(`\n${failed} institute solutions test(s) failed`)

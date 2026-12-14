@@ -324,6 +324,61 @@ await test('a re-split that shifts card numbers keeps each fixed card on its own
     assert.equal(kept.filter((q) => q.text === fix45.text).length, 1)
   }
 })
+await test('cheap local repairs fill empty MCQ options and clear truncated solution TeX before Compare', async () => {
+  const {
+    applyCheapOfficialPyqCardRepairs,
+    repairTruncatedSolutionTeX,
+  } = await import('../src/utils/officialPyqCheapLocalRepair.js')
+  const { officialPyqCardHumanEdited } = await import('../src/utils/officialPyqAutoFix.js')
+
+  const ocr = [
+    'Q.1 A small object is placed at the center of a large evacuated hollow spherical container.',
+    '(A) $t_1 / t_2 = 1 / 2$',
+    '(B) $t_1 / t_2 = 2$',
+    '(C) $t_1 / t_2 = 4$',
+    '(D) $t_1 / t_2 = 1 / 4$',
+  ].join('\n')
+  const emptyOpts = {
+    text: 'A small object is placed at the center of a large evacuated hollow spherical container.',
+    options: ['', '', '', ''],
+    questionType: 'multiple_correct',
+    subject: 'physics',
+  }
+  const filled = applyCheapOfficialPyqCardRepairs(emptyOpts, ocr)
+  assert.ok(filled.sources.includes('auto_fill_options'), JSON.stringify(filled.sources))
+  assert.equal((filled.card.options || []).filter((o) => String(o || '').trim()).length, 4)
+
+  const trunc = repairTruncatedSolutionTeX({
+    solution: '$$\\begin{aligned}\n& S_{n}=\\sum_{k=1}^{n} \\cot ^',
+  })
+  assert.equal(String(trunc.solution || '').trim(), '')
+
+  assert.equal(officialPyqCardHumanEdited({ adminEdited: true, editSource: 'auto_fill_options' }), false)
+  assert.equal(officialPyqCardHumanEdited({ adminEdited: true, editSource: 'auto_scheme_crop' }), false)
+  assert.equal(officialPyqCardHumanEdited({ adminEdited: true }), true)
+
+  // Live Auto-fix path: empty options card is fixed locally without calling Compare.
+  const paper = freshPaper(2099, {
+    flagged: [1],
+    edit: {
+      0: {
+        text: emptyOpts.text,
+        options: ['', '', '', ''],
+        questionType: 'multiple_correct',
+      },
+    },
+  })
+  updateOfficialPyqPendingPaper(paper.id, { preparedText: ocr })
+  const { asked, compare } = stubCompare({})
+  const out = await autoFixFlaggedOfficialPyqCards(paper.id, { compare })
+  assert.equal(out.ok, true)
+  assert.deepEqual(asked, [], `Compare must not run when cheap fill works; asked=${JSON.stringify(asked)}`)
+  assert.ok(out.fixed.includes(1), JSON.stringify(out))
+  const card = getOfficialPyqPendingPaper(paper.id).questions[0]
+  assert.equal((card.options || []).filter((o) => String(o || '').trim()).length, 4)
+  assert.match(String(card.editSource || ''), /^auto_/)
+})
+
 if (failed) {
   console.error(`\n${failed} auto-fix test(s) failed`)
   process.exit(1)

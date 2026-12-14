@@ -226,7 +226,7 @@ const SECTION_ONE_RE =
   /\\section\*?\{[^}\n]*SECTION\s*1\b|(?:^|\n)\s*SECTION\s+1\b/gi
 
 const PHYS_HINT =
-  /\b(?:angular velocit|moment of inertia|magnetic|capacitor|inductor|resistor|coulomb|electric field|photon|diffraction|interference|young.?s|focal length|lens|prism|torque|friction|momentum|kinetic energy|simple harmonic|wavelength|current I\b|charge q\b|disk of radius|roll without slipping|thermodynamic processes|internal energy|isobaric|latent heat|diatomic ideal gas|monatomic ideal gas|relative velocit)\b/gi
+  /\b(?:angular velocit|moment of inertia|magnetic|capacitor|inductor|resistor|coulomb|electric field|photon|diffraction|interference|young.?s|focal length|lens|prism|torque|friction|momentum|kinetic energy|simple harmonic|wavelength|current I\b|charge q\b|disk of radius|roll without slipping|thermodynamic processes|internal energy|isobaric|latent heat|diatomic ideal gas|monatomic ideal gas|relative velocit|thin rod|free to rotate|hollow spherical|black bod(?:y|ies)|evacuated hollow|angular momentum|centre of mass|center of mass)\b/gi
 const CHEM_HINT =
   /\b(?:mol\b|reagent|phenol|alkene|alkyne|SN1|SN2|hybridiz|orbital|titration|pH\b|electrode|organic|inorganic|compound|rate constant|equilibrium constant|ideal gas|NaOH|H2SO4|KMnO4|carbonyl|amine)\b/gi
 const MATH_HINT =

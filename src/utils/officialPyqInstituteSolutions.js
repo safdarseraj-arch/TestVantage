@@ -53,7 +53,9 @@ import {
   listOfficialPyqMissingSlots,
   mergeOfficialPyqQuestionsBySlot,
   officialPyqSlotNumber,
+  reserveOfficialPyqMissingSlots,
 } from './officialPyqMissingSlots.js'
+import { alignQuestionsToAdminFactSlots } from './officialPyqAdminFacts.js'
 import { isMatrixGridCard } from './matrixGridPyq.js'
 import { solutionIsOnlyPrintedKeyLine } from './printedAnswerKey.js'
 import { keepMathpixPicturesLocal, mathpixPictureLinksIn } from './mathpixLocalPictures.js'
@@ -76,6 +78,86 @@ const LINKS_PER_REQUEST = 200
 
 const SOLUTION_FIGURE_RE =
   /\\includegraphics|!\[[^\]]*\]\(|\/api\/official-pyq\/original\/crops\/|cdn\.mathpix\.com/i
+
+/** Default JEE Advanced subject order when OCR / facts omit one. */
+const ADVANCED_SUBJECT_ORDER = ['physics', 'chemistry', 'mathematics']
+
+/**
+ * Sort institute entry keys as Physics → Chemistry → Mathematics, then printed number.
+ * Sorting by printed number alone mixes Q.1 of every subject together (2021 P1 scramble).
+ * @param {string} keyA
+ * @param {string} keyB
+ * @param {string[]} subjectOrder
+ */
+function compareInstituteEntryKeys(keyA, keyB, subjectOrder = ADVANCED_SUBJECT_ORDER) {
+  const parse = (key) => {
+    const s = String(key ?? '')
+    const at = s.lastIndexOf(':')
+    const subject = at > 0 ? s.slice(0, at).toLowerCase() : ''
+    const n = Number(at > 0 ? s.slice(at + 1) : s.replace(/^#\d+:/, '')) || 0
+    const seg = /^#(\d+):/.test(s) ? Number(RegExp.$1) : -1
+    return { subject, n, seg }
+  }
+  const a = parse(keyA)
+  const b = parse(keyB)
+  const order = Array.isArray(subjectOrder) && subjectOrder.length ? subjectOrder : ADVANCED_SUBJECT_ORDER
+  const ia = a.subject ? order.indexOf(a.subject) : -1
+  const ib = b.subject ? order.indexOf(b.subject) : -1
+  const ra = ia >= 0 ? ia : 50 + Math.max(0, a.seg)
+  const rb = ib >= 0 ? ib : 50 + Math.max(0, b.seg)
+  if (ra !== rb) return ra - rb
+  return a.n - b.n
+}
+
+/**
+ * Continuous pyqSlot for a restart-numbered Advanced paper (Phys 1–19, Chem 1–19, Math 1–19 → 1–57).
+ * Prefers confirmed admin fact slots; else packs by subject order × per-subject count.
+ * @param {string} subject
+ * @param {number} printed
+ * @param {{
+ *   adminFacts?: any,
+ *   subjectOrder?: string[],
+ *   perSubject?: Map<string, number>,
+ *   exam?: string,
+ * }} ctx
+ */
+function continuousSlotForInstituteEntry(subject, printed, ctx = {}) {
+  const n = Number(printed) || 0
+  if (!(n > 0)) return 0
+  const sub = String(subject || '').trim().toLowerCase()
+  const admin = ctx.adminFacts
+  if (admin?.confirmedAt && Array.isArray(admin.subjectOrder)) {
+    // Restart facts: each subject's printed 1..k maps onto that block in subjectOrder.
+    const order = admin.subjectOrder.map((s) => String(s || '').toLowerCase()).filter(Boolean)
+    const bySub = admin.bySubject && typeof admin.bySubject === 'object' ? admin.bySubject : null
+    if (sub && order.includes(sub) && bySub?.[sub]) {
+      let offset = 0
+      for (const s of order) {
+        if (s === sub) break
+        const rows = Array.isArray(bySub[s]?.rows) ? bySub[s].rows : []
+        const maxTo = rows.reduce((m, r) => Math.max(m, Number(r?.to) || 0), 0)
+        offset += maxTo > 0 ? maxTo : Number(ctx.perSubject?.get(s)) || 0
+      }
+      return offset + n
+    }
+    if (Number(admin.totalQuestions) > 0 && admin.numbering !== 'restart' && !sub) {
+      return n
+    }
+  }
+  // JEE Main: continuous 1–90 by printed number.
+  if (ctx.exam === 'jee-main') return n
+  if (!sub) return n
+  const order =
+    Array.isArray(ctx.subjectOrder) && ctx.subjectOrder.length
+      ? ctx.subjectOrder.map((s) => String(s || '').toLowerCase())
+      : ADVANCED_SUBJECT_ORDER
+  let offset = 0
+  for (const s of order) {
+    if (s === sub) return offset + n
+    offset += Number(ctx.perSubject?.get(s)) || 0
+  }
+  return n
+}
 
 /** @param {unknown} name */
 export function cleanInstituteName(name) {
@@ -882,8 +964,14 @@ export function maybeRebuildPendingFromSolutionsOcr(paperId, opts = {}) {
   }
 }
 
-/** @param {any} entry @param {number} n @param {any} paper @param {string} key */
-function cardFromInstituteEntry(entry, n, paper, key = '') {
+/**
+ * @param {any} entry
+ * @param {number} n printed number within subject
+ * @param {any} paper
+ * @param {string} key
+ * @param {number} [slot] continuous pyqSlot (defaults to printed n)
+ */
+function cardFromInstituteEntry(entry, n, paper, key = '', slot = 0) {
   const numerical = paper.exam === 'jee-main' ? jeeMainIsNumerical(n) : false
   const rawOptions = numerical ? [] : instituteOptionsOf(entry.question) || []
   const options = rawOptions.map((o) =>
@@ -898,12 +986,13 @@ function cardFromInstituteEntry(entry, n, paper, key = '') {
   const subject =
     (String(key).includes(':') && !key.startsWith('#') ? key.slice(0, key.lastIndexOf(':')) : '') ||
     (paper.exam === 'jee-main' ? jeeMainSubjectForNumber(n) : '')
+  const pyqSlot = Number(slot) > 0 ? Number(slot) : n
   /** @type {any} */
   const card = {
-    id: `${paper.id}-q${n}`,
-    pyqSlot: n,
+    id: `${paper.id}-q${pyqSlot}`,
+    pyqSlot,
     printedNumber: n,
-    questionNumber: n,
+    questionNumber: pyqSlot,
     text,
     subject: subject || undefined,
     subjectSource: subject ? 'institute_ocr' : undefined,
@@ -979,10 +1068,38 @@ export function healMissingOfficialPyqSlotsFromSolutionsOcr(paperId, opts = {}) 
 
   /** @type {any[]} */
   const incoming = []
+  const subjectOrder =
+    (Array.isArray(paper.adminFacts?.subjectOrder) && paper.adminFacts.subjectOrder.length
+      ? paper.adminFacts.subjectOrder.map((s) => String(s || '').toLowerCase())
+      : Array.isArray(read.subjects) && read.subjects.length
+        ? read.subjects.map((s) => String(s || '').toLowerCase())
+        : ADVANCED_SUBJECT_ORDER
+    ).filter(Boolean)
+  /** @type {Map<string, number>} */
+  const perSubject = new Map()
+  for (const key of read.entries.keys()) {
+    const at = String(key).lastIndexOf(':')
+    const sub = at > 0 && !String(key).startsWith('#') ? String(key).slice(0, at).toLowerCase() : ''
+    const pn = Number(at > 0 ? String(key).slice(at + 1) : 0) || 0
+    if (!sub || !(pn > 0)) continue
+    perSubject.set(sub, Math.max(perSubject.get(sub) || 0, pn))
+  }
+  const slotCtx = {
+    adminFacts: paper.adminFacts,
+    subjectOrder,
+    perSubject,
+    exam: paper.exam,
+  }
   for (const [key, entry] of read.entries.entries()) {
     const n = Number(String(key).split(':').pop())
-    if (!missing.includes(n)) continue
-    const card = cardFromInstituteEntry(entry, n, paper, key)
+    if (!Number.isFinite(n) || n < 1) continue
+    const subject =
+      (String(key).includes(':') && !key.startsWith('#') ? key.slice(0, key.lastIndexOf(':')) : '') ||
+      (paper.exam === 'jee-main' ? jeeMainSubjectForNumber(n) : '')
+    const slot = continuousSlotForInstituteEntry(subject, n, slotCtx)
+    // Missing list is continuous slots (1..57). Also accept printed-only matches for Main.
+    if (!missing.includes(slot) && !(paper.exam === 'jee-main' && missing.includes(n))) continue
+    const card = cardFromInstituteEntry(entry, n, paper, key, slot || n)
     if (card) incoming.push(card)
   }
   if (!incoming.length) {
@@ -1084,86 +1201,85 @@ export function rebuildOfficialPyqFromInstituteSolutionsOcr(paperId, opts = {}) 
     return { ok: false, error: 'Could not find institute question / Ans. / Sol. blocks in the stored OCR.' }
   }
   /** @type {any[]} */
-  const questions = []
+  let questions = []
   let withSol = 0
   let withAns = 0
-  const sorted = [...read.entries.entries()].sort((a, b) => {
-    const na = Number(String(a[0]).split(':').pop())
-    const nb = Number(String(b[0]).split(':').pop())
-    return na - nb
-  })
+  const subjectOrder =
+    (Array.isArray(paper.adminFacts?.subjectOrder) && paper.adminFacts.subjectOrder.length
+      ? paper.adminFacts.subjectOrder.map((s) => String(s || '').toLowerCase())
+      : Array.isArray(read.subjects) && read.subjects.length
+        ? read.subjects.map((s) => String(s || '').toLowerCase())
+        : ADVANCED_SUBJECT_ORDER
+    ).filter(Boolean)
+  /** @type {Map<string, number>} */
+  const perSubject = new Map()
+  for (const key of read.entries.keys()) {
+    const at = String(key).lastIndexOf(':')
+    const sub = at > 0 && !String(key).startsWith('#') ? String(key).slice(0, at).toLowerCase() : ''
+    const n = Number(at > 0 ? String(key).slice(at + 1) : 0) || 0
+    if (!sub || !(n > 0)) continue
+    perSubject.set(sub, Math.max(perSubject.get(sub) || 0, n))
+  }
+  const sorted = [...read.entries.entries()].sort((a, b) =>
+    compareInstituteEntryKeys(a[0], b[0], subjectOrder),
+  )
+  const slotCtx = {
+    adminFacts: paper.adminFacts,
+    subjectOrder,
+    perSubject,
+    exam: paper.exam,
+  }
   for (const [key, entry] of sorted) {
     const n = Number(String(key).split(':').pop())
     if (!Number.isFinite(n) || n < 1) continue
-    const numerical = paper.exam === 'jee-main' ? jeeMainIsNumerical(n) : false
-    const rawOptions = numerical ? [] : instituteOptionsOf(entry.question) || []
-    // Keep empty slots so Ans. (2) still maps when Mathpix skipped option (1).
-    const options = rawOptions.map((o) =>
-      String(o ?? '')
-        .replace(/\\end\{(?:itemize|enumerate)\}\s*$/i, '')
-        .replace(/\\begin\{(?:itemize|enumerate)\}\s*$/i, '')
-        .trim(),
-    )
-    const filledOpts = options.filter(Boolean).length
-    const text = instituteStemOnlyText(entry.question, options)
-    if (!String(text).trim()) continue
     const subject =
       (String(key).includes(':') && !key.startsWith('#') ? key.slice(0, key.lastIndexOf(':')) : '') ||
       (paper.exam === 'jee-main' ? jeeMainSubjectForNumber(n) : '')
-    /** @type {any} */
-    const card = {
-      id: `${paper.id}-q${n}`,
-      pyqSlot: n,
-      printedNumber: n,
-      questionNumber: n,
-      text,
-      subject: subject || undefined,
-      subjectSource: subject ? 'institute_ocr' : undefined,
-      questionType: numerical ? 'numerical' : filledOpts >= 2 ? 'single_correct' : 'numerical',
-      typeSource: 'institute_ocr',
-      options: filledOpts >= 2 ? options : undefined,
-      officialPyq: true,
-      bankSource: 'official_pyq',
-    }
-    const ans = String(entry.answer || '').trim()
-    if (ans) {
-      const fields = endKeyAnswerFields(ans, card)
-      if (fields) {
-        Object.assign(card, fields)
-        card.answerSource = 'institute'
-        card.answerInstitute = ans
-        withAns += 1
-      }
-    }
-    const solution = prepareInstituteSolutionForStore(entry.solution)
-    if (solution) {
-      card.solution = solution
-      card.solutionSource = 'institute'
-      card.solutionInstitute = solution
-      withSol += 1
-    }
+    const slot = continuousSlotForInstituteEntry(subject, n, slotCtx)
+    const card = cardFromInstituteEntry(entry, n, paper, key, slot)
+    if (!card) continue
+    if (card.answerSource === 'institute') withAns += 1
+    if (card.solutionSource === 'institute') withSol += 1
     questions.push(card)
   }
-  if (questions.length < 8) {
+  const expected =
+    paper.exam === 'jee-main'
+      ? Math.max(Number(paper.expectedQuestionCount) || 0, Number(paper.adminFacts?.totalQuestions) || 0, 90)
+      : Math.max(
+          Number(paper.expectedQuestionCount) || 0,
+          Number(paper.adminFacts?.totalQuestions) || 0,
+          Number(paper.uploadConfirmedExpected) || 0,
+          questions.length,
+        )
+  // Full papers need ≥8; a confirmed short fixture (e.g. 6) may rebuild to that count.
+  if (questions.length < 4 || (questions.length < 8 && expected >= 8)) {
     return {
       ok: false,
       error: `Rebuild found only ${questions.length} usable question(s) — need a clearer institute solutions OCR.`,
       built: questions.length,
     }
   }
-  const expected =
-    paper.exam === 'jee-main'
-      ? Math.max(Number(paper.expectedQuestionCount) || 0, 90)
-      : Number(paper.expectedQuestionCount) || questions.length
+  // Pad honest empty slots, then stamp subject/type from confirmed Paper facts.
+  if (expected >= 8) {
+    questions = reserveOfficialPyqMissingSlots(questions, expected, paper.id)
+    if (paper.adminFacts?.confirmedAt) {
+      try {
+        questions = alignQuestionsToAdminFactSlots(questions, paper.adminFacts, ocr)
+      } catch {
+        /* keep subject-ordered rebuild */
+      }
+    }
+  }
   const releaseAdminEditIndexes = (Array.isArray(paper.questions) ? paper.questions : []).map((_, i) => i)
   // Keep preparedText aligned with the Mathpix OCR we rebuilt from (never leave PDF font junk).
   const restorePrepared =
     ocr.length >= 400 &&
     (pdfTextIsMathFontJunk(String(paper.preparedText || '')) ||
       String(paper.preparedText || '').trim() !== ocr)
+  const filledBuilt = questions.filter((q) => q && !isOfficialPyqPlaceholder(q)).length
   const saved = updateOfficialPyqPendingPaper(paper.id, {
     questions,
-    expectedQuestionCount: expected,
+    expectedQuestionCount: expected >= 8 ? expected : questions.length,
     allowPublishedQuestionWrite: paper.status === 'approved',
     allowEmptyQuestions: false,
     ...(restorePrepared ? { preparedText: ocr } : {}),
@@ -1176,18 +1292,19 @@ export function rebuildOfficialPyqFromInstituteSolutionsOcr(paperId, opts = {}) 
       rebuiltFromOcr: true,
       answers: withAns,
       solutions: withSol,
+      subjectOrdered: true,
     },
     notes: [
       String(paper.notes || '')
         .replace(/\n*Extract summary:[^\n]*/gi, '')
         .trim(),
-      `Extract summary: Rebuilt ${questions.length} questions from institute solutions OCR (${name}) · ${withAns} answers · ${withSol} solutions`,
+      `Extract summary: Rebuilt ${filledBuilt} questions from institute solutions OCR (${name}) · subject order ${subjectOrder.join(' → ') || 'n/a'} · ${withAns} answers · ${withSol} solutions`,
     ]
       .filter(Boolean)
       .join('\n\n'),
   })
   if (!saved) return { ok: false, error: 'Could not save the rebuilt paper.' }
-  return { ok: true, built: questions.length, withAns, withSol, paper: saved }
+  return { ok: true, built: filledBuilt, withAns, withSol, paper: saved }
 }
 
 /**

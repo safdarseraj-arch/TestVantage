@@ -30,7 +30,7 @@ function contentSubjectGuess(text) {
     return 'mathematics'
   }
   if (
-    /electric field|electromagnetic|young.?s|monochromatic|glass slab|radioactive|capacitor|magnetic field|thermodynamic processes|internal energy|isobaric|latent heat|relative velocit/i.test(
+    /electric field|electromagnetic|young.?s|monochromatic|glass slab|radioactive|capacitor|magnetic field|thermodynamic processes|internal energy|isobaric|latent heat|relative velocit|thin rod|free to rotate|hollow spherical|black bod(?:y|ies)|evacuated hollow|angular momentum|moment of inertia|centre of mass|center of mass/i.test(
       t,
     )
   ) {
@@ -600,7 +600,7 @@ export function alignQuestionsToAdminFactSlots(questions, admin, ocr) {
       if (guessed && tagged && guessed !== tagged) {
         const strongChem = /\\ce\{|<smiles>|hybridisation|reagent|phenol|alkene|alkyne/i.test(stem)
         const strongPhys =
-          /electric field|magnetic field|capacitor|radioactive|focal length|lens|relative velocit/i.test(
+          /electric field|magnetic field|capacitor|radioactive|focal length|lens|relative velocit|thin rod|free to rotate|hollow spherical|black bod(?:y|ies)|evacuated hollow|angular momentum|moment of inertia/i.test(
             stem,
           )
         const strongMath =
@@ -756,6 +756,21 @@ export function alignQuestionsToAdminFactSlots(questions, admin, ocr) {
     if (!String(list[c]?.text ?? list[c]?.stem ?? '').trim()) continue
     leftoverFilled.push(c)
   }
+  // Prefer empty slots that match the stem's subject (Physics thin-rod must not
+  // land in a Chemistry hole and then get facts-stamped as Chemistry).
+  for (let i = 0; i < ordered.length && leftoverFilled.length; i += 1) {
+    if (ordered[i] != null && !isOfficialPyqPlaceholder(ordered[i])) continue
+    const want = slotSubject(slots[i])
+    const idx = leftoverFilled.findIndex((c) => {
+      const have = cardSubject(list[c], c)
+      return !want || !have || have === 'unknown' || have === want
+    })
+    if (idx < 0) continue
+    const [c] = leftoverFilled.splice(idx, 1)
+    used.add(c)
+    ordered[i] = list[c]
+  }
+  // Last resort: keep the stem on the paper rather than delete it.
   for (let i = 0; i < ordered.length && leftoverFilled.length; i += 1) {
     if (ordered[i] != null && !isOfficialPyqPlaceholder(ordered[i])) continue
     const c = leftoverFilled.shift()
@@ -767,7 +782,85 @@ export function alignQuestionsToAdminFactSlots(questions, admin, ocr) {
     if (ordered[i] != null) continue
     ordered[i] = makeOfficialPyqPlaceholder(i + 1, '')
   }
+  swapStrongContentIntoSubjectBlocks(ordered, slots, locked)
   return enforceAdminFactsOnQuestions(ordered, admin, ocr)
+}
+
+/**
+ * When a stem clearly belongs to Physics/Chem/Math but sits in another subject's
+ * block (institute rebuild / leftover parking), swap it with a weak or wrong-body
+ * card in the correct block. Never invents text.
+ * @param {any[]} ordered
+ * @param {any[]} slots
+ * @param {boolean[]} locked
+ */
+function swapStrongContentIntoSubjectBlocks(ordered, slots, locked) {
+  if (!Array.isArray(ordered) || !Array.isArray(slots) || ordered.length !== slots.length) return
+  const strongOf = (stem) => {
+    const t = String(stem ?? '')
+    if (/\\ce\{|<smiles>|hybridisation|reagent|phenol|alkene|alkyne|colloids|metal extraction/i.test(t)) {
+      return 'chemistry'
+    }
+    if (
+      /electric field|magnetic field|capacitor|radioactive|focal length|lens|relative velocit|thin rod|free to rotate|hollow spherical|black bod(?:y|ies)|evacuated hollow|angular momentum|moment of inertia/i.test(
+        t,
+      )
+    ) {
+      return 'physics'
+    }
+    if (/\\mathbb\{R\}|differentiable|determinant|polynomial|inverse trigonometric|parallelepiped/i.test(t)) {
+      return 'mathematics'
+    }
+    return ''
+  }
+  const blockOf = (subj) => {
+    /** @type {number[]} */
+    const out = []
+    slots.forEach((slot, i) => {
+      if (String(slot?.subject || '').toLowerCase() === subj) out.push(i)
+    })
+    return out
+  }
+  for (let i = 0; i < ordered.length; i += 1) {
+    if (locked[i]) continue
+    const q = ordered[i]
+    if (!q || isOfficialPyqPlaceholder(q)) continue
+    const want = strongOf(q.text ?? q.stem)
+    if (!want) continue
+    const slotSub = String(slots[i]?.subject || '').toLowerCase()
+    if (!slotSub || slotSub === want) continue
+    const block = blockOf(want)
+    if (!block.length) continue
+    // Prefer swapping with a placeholder, then a card whose stem looks like this wrong slot.
+    let best = -1
+    let bestScore = -Infinity
+    for (const j of block) {
+      if (j === i || locked[j]) continue
+      const other = ordered[j]
+      if (!other) continue
+      if (isOfficialPyqPlaceholder(other) || !String(other.text ?? other.stem ?? '').trim()) {
+        best = j
+        bestScore = 1000
+        break
+      }
+      const otherStrong = strongOf(other.text ?? other.stem)
+      let score = 0
+      if (otherStrong && otherStrong === slotSub) score = 80
+      else if (otherStrong && otherStrong !== want) score = 60
+      else if (!otherStrong) score = 40
+      else score = 10
+      // Prefer nearer printed-number mismatch repairs inside the block.
+      score -= Math.min(20, Math.abs(j - block[0] - (Number(q.printedNumber) || 0)))
+      if (score > bestScore) {
+        bestScore = score
+        best = j
+      }
+    }
+    if (best < 0 || bestScore < 40) continue
+    const tmp = ordered[i]
+    ordered[i] = ordered[best]
+    ordered[best] = tmp
+  }
 }
 
 /**

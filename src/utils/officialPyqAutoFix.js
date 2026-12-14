@@ -39,6 +39,17 @@ import {
   cardNeedsReactionSchemeCrop,
 } from './officialPyqAutoSchemeCrop.js'
 import { enrichMatchListsFromOcr, matchListPaperAlignmentBroken } from './restoreMatchListsOcr.js'
+import {
+  applyCheapOfficialPyqCardRepairs,
+  fillPlaceholderSlotsFromOcrSplit,
+} from './officialPyqCheapLocalRepair.js'
+import {
+  maybeRebuildPendingFromSolutionsOcr,
+  ocrLooksLikeInstituteSolutionsBooklet,
+  rebuildOfficialPyqFromInstituteSolutionsOcr,
+  shouldPreferInstituteRebuildOverPaperSplit,
+} from './officialPyqInstituteSolutions.js'
+import { officialPyqQuestionsHaveCrossSubjectReprints } from './pyqGeminiExtract.js'
 
 export const OFFICIAL_PYQ_AUTO_FIX_SOURCE = 'auto_compare'
 /** Runs that may retry a card after a timeout or network failure. */
@@ -128,9 +139,13 @@ export function officialPyqAutoFixRejectReason(card, draft, ctx = {}) {
   return ''
 }
 
-/** Edited by a person, not by an earlier auto-fix. @param {any} card */
+/** Edited by a person, not by an earlier Auto-fix / cheap local repair. @param {any} card */
 export function officialPyqCardHumanEdited(card) {
-  return card?.adminEdited === true && card?.editSource !== OFFICIAL_PYQ_AUTO_FIX_SOURCE
+  if (card?.adminEdited !== true) return false
+  const src = String(card?.editSource ?? '')
+  // auto_compare, auto_scheme_crop, auto_match_list_align, auto_fill_options, …
+  if (src === OFFICIAL_PYQ_AUTO_FIX_SOURCE || src.startsWith('auto_')) return false
+  return true
 }
 
 /**
@@ -237,10 +252,74 @@ export async function autoFixFlaggedOfficialPyqCards(paperId, opts = {}) {
     paper = getOfficialPyqPendingPaper(paperId) || paper
     rebuilt = { from, to: paper.questions?.length ?? 0, expected }
   }
-  const ocr = getOfficialPyqPendingOcrText(paperId) || String(paper.preparedText ?? '')
+  let ocr = getOfficialPyqPendingOcrText(paperId) || String(paper.preparedText ?? '')
+  // Paper-wide mix (Physics in Maths, cross-subject reprints): rebuild from institute
+  // solutions OCR in subject order before wasting Gemini on the wrong cards.
+  /** @type {{ built?: number } | null} */
+  let paperWideRebuild = null
+  try {
+    const qs = Array.isArray(paper.questions) ? paper.questions : []
+    const mixed =
+      officialPyqQuestionsHaveCrossSubjectReprints(qs) ||
+      shouldPreferInstituteRebuildOverPaperSplit(paper, ocr)
+    if (
+      mixed &&
+      ocrLooksLikeInstituteSolutionsBooklet(ocr) &&
+      String(paper.status) === 'pending_review'
+    ) {
+      onProgress?.(0, 1, 'Auto-fix · Rebuilding the whole paper from the solutions scan (subject order)')
+      const force =
+        paper.instituteSolutions?.rebuiltFromOcr && !paper.instituteSolutions?.subjectOrdered
+          ? rebuildOfficialPyqFromInstituteSolutionsOcr(paperId, {
+              institute: paper.instituteSolutions?.institute || paper.sourceLabel,
+              ocrText: ocr,
+            })
+          : maybeRebuildPendingFromSolutionsOcr(paperId, {
+              institute: paper.instituteSolutions?.institute || paper.sourceLabel,
+              minCount: 9999,
+            })
+      if (force?.ok && (force.rebuilt || force.built > 0) && force.paper) {
+        paper = getOfficialPyqPendingPaper(paperId) || force.paper
+        ocr = getOfficialPyqPendingOcrText(paperId) || String(paper.preparedText ?? '') || ocr
+        paperWideRebuild = { built: force.built || paper.questions?.length }
+        try {
+          persistOfficialPyqQualityRun(paper)
+          paper = getOfficialPyqPendingPaper(paperId) || paper
+        } catch {
+          /* rebuild kept */
+        }
+      }
+    }
+  } catch {
+    /* paper-wide rebuild is best-effort */
+  }
+  /** @type {{ stemsFilled: number } | null} */
+  let gapsFilled = null
+  // Cheap: fill empty placeholder slots from OCR before spending Gemini (even when
+  // an institute booklet rebuild already ran and blocked a full re-split).
+  try {
+    const gap = fillPlaceholderSlotsFromOcrSplit(paper.questions, ocr, paper.adminFacts)
+    if (gap.stemsFilled > 0) {
+      const savedGap = updateOfficialPyqPendingPaper(paperId, { questions: gap.questions })
+      if (savedGap) {
+        paper = savedGap
+        gapsFilled = { stemsFilled: gap.stemsFilled }
+        try {
+          persistOfficialPyqQualityRun(paper)
+          paper = getOfficialPyqPendingPaper(paperId) || paper
+        } catch {
+          /* gap fill still kept */
+        }
+      }
+    }
+  } catch {
+    /* gap fill is best-effort */
+  }
   const out = {
     ok: true,
     rebuilt,
+    gapsFilled,
+    paperWideRebuild,
     fixed: /** @type {number[]} */ ([]),
     stillFlagged: /** @type {number[]} */ ([]),
     needsAdmin: /** @type {{ goTo: number, reason: string }[]} */ ([]),
@@ -273,23 +352,59 @@ export async function autoFixFlaggedOfficialPyqCards(paperId, opts = {}) {
     const card = getOfficialPyqPendingPaper(paperId)?.questions?.[index]
     if (!card) continue
     const signature = officialPyqAutoFixSignature(card)
-    // Cheap List-I paper alignment: put orphan row crops back / rebuild from OCR before Gemini.
-    if (!officialPyqCardHumanEdited(card) && matchListPaperAlignmentBroken(card, ocr)) {
-      const aligned = enrichMatchListsFromOcr(card, ocr)
-      if (aligned && String(aligned.text ?? '') !== String(card.text ?? '')) {
+    // Cheap local: empty MCQ options from OCR + truncated solution TeX — before Gemini.
+    let workingCard = card
+    if (!officialPyqCardHumanEdited(workingCard)) {
+      const cheap = applyCheapOfficialPyqCardRepairs(workingCard, ocr)
+      if (cheap.sources.length) {
         const draft = {
-          ...officialPyqDraftFromCard(card),
+          ...officialPyqDraftFromCard(workingCard),
+          text: String(cheap.card.text ?? ''),
+          passageText: String(cheap.card.passageText ?? ''),
+          options: Array.isArray(cheap.card.options)
+            ? cheap.card.options.map((o) => String(o ?? ''))
+            : Array.isArray(workingCard?.options)
+              ? workingCard.options.map((o) => String(o ?? ''))
+              : [],
+          solution: String(cheap.card.solution ?? ''),
+          source: cheap.sources[0],
+        }
+        const saved = saveOfficialPyqCardEdit(paperId, index, draft)
+        if (saved.ok) {
+          const freshCheap = getOfficialPyqPendingPaper(paperId)?.questions?.[index]
+          workingCard = freshCheap || cheap.card
+          markAttempt(paperId, index, [officialPyqAutoFixSignature(workingCard), signature], {
+            outcome: 'fixed',
+            source: cheap.sources.join('+'),
+          })
+          const rechecked = recheckOfficialPyqCardQuality(paperId, index)
+          const still = (rechecked?.localQuality?.failedGoTo || []).map(Number).includes(goTo)
+          if (!still) {
+            out.fixed.push(goTo)
+            continue
+          }
+          // Cheap repair helped but another alert remains — fall through.
+        }
+      }
+    }
+    // Cheap List-I paper alignment: put orphan row crops back / rebuild from OCR before Gemini.
+    if (!officialPyqCardHumanEdited(workingCard) && matchListPaperAlignmentBroken(workingCard, ocr)) {
+      const aligned = enrichMatchListsFromOcr(workingCard, ocr)
+      if (aligned && String(aligned.text ?? '') !== String(workingCard.text ?? '')) {
+        const draft = {
+          ...officialPyqDraftFromCard(workingCard),
           text: aligned.text,
           options: Array.isArray(aligned.options)
             ? aligned.options.map((o) => String(o ?? ''))
-            : Array.isArray(card?.options)
-              ? card.options.map((o) => String(o ?? ''))
+            : Array.isArray(workingCard?.options)
+              ? workingCard.options.map((o) => String(o ?? ''))
               : [],
           source: 'auto_match_list_align',
         }
         const saved = saveOfficialPyqCardEdit(paperId, index, draft)
         if (saved.ok) {
           const freshAlign = getOfficialPyqPendingPaper(paperId)?.questions?.[index]
+          workingCard = freshAlign || workingCard
           markAttempt(paperId, index, [officialPyqAutoFixSignature(freshAlign), signature], {
             outcome: 'fixed',
             source: 'auto_match_list_align',
@@ -306,11 +421,15 @@ export async function autoFixFlaggedOfficialPyqCards(paperId, opts = {}) {
     }
     // P0 scheme crop: place printed PDF pixels before spending Gemini, when the alert is
     // a missing / exploded / orphan-(iii) reaction scheme. Never rewrites option crops.
-    if (!officialPyqCardHumanEdited(card) && cardNeedsReactionSchemeCrop(card, cardReasons(card, ocr))) {
+    if (
+      !officialPyqCardHumanEdited(workingCard) &&
+      cardNeedsReactionSchemeCrop(workingCard, cardReasons(workingCard, ocr))
+    ) {
       try {
-        const scheme = await applyAutoSchemeCropToCard(paperId, index, card, { signal })
+        const scheme = await applyAutoSchemeCropToCard(paperId, index, workingCard, { signal })
         if (scheme.ok && scheme.saved) {
           const freshScheme = getOfficialPyqPendingPaper(paperId)?.questions?.[index]
+          workingCard = freshScheme || workingCard
           markAttempt(paperId, index, [officialPyqAutoFixSignature(freshScheme), signature], {
             outcome: 'fixed',
             source: 'auto_scheme_crop',
@@ -330,7 +449,7 @@ export async function autoFixFlaggedOfficialPyqCards(paperId, opts = {}) {
         /* scheme crop is best-effort; Compare may still help */
       }
     }
-    const liveCard = getOfficialPyqPendingPaper(paperId)?.questions?.[index] || card
+    const liveCard = getOfficialPyqPendingPaper(paperId)?.questions?.[index] || workingCard
     const keyOnStore = keyOnly.has(goTo) && storedKeyPatch(liveCard)
     const stored = keyOnStore ? null : storedNewerCorrection(liveCard)
     let result

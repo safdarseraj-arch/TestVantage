@@ -287,18 +287,24 @@ function optionBlankOnScreen(q) {
  * The preview shows the saved card, so saved junk fails even when the cleaned view looks right:
  * a "," / "and" option, an option cut off after "and", page leftovers, an option that shows
  * blank, or the option pictures repeated in the stem.
+ * Solution-only chrome (trailing $$ / section banners) is not a scrap option — that was
+ * false-flagging approved numerical cards (2021 P1 Q9) after institute rebuilds.
  */
 function hasScrapOption(q) {
   const options = Array.isArray(q?.options) ? q.options : []
   const scrapOpt = options.some((opt) => String(opt ?? '').trim() && SCRAP_OPTION_RE.test(String(opt)))
-  const leftovers = withoutPageLeftovers(q) !== q
+  const cleaned = withoutPageLeftovers(q)
+  const leftovers =
+    String(cleaned?.text ?? '') !== String(q?.text ?? '') ||
+    String(cleaned?.passageText ?? '') !== String(q?.passageText ?? '') ||
+    JSON.stringify(cleaned?.options ?? null) !== JSON.stringify(q?.options ?? null)
   const blank = optionBlankOnScreen(q)
   const repeats = Boolean(stemRepeatsOptionPictures(q))
   const cut = officialPyqDrawnCutOff(q).length > 0
   return scrapOpt || leftovers || blank || repeats || cut
 }
 
-export const LOCAL_QUALITY_REVISION = 48
+export const LOCAL_QUALITY_REVISION = 49
 const MAX_QUALITY_PASSES = 4
 const SAME_CHECK = 'banner-v4'
 const RECHECK_ONCE = new Set([
@@ -1660,7 +1666,16 @@ function answerKeyOf(q) {
  */
 function answerDiffersFromPrintedKey(q, fresh) {
   if (!fresh || fresh.answerSource !== 'from_paper') return false
-  if (q?.answerSource === 'admin_edit' || q?.adminApproved === true || isMatrixGridCard(q)) return false
+  // Institute / hand answers win: booklet OCR "from_paper" keys often match the wrong
+  // subject by printed number (2021 P1 Chem Q25 vs Physics 7.5).
+  if (
+    q?.answerSource === 'admin_edit' ||
+    q?.answerSource === 'institute' ||
+    q?.adminApproved === true ||
+    isMatrixGridCard(q)
+  ) {
+    return false
+  }
   const printed = answerKeyOf(fresh)
   if (!printed.has) return false
   const saved = answerKeyOf(q)
@@ -1699,26 +1714,36 @@ function stripCheckerSentences(text) {
 }
 
 function cardFailsLocalQuality(card, ocr) {
+  return Boolean(cardFailsLocalQualityReason(card, ocr))
+}
+
+/** Why {@link cardFailsLocalQuality} fails ('' when the card is fine). */
+export function cardFailsLocalQualityReason(card, ocr) {
   const text = String(card?.text ?? '')
   const passage = String(card?.passageText ?? '')
   const options = Array.isArray(card?.options) ? card.options.map((o) => String(o ?? '')) : []
   const parts = [text, passage, ...options]
-  if (parts.some((part) => CHECKER_NOTE.test(part))) return true
-  if (parts.some((part) => part.replace(PAPER_HEADING_LINE_RE, '') !== part)) return true
+  if (parts.some((part) => CHECKER_NOTE.test(part))) return 'checker-note'
+  if (parts.some((part) => part.replace(PAPER_HEADING_LINE_RE, '') !== part)) return 'paper-heading'
   const drawn =
     closedChemReactionDisplays(text) || closedChemReactionDisplays(passage)
   if (!drawn) {
-    if (stemLooksIncompleteOnDisplay(text, options) || stemLooksIncompleteOnDisplay(passage)) return true
-    if (parts.some((part) => visibleLatexSourceHits(part).length > 0)) return true
+    if (stemLooksIncompleteOnDisplay(text, options)) return 'incomplete-stem'
+    if (stemLooksIncompleteOnDisplay(passage)) return 'incomplete-passage'
+    for (const part of parts) {
+      const hits = visibleLatexSourceHits(part)
+      if (hits.length) return `visible-latex:${hits[0]}`
+    }
   }
-  if (ANSWER_IN_STEM.test(text) && peelPrintedAnswerFromStem(text) !== text) return true
-  if (/\(\s*P\s*\)\s*\(\s*P\s*\)/.test(text)) return true
-  if (/Chemical structure\./.test(text)) return true
-  if (storedMatchOptionsAreCutOff(options)) return true
-  if (storedCardMissesOcrFix(card, ocr)) return true
-  if (givenLineDroppedUnit(text) || givenLineDroppedUnit(passage)) return true
-  if (stemMissingFromOcr(text, ocr)) return true
-  return false
+  if (ANSWER_IN_STEM.test(text) && peelPrintedAnswerFromStem(text) !== text) return 'answer-in-stem'
+  if (/\(\s*P\s*\)\s*\(\s*P\s*\)/.test(text)) return 'double-P'
+  if (/Chemical structure\./.test(text)) return 'chemical-structure-label'
+  if (storedMatchOptionsAreCutOff(options)) return 'match-options-cutoff'
+  if (storedCardMissesOcrFix(card, ocr)) return 'misses-ocr-fix'
+  if (givenLineDroppedUnit(text)) return 'given-unit-text'
+  if (givenLineDroppedUnit(passage)) return 'given-unit-passage'
+  if (stemMissingFromOcr(text, ocr)) return 'stem-missing-from-ocr'
+  return ''
 }
 
 /** A grid card has no options and keeps its lists in matrixRows / matrixCols, not in the stem. */

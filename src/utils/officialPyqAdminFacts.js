@@ -30,13 +30,17 @@ function contentSubjectGuess(text) {
     return 'mathematics'
   }
   if (
-    /electric field|electromagnetic|young.?s|monochromatic|glass slab|radioactive|capacitor|magnetic field|thermodynamic processes|internal energy|isobaric|latent heat|relative velocit|thin rod|free to rotate|hollow spherical|black bod(?:y|ies)|evacuated hollow|angular momentum|moment of inertia|centre of mass|center of mass/i.test(
+    /electric field|electromagnetic|young.?s|monochromatic|glass slab|radioactive|capacitor|magnetic field|thermodynamic processes|internal energy|isobaric|latent heat|relative velocit|thin rod|free to rotate|hollow spherical|black bod(?:y|ies)|evacuated hollow|angular momentum|moment of inertia|centre of mass|center of mass|projectile|equipotential|circuit shown/i.test(
       t,
     )
   ) {
     return 'physics'
   }
-  if (/\\ce\{|colloids|urea|isomer|molecul|organic|reagent|hybridisation|smiles/i.test(t)) {
+  if (
+    /\\ce\{|colloids|urea|isomer|molecul|organic|reagent|hybridisation|smiles|reaction scheme|percentage yields|molal|boiling point|enthalpy|\\Delta H|\\Delta S/i.test(
+      t,
+    )
+  ) {
     return 'chemistry'
   }
   return ''
@@ -416,12 +420,13 @@ export function factsForPaper(paper) {
 const PASSAGE_HEADER_RE =
   /\\section\*?\{\s*(?:Question\s+Stem|Paragraph|Passage|Comprehension)[^}]*\}|(?:^|\n)[ \t]*(?:Question\s+Stem(?:\s+for\s+Question\s+Nos?\.?\s*\d{1,3}\s*(?:and|&|to|-|–|,)\s*\d{1,3})?|PARAGRAPH\b[^\n]{0,30}|Paragraph[ \t]*[A-Z0-9'"“”‘’]{0,6}|Passage[ \t]*[A-Z0-9'"“”‘’]{0,6}|Comprehension[ \t]*[A-Z0-9'"“”‘’]{0,6})[ \t]*(?=\n|$)/g
 
-const ANY_Q_MARKER_RE = /\\item\s*\[\s*Q\.?\s*\]\s*\d{1,3}(?!\d)|\\item\s*\[\s*Q\.?\s*\d{1,3}\s*\]|(?<![A-Za-z\\])Q\s*\.\s*\d{1,3}(?!\d)/g
+const ANY_Q_MARKER_RE =
+  /\\item\s*\[\s*Q\.?\s*\]\s*\d{1,3}(?!\d)|\\item\s*\[\s*Q\.?\s*\d{1,3}\s*\]|\\item\s*\[\s*\d{1,3}\s*\.?]\s*(?=[A-Za-z$\\*])|(?<![A-Za-z\\])\*?Q\s*\.\s*\d{1,3}(?!\d)/g
 
 /** @param {number} n */
 function questionMarkerRe(n) {
   return new RegExp(
-    String.raw`\\item\s*\[\s*Q\.?\s*\]\s*${n}(?!\d)|\\item\s*\[\s*Q\.?\s*${n}\s*\]|(?<![A-Za-z\\])Q\s*\.\s*${n}(?!\d)`,
+    String.raw`\\item\s*\[\s*Q\.?\s*\]\s*${n}(?!\d)|\\item\s*\[\s*Q\.?\s*${n}\s*\]|\\item\s*\[\s*${n}\s*\.?]\s*(?=[A-Za-z$\\*])|(?<![A-Za-z\\])\*?Q\s*\.\s*${n}(?!\d)`,
     'g',
   )
 }
@@ -894,7 +899,16 @@ export function enforceAdminFactsOnQuestions(questions, admin, ocr) {
     if (typeHasNoOptions(slot.type) && Array.isArray(next.options) && next.options.some((o) => String(o ?? '').trim())) {
       if (q.adminEdited !== true && q.adminApproved !== true) next = { ...next, options: [] }
     }
-    if (q.passageSource === 'admin_edit' || q.adminApproved === true) return next
+    if (q.adminApproved === true) return next
+    // Hand-edited passages stay — unless they clearly belong to another subject
+    // (Physics projectile stuck on Chemistry Q5–6 after a booklet rebuild / Auto-fix).
+    const passageGuess = contentSubjectGuess(String(q.passageText ?? ''))
+    const passageCrossSubject =
+      q.passageSource === 'admin_edit' &&
+      passageGuess &&
+      slot.subject &&
+      passageGuess !== String(slot.subject).toLowerCase()
+    if (q.passageSource === 'admin_edit' && !passageCrossSubject) return next
     if (!slot.passage) {
       if (!q.passageText && !q.passageId && !q.passageGroup) return next
       const { passageText: _t, passageId: _i, passageGroup: _g, passageRole: _r, passageSource: _s, ...rest } = next
@@ -902,9 +916,28 @@ export function enforceAdminFactsOnQuestions(questions, admin, ocr) {
     }
     const id = `admin-${slot.passage.replace(/[^a-z0-9]+/gi, '-')}`
     const cut = passages.get(slot.passage)
+    if (cut) {
+      return {
+        ...next,
+        passageText: cut,
+        passageSource: 'admin_facts',
+        passageId: id,
+        passageGroup: id,
+        passageRole: 'comprehension_child',
+      }
+    }
+    // No OCR cut: drop a cross-subject hand passage; otherwise keep existing text.
+    if (passageCrossSubject) {
+      const { passageText: _t, passageId: _i, passageGroup: _g, passageRole: _r, passageSource: _s, ...rest } = next
+      return {
+        ...rest,
+        passageId: id,
+        passageGroup: id,
+        passageRole: 'comprehension_child',
+      }
+    }
     return {
       ...next,
-      ...(cut ? { passageText: cut, passageSource: 'admin_facts' } : {}),
       passageId: id,
       passageGroup: id,
       passageRole: 'comprehension_child',

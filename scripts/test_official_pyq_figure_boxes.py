@@ -16,6 +16,7 @@ from official_pyq_compare import (  # noqa: E402
     figure_box_fraction,
     figure_place,
     snap_box_to_ink,
+    tighten_option_figure_box,
     tighten_stem_figure_box,
 )
 
@@ -62,6 +63,19 @@ check(
     and stem_tight[1] >= 0.36
     and stem_tight[3] <= 0.45
     and (stem_tight[3] - stem_tight[1]) >= 0.04,
+)
+
+# Option A with stem scrap "diol is" above a Newman / structure drawing.
+opt_ink = np.zeros((1000, 800), dtype=bool)
+opt_ink[680:690, 180:280] = True  # stem leftover words
+opt_ink[700:780, 170:290] = True  # Newman / structure
+opt_box = (0.20, 0.675, 0.36, 0.79)
+opt_tight = tighten_option_figure_box(opt_ink, opt_box)
+check(
+    "option figure peels stem scrap above the drawing",
+    opt_tight is not None
+    and opt_tight[1] >= 0.692
+    and (opt_tight[3] - opt_tight[1]) >= 0.05,
 )
 
 # Option A–D: tall stack rejected; wide short Fischer row kept (mirrors crop_suggested_figures).

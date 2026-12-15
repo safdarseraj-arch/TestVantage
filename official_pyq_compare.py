@@ -47,7 +47,8 @@ _PROJECT_ROOT = Path(__file__).resolve().parent
 ORIGINALS_DIR = _PROJECT_ROOT / "data" / "official_pyq_originals"
 CROPS_DIR = _PROJECT_ROOT / "data" / "official_pyq_crops"
 CROP_URL_PREFIX = "/api/official-pyq/original/crops/"
-_CROP_DPI = 220
+# Newman / Fischer option crops need enough pixels to stay readable when scaled down in the UI.
+_CROP_DPI = 280
 _MIN_CROP_FRACTION = 0.01
 _CROP_NAME_RE = re.compile(r"[A-Za-z0-9_.-]{1,160}\.png")
 _LAYOUT_REVISION = 2
@@ -1739,6 +1740,82 @@ def tighten_stem_figure_box(ink: Any, box: Box) -> Box | None:
     )
 
 
+# Option A–D crops often grab the last stem words above the drawing
+# (2021 P1 Chem Q21: "diol is" over Newman A). Peel thin top text bands only.
+# Gap must stay small so a 1-line stem scrap does not merge into the Newman/Fischer.
+_OPTION_STEM_LEAK_H = 0.014
+_OPTION_FIG_GAP_ALLOW = 0.006
+_OPTION_FIG_MIN_H = 0.035
+
+
+def tighten_option_figure_box(ink: Any, box: Box) -> Box | None:
+    """Drop a thin stem-line scrap glued on top of an option drawing; keep the structure.
+
+    Prefer the Gemini/original box (before upward snap grow). Snap can pull more stem
+    prose into the box and merge it with the drawing.
+    """
+    x0, y0, x1, y1 = (float(v) for v in box)
+    if x1 - x0 < _MIN_FIGURE_W or y1 - y0 < _MIN_FIGURE_H:
+        return None
+    rows, cols = ink.shape
+    if rows < 8 or cols < 8:
+        return box
+
+    r0 = max(0, min(rows - 1, int(round(y0 * rows))))
+    r1 = max(r0 + 1, min(rows, int(round(y1 * rows))))
+    c0 = max(0, min(cols - 1, int(round(x0 * cols))))
+    c1 = max(c0 + 1, min(cols, int(round(x1 * cols))))
+    thr = max(4, int((c1 - c0) * 0.025))
+    active = [y for y in range(r0, r1) if bool(ink[y, c0:c1].sum() >= thr)]
+    if not active:
+        return None
+    gap_px = max(2, int(round(_OPTION_FIG_GAP_ALLOW * rows)))
+    bands: list[tuple[float, float]] = []
+    start = prev = active[0]
+    for y in active[1:]:
+        if y - prev <= gap_px:
+            prev = y
+            continue
+        bands.append((start / rows, (prev + 1) / rows))
+        start = prev = y
+    bands.append((start / rows, (prev + 1) / rows))
+
+    core_y0, core_y1 = y0, y1
+    # Peel one or two thin top bands (stem leftovers) when a taller drawing remains.
+    for _ in range(2):
+        if len(bands) < 2:
+            break
+        top_h = bands[0][1] - bands[0][0]
+        rest_h = bands[-1][1] - bands[1][0]
+        if top_h <= _OPTION_STEM_LEAK_H and rest_h >= _OPTION_FIG_MIN_H:
+            core_y0 = max(core_y0, bands[1][0] - 0.002)
+            bands = bands[1:]
+            continue
+        break
+    if core_y1 - core_y0 < _OPTION_FIG_MIN_H:
+        return box
+
+    seed_y0 = max(y0, core_y0)
+    seed_y1 = min(y1, core_y1)
+    # Never grow upward — only trim white inside the peeled seed.
+    sr0 = max(0, min(rows - 1, int(round(seed_y0 * rows))))
+    sr1 = max(sr0 + 1, min(rows, int(round(seed_y1 * rows))))
+    region = ink[sr0:sr1, c0:c1]
+    if region.size == 0 or not region.any():
+        return (x0, seed_y0, x1, seed_y1)
+    used_rows = region.any(axis=1).nonzero()[0]
+    used_cols = region.any(axis=0).nonzero()[0]
+    margin_x, margin_y = 0.006, 0.008
+    out_y0 = max(seed_y0, (sr0 + int(used_rows[0])) / rows - margin_y)
+    out_y1 = min(seed_y1, (sr0 + int(used_rows[-1]) + 1) / rows + margin_y)
+    return (
+        max(0.0, (c0 + int(used_cols[0])) / cols - margin_x),
+        max(0.0, out_y0),
+        min(1.0, (c0 + int(used_cols[-1]) + 1) / cols + margin_x),
+        min(1.0, out_y1),
+    )
+
+
 def _page_ink_and_labels(path: Path, page: int) -> tuple[Any, list[Box]]:
     import numpy as np
 
@@ -1790,6 +1867,31 @@ def crop_suggested_figures(paper_id: str, pages: list[int], figures: list[Any]) 
         if place in ("text", "passage"):
             tightened = tighten_stem_figure_box(ink, box)
             snapped = tightened if tightened is not None else snap_box_to_ink(ink, box, labels, place=place)
+        elif re.fullmatch(r"[A-H]", place or ""):
+            # Peel stem scrap on Gemini's box first — upward snap grow merges "diol is" into the Newman.
+            tightened_opt = tighten_option_figure_box(ink, box)
+            seed = tightened_opt if tightened_opt is not None else box
+            # Snap sides/bottom only: mask ink above the seed so stem prose cannot return.
+            # Also clamp y0 — option V-margin alone can re-include the peeled stem line.
+            try:
+                import numpy as np
+
+                masked = np.array(ink, copy=True)
+                ink_rows = int(ink.shape[0])
+                r_top = max(0, min(ink_rows, int(round(seed[1] * ink_rows)) - 1))
+                masked[:r_top, :] = False
+                snapped = snap_box_to_ink(masked, seed, labels, place=place)
+            except Exception:
+                snapped = snap_box_to_ink(ink, seed, labels, place=place)
+            if snapped is None:
+                snapped = seed
+            else:
+                snapped = (
+                    snapped[0],
+                    max(float(snapped[1]), float(seed[1]) - 0.003),
+                    snapped[2],
+                    snapped[3],
+                )
         else:
             snapped = snap_box_to_ink(ink, box, labels, place=place)
         if snapped is None:

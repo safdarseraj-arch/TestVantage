@@ -1641,6 +1641,104 @@ def snap_box_to_ink(
     return tuple(float(v) for v in snapped)
 
 
+# Stem/passage Gemini boxes often include the ask line above and option scraps below
+# the diagram (2021 P1 Phys Q12). Keep the central drawing band; do not grow into neighbours.
+_STEM_TEXT_BAND_H = 0.016
+_STEM_FIG_GAP_ALLOW = 0.012
+_STEM_FIG_MIN_H = 0.020
+
+
+def tighten_stem_figure_box(ink: Any, box: Box) -> Box | None:
+    """Drop glued stem/option text from a stem figure box; keep the drawing core.
+
+    Runs on Gemini's box (before a loose snap can merge ask-line + figure + options into
+    equal-height bands). Picks the best mid-box ink band, then trims white only.
+    """
+    x0, y0, x1, y1 = (float(v) for v in box)
+    if x1 - x0 < _MIN_FIGURE_W or y1 - y0 < _MIN_FIGURE_H:
+        return None
+    rows, cols = ink.shape
+    if rows < 8 or cols < 8:
+        return box
+
+    r0 = max(0, min(rows - 1, int(round(y0 * rows))))
+    r1 = max(r0 + 1, min(rows, int(round(y1 * rows))))
+    c0 = max(0, min(cols - 1, int(round(x0 * cols))))
+    c1 = max(c0 + 1, min(cols, int(round(x1 * cols))))
+    thr = max(6, int((c1 - c0) * 0.03))
+    active = [y for y in range(r0, r1) if bool(ink[y, c0:c1].sum() >= thr)]
+    if not active:
+        return None
+    gap_px = max(2, int(round(_STEM_FIG_GAP_ALLOW * rows)))
+    bands: list[tuple[float, float]] = []
+    start = prev = active[0]
+    for y in active[1:]:
+        if y - prev <= gap_px:
+            prev = y
+            continue
+        bands.append((start / rows, (prev + 1) / rows))
+        start = prev = y
+    bands.append((start / rows, (prev + 1) / rows))
+
+    box_h = max(y1 - y0, 1e-6)
+    mid = (y0 + y1) / 2
+    scored: list[tuple[float, float, float]] = []
+    for a, b in bands:
+        h = b - a
+        if h < _STEM_TEXT_BAND_H:
+            continue
+        center = (a + b) / 2
+        # Prefer taller bands near the vertical middle — ask lines sit at the top,
+        # option scraps at the bottom (2021 P1 Q12).
+        edge = min(abs(center - mid) / (box_h * 0.5), 1.0)
+        score = h * (1.35 - edge)
+        scored.append((score, a, b))
+    if not scored:
+        # Only thin bands: keep the tallest raw band.
+        a, b = max(bands, key=lambda t: t[1] - t[0])
+        core_y0, core_y1 = a, b
+    else:
+        scored.sort(reverse=True)
+        _score, core_y0, core_y1 = scored[0]
+        # Absorb only the lower fringe of the band above (air / top interface labels),
+        # not the whole ask-line when ask + labels share one ink band.
+        for a, b in bands:
+            if b <= core_y0 and core_y0 - b <= 0.025:
+                # Keep ≤1.2% page above the band bottom — enough for "air", not the ask.
+                fringe = max(a, b - 0.012)
+                if b - fringe >= 0.004:
+                    core_y0 = min(core_y0, fringe)
+            if a >= core_y1 and a - core_y1 <= 0.025:
+                fringe = min(b, a + 0.012)
+                if fringe - a >= 0.004:
+                    core_y1 = max(core_y1, fringe)
+    if core_y1 - core_y0 < _STEM_FIG_MIN_H:
+        return box
+
+    pad_top, pad_bot = 0.004, 0.012
+    seed_y0 = max(y0, core_y0 - pad_top)
+    seed_y1 = min(y1, core_y1 + pad_bot)
+    # Trim white inside the seed only — never grow (grow re-grabs the ask line).
+    sr0 = max(0, min(rows - 1, int(round(seed_y0 * rows))))
+    sr1 = max(sr0 + 1, min(rows, int(round(seed_y1 * rows))))
+    sc0 = max(0, min(cols - 1, int(round(x0 * cols))))
+    sc1 = max(sc0 + 1, min(cols, int(round(x1 * cols))))
+    region = ink[sr0:sr1, sc0:sc1]
+    if region.size == 0 or not region.any():
+        return (x0, seed_y0, x1, seed_y1)
+    used_rows = region.any(axis=1).nonzero()[0]
+    used_cols = region.any(axis=0).nonzero()[0]
+    margin = 0.005
+    out_y0 = max(seed_y0, (sr0 + int(used_rows[0])) / rows - margin)
+    out_y1 = min(seed_y1, (sr0 + int(used_rows[-1]) + 1) / rows + margin)
+    return (
+        max(0.0, (sc0 + int(used_cols[0])) / cols - margin),
+        max(0.0, out_y0),
+        min(1.0, (sc0 + int(used_cols[-1]) + 1) / cols + margin),
+        min(1.0, out_y1),
+    )
+
+
 def _page_ink_and_labels(path: Path, page: int) -> tuple[Any, list[Box]]:
     import numpy as np
 
@@ -1687,7 +1785,13 @@ def crop_suggested_figures(paper_id: str, pages: list[int], figures: list[Any]) 
         if page not in ink_cache:
             ink_cache[page] = _page_ink_and_labels(path, page)
         ink, labels = ink_cache[page]
-        snapped = snap_box_to_ink(ink, box, labels, place=place)
+        # Stem/passage: tighten Gemini's box first so a loose snap cannot merge the ask
+        # line + diagram + option scraps into one crop (2021 P1 Phys Q12).
+        if place in ("text", "passage"):
+            tightened = tighten_stem_figure_box(ink, box)
+            snapped = tightened if tightened is not None else snap_box_to_ink(ink, box, labels, place=place)
+        else:
+            snapped = snap_box_to_ink(ink, box, labels, place=place)
         if snapped is None:
             logger.info("Compare figure box holds no drawing: %s", data)
             continue

@@ -12,7 +12,12 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 import numpy as np  # noqa: E402
 
-from official_pyq_compare import figure_box_fraction, figure_place, snap_box_to_ink  # noqa: E402
+from official_pyq_compare import (  # noqa: E402
+    figure_box_fraction,
+    figure_place,
+    snap_box_to_ink,
+    tighten_stem_figure_box,
+)
 
 
 def check(name: str, ok: bool) -> None:
@@ -43,6 +48,21 @@ label = (130 / 800, 0.38, 150 / 800, 0.395)
 no_label = snap_box_to_ink(ink, (0.15, 0.29, 0.65, 0.41), [label])
 check("option letter on the left is kept out", no_label is not None and no_label[0] > 150 / 800)
 check("blank box rejected", snap_box_to_ink(ink, (0.7, 0.7, 0.9, 0.9)) is None)
+
+# Stem crop with ask-line + diagram + option scraps → keep the drawing only (2021 P1 Q12).
+stem_ink = np.zeros((1000, 800), dtype=bool)
+stem_ink[340:352, 280:560] = True  # ask-line text
+stem_ink[380:430, 290:550] = True  # diagram
+stem_ink[470:485, 300:580] = True  # option scrap
+stem_box = (0.35, 0.33, 0.72, 0.50)
+stem_tight = tighten_stem_figure_box(stem_ink, stem_box)
+check(
+    "stem figure peels ask-line and option scraps",
+    stem_tight is not None
+    and stem_tight[1] >= 0.36
+    and stem_tight[3] <= 0.45
+    and (stem_tight[3] - stem_tight[1]) >= 0.04,
+)
 
 # Option A–D: tall stack rejected; wide short Fischer row kept (mirrors crop_suggested_figures).
 from official_pyq_compare import (  # noqa: E402

@@ -18,6 +18,9 @@ const SOLUTION_TAIL_CHROME_RE =
 /** A later question marker left inside a solution ("*Q.3", "\item[] *Q. 4", "*Q^7."). */
 const MERGED_Q_IN_SOL_RE =
   /(?:^|\n)\s*(?:\\item\s*\[[^\]]*\]\s*)?\*{0,2}\s*Q\s*(?:\^\s*\{?\s*|\.?\s*)?\d{1,3}\s*\}?\s*[.):]?(?=\s|$|[A-Z\\$])/im
+/** Next shared passage glued under this Sol. (2021 P1 Phys Q6 → "Question Stem for Nos. 7 and 8"). */
+const MERGED_STEM_IN_SOL_RE =
+  /(?:^|\n)\s*(?:\\(?:sub)*section\*?\{\s*)?Question Stem for Question Nos?\.?\s*\d{1,3}\s+and\s+\d{1,3}\b/i
 const SMASHED_DELTA_RE =
   /(?:\\\\\s*Delta\s*\\mathrm\{ORT\}|(?:\\mathrm\{)?Delta\}?\s*\\mathrm\{ORT\}|(?<![A-Za-z\\])Delta\s*\\mathrm\{ORT\}|(?<![A-Za-z\\])Delta(?=\s*(?:ORT|\()))/i
 /**
@@ -530,6 +533,41 @@ export function instituteSolutionLooksPoorForStudents(text) {
   return false
 }
 
+/**
+ * Cut the next shared passage when it was glued under this Sol. without a
+ * "Question Stem for Nos…" heading (2021 P1 Phys Q8 → Q9 passage; Chem Q27 → Q28).
+ * @param {unknown} solution
+ * @param {unknown} nextPassage
+ * @returns {string}
+ */
+export function peelGluedNextPassageFromSolution(solution, nextPassage) {
+  const sol = String(solution ?? '')
+  let pass = String(nextPassage ?? '').trim()
+  if (!sol.trim() || pass.length < 40) return sol
+  pass = pass
+    .replace(/^Question Stem for Question Nos?\.?\s*\d{1,3}\s+and\s+\d{1,3}\s*/i, '')
+    .replace(/^Question Stem\b[:.\s]*/i, '')
+    .trim()
+  const probe = pass.replace(/\s+/g, ' ').slice(0, 72)
+  if (probe.length < 36) return sol
+  const solN = sol.replace(/\s+/g, ' ')
+  const atN = solN.indexOf(probe)
+  // Need a real Sol. prefix before the glued passage (short prefixes like "0.67" are fine).
+  if (atN < 1) return sol
+  const head = probe.slice(0, 42)
+  let re
+  try {
+    re = new RegExp(head.replace(/[.*+?^${}()|[\]\\]/g, '\\$&').replace(/\s+/g, '\\s+'))
+  } catch {
+    return sol
+  }
+  const m = sol.match(re)
+  if (!m || m.index == null || m.index < 1) return sol
+  const cut = sol.slice(0, m.index).trimEnd()
+  if (cut.length < 8) return sol
+  return cut
+}
+
 export function cleanInstituteSolutionBody(text) {
   let s = String(text ?? '')
   if (!s.trim()) return ''
@@ -540,6 +578,8 @@ export function cleanInstituteSolutionBody(text) {
   }
   cutAt(SOLUTION_TAIL_CHROME_RE)
   cutAt(MERGED_Q_IN_SOL_RE)
+  // Next passage stem glued under this Sol. (Phys Q6 ends, then "Question Stem for Nos. 7 and 8").
+  cutAt(MERGED_STEM_IN_SOL_RE)
   // Glued answer-key / next-page / later-Q Venn blob after this card's Sol. (2022 P1 Q1).
   cutAt(/(?:^|\n)\s*(?:ANSWER\s+KEY\b|SOLUTIONS?\s+TO\b)/i)
   cutAt(/(?:^|\n)\s*---\s*page\s*---/)
@@ -748,6 +788,9 @@ export function instituteSolutionDirtyReason(text) {
     }
     if (MERGED_Q_IN_SOL_RE.test(raw)) {
       return 'The next question was glued into this solution; it is cut off'
+    }
+    if (MERGED_STEM_IN_SOL_RE.test(raw)) {
+      return 'The next passage stem was glued into this solution; it is cut off'
     }
     if (SMASHED_DELTA_RE.test(raw)) {
       return 'A smashed “Delta” in the solution is drawn as △'

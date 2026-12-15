@@ -21,6 +21,7 @@ import {
   instituteSolutionLooksPoorForStudents,
   instituteTextDifference,
   pdfTextIsMathFontJunk,
+  peelGluedNextPassageFromSolution,
   pickInstituteSolutionsText,
   readInstituteSolutions,
   salvageInstituteSolutionBody,
@@ -476,6 +477,26 @@ export function applyInstituteSolutionsToOfficialPyqPaper(paperId, text, opts) {
     if (!instituteAnswerText(next) && !isMatrixGridCard(next)) noAnswer.push(i + 1)
     return next
   })
+
+  // Peel next shared passage glued under a prior Sol. (heading already cut in clean*).
+  for (let i = 0; i < questions.length - 1; i += 1) {
+    const q = questions[i]
+    const nxt = questions[i + 1]
+    if (!q || q.adminApproved === true) continue
+    const nextPass = String(nxt?.passageText ?? '').trim()
+    if (nextPass.length < 40) continue
+    const rawSol = String(q.solution ?? '')
+    const peeled = peelGluedNextPassageFromSolution(rawSol, nextPass)
+    if (peeled === rawSol) continue
+    const rawInst = String(q.solutionInstitute ?? '')
+    questions[i] = {
+      ...q,
+      solution: peeled,
+      ...(rawInst
+        ? { solutionInstitute: peelGluedNextPassageFromSolution(rawInst, nextPass) }
+        : {}),
+    }
+  }
 
   if (!plan.byContent && !plan.byNumber && !unsure.length) {
     return {

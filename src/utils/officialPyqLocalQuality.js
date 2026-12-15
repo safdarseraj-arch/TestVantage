@@ -134,6 +134,7 @@ import {
   instituteSolutionChromeFixable,
   instituteSolutionDirtyReason,
   instituteSolutionLooksLikeRawPdf,
+  peelGluedNextPassageFromSolution,
   salvageInstituteSolutionBody,
 } from './instituteSolutionsParse.js'
 import { wrapBareLatexRuns } from './wrapBareLatexRuns.js'
@@ -2323,6 +2324,28 @@ export function repairOfficialPyqUntilQuality(paper) {
         (Number(q?.questionNumber) || 0) !== (Number(stored[i]?.questionNumber) || 0) ||
         (Number(q?.pyqSlot) || 0) !== (Number(stored[i]?.pyqSlot) || 0),
     )
+  // Next shared passage glued under the prior Sol. (2021 P1 Q8→Q9, Q27→Q28).
+  // Still peel when adminEdited — that flag often marks an earlier heal, not a hand Sol.
+  for (let i = 0; i < questions.length - 1; i += 1) {
+    const q = questions[i]
+    const nxt = questions[i + 1]
+    if (!q || q.adminApproved === true) continue
+    const nextPass = String(nxt?.passageText ?? '').trim()
+    if (nextPass.length < 40) continue
+    const rawSol = String(q.solution ?? '')
+    const peeled = peelGluedNextPassageFromSolution(rawSol, nextPass)
+    if (peeled === rawSol) continue
+    const rawInst = String(q.solutionInstitute ?? '')
+    const peeledInst = rawInst
+      ? peelGluedNextPassageFromSolution(rawInst, nextPass)
+      : rawInst
+    questions[i] = {
+      ...q,
+      solution: peeled,
+      ...(peeledInst && peeledInst !== rawInst ? { solutionInstitute: peeledInst } : {}),
+    }
+    questionsChanged = true
+  }
 
   function prepare(index) {
     if (cleaned.has(index)) return shown[index]

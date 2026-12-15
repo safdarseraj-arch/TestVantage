@@ -38,6 +38,7 @@ if (typeof globalThis.window === 'undefined') globalThis.window = globalThis
 const {
   instituteCardNotes,
   cleanInstituteSolutionBody,
+  peelGluedNextPassageFromSolution,
   healInstituteSolutionMath,
   instituteSolutionDirtyReason,
   instituteSolutionIsUsable,
@@ -883,6 +884,35 @@ await test('FIITJEE Sol. with smashed Delta and SECTION marking scheme drops chr
   assert.equal(healed, 'done.')
   const swallowed = cleanInstituteSolutionBody('Area is 3/2.\n*Q^7. Next stem starts here\nAns. A')
   assert.equal(swallowed, 'Area is 3/2.')
+  // 2021 P1 Phys Q6: next shared passage glued under Sol.
+  const nextStem = cleanInstituteSolutionBody(
+    [
+      'Distance = 7.5 m',
+      '',
+      'Question Stem for Question Nos. 7 and 8',
+      '',
+      'In the circuit shown below, the switch S is connected to position P.',
+    ].join('\n'),
+  )
+  assert.equal(nextStem, 'Distance = 7.5 m')
+  assert.doesNotMatch(nextStem, /Question Stem|circuit shown/i)
+  assert.match(
+    instituteSolutionDirtyReason(
+      'done.\nQuestion Stem for Question Nos. 7 and 8\nIn the circuit shown below',
+    ),
+    /passage stem|glued into this solution/i,
+  )
+  // 2021 P1 Phys Q8: next passage body (no heading) glued under Sol.
+  const peeledPass = peelGluedNextPassageFromSolution(
+    [
+      'So, q2 = 2/3 μC',
+      '',
+      'Two point charges -Q and $+Q / \\sqrt{3}$ are placed in the xy-plane at the origin $(0,0)$ and a point $(2,0)$, respectively, as shown in the figure.',
+    ].join('\n'),
+    'Two point charges -Q and $+Q / \\sqrt{3}$ are placed in the xy-plane at the origin $(0,0)$ and a point $(2,0)$, respectively, as shown in the figure. This results in an equipotential circle.',
+  )
+  assert.equal(peeledPass, 'So, q2 = 2/3 μC')
+  assert.doesNotMatch(peeledPass, /Two point charges|equipotential/i)
   assert.match(
     instituteSolutionDirtyReason('done.\n SECTION^1 (Maximum Marks: 12)\nFor each question, choose the option'),
     /section instructions|marking scheme/i,

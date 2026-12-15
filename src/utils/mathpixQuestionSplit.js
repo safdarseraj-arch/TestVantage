@@ -1496,6 +1496,13 @@ export function recoverOptionsFromStem(stem, options) {
   }
   // Drop marking-scheme junk boxes; keep the stem clean for NVQ / integer cards.
   const cleanedOpts = opts.map(stripKeyLeak).map((o) => (looksLikeMarkingSchemeOption(o) ? '' : o))
+  const cleanedFilled = cleanedOpts.filter((o) => String(o).trim()).length
+  if (cleanedFilled < 2) {
+    const figs = peelUnlabelledFigureOptions(stem, cleanedOpts)
+    if (figs?.options?.filter((o) => String(o ?? '').trim()).length >= 4) {
+      return finish(figs.text, figs.options)
+    }
+  }
   return finish(stem, cleanedOpts)
 }
 
@@ -1830,15 +1837,20 @@ function peelMatchMappingOptions(body) {
 }
 
 /**
- * "Which of the following sketches…" printed as four pictures with no (A)–(D)
- * labels: the four pictures at the end of the stem are the options, in order.
+ * "Which of the following sketches…" / "The correct plot(s) representing…"
+ * printed as four pictures with no (A)–(D) labels: the four pictures at the end
+ * of the stem are the options, in order (2021 P1 Chem Q14).
  * @returns {{ text: string, options: string[] } | null}
  */
-function peelUnlabelledFigureOptions(text, options) {
+export function peelUnlabelledFigureOptions(text, options) {
   if ((options || []).some((o) => String(o ?? '').trim())) return null
   const t = String(text ?? '')
   const KIND = String.raw`(?:sketch(?:es)?|graphs?|figures?|plots?|curves?|diagrams?)`
-  if (!new RegExp(String.raw`\bfollowing\s+${KIND}\b`, 'i').test(t)) return null
+  const asksForPlots =
+    new RegExp(String.raw`\bfollowing\s+${KIND}\b`, 'i').test(t) ||
+    new RegExp(String.raw`\bcorrect\s+${KIND}\b`, 'i').test(t) ||
+    new RegExp(String.raw`${KIND}\s+representing\b`, 'i').test(t)
+  if (!asksForPlots) return null
   const IMG = String.raw`(?:!\[[^\]]*\]\([^)\s]+\)|\\includegraphics\s*(?:\[[^\]]*\])?\s*\{[^}]+\})`
   const KEY = String.raw`(?:\s*(?:\\section\*?\{\s*)?Answer\s*[:\-]?\s*\(\s*[A-D]\s*\)\s*\}?)?`
   const m = t.match(new RegExp(String.raw`((?:\s*${IMG}){4})(${KEY}\s*)$`))

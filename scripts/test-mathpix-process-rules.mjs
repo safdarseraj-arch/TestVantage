@@ -227,6 +227,20 @@ assert.doesNotMatch(tab.options[0], /^&/)
 const recovered = recoverOptionsFromStem(tabQ, ['', '', '', ''])
 assert.ok(recovered.options.filter((o) => String(o).trim()).length >= 4)
 
+// 8b) "The correct plot(s) representing…" with four unlabelled figures (2021 P1 Chem Q14)
+const plotStem = [
+  'An ideal gas expands isothermally then adiabatically. The correct plot(s) representing the changes is(are)',
+  '($p$ : pressure, $V$ : volume)',
+  '![](https://cdn.mathpix.com/cropped/a.jpg?height=100&width=100)',
+  '![](https://cdn.mathpix.com/cropped/b.jpg?height=100&width=100)',
+  '![](https://cdn.mathpix.com/cropped/c.jpg?height=100&width=100)',
+  '![](https://cdn.mathpix.com/cropped/d.jpg?height=100&width=100)',
+].join('\n')
+const plotRec = recoverOptionsFromStem(plotStem, [])
+assert.equal(plotRec.options.filter((o) => String(o).trim()).length, 4)
+assert.doesNotMatch(plotRec.stem, /!\[/)
+assert.match(plotRec.stem, /correct plot/)
+
 // 9) Subject + type metatags from the paper (headers + SECTION 1 cycles)
 const pcmOcr = [
   'PHYSICS',

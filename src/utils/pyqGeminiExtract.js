@@ -646,7 +646,17 @@ function pyqCardsDifferByMediaOrOptions(qA, qB, subA = '', subB = '') {
 function pyqStemKeysMatch(a, b, subA = '', subB = '', qA = null, qB = null) {
   if (!a || !b) return false
   if (pyqCardsDifferByMediaOrOptions(qA, qB, subA, subB)) return false
-  if (a === b) return a.length >= 20
+  if (a === b) {
+    if (a.length < 20) return false
+    // Short blank stems often repeat with different printed numbers:
+    // Chem Q5/Q9 both "The value of x is ____.", and Phys Q6 can share that
+    // wording too (2021 P1). Only collapse exact reprints that keep the same
+    // printed number across subjects (FIITJEE booklet padding).
+    const pa = Number(qA?.printedNumber ?? qA?.questionNumber ?? 0)
+    const pb = Number(qB?.printedNumber ?? qB?.questionNumber ?? 0)
+    if (pa > 0 && pb > 0 && pa !== pb) return false
+    return true
+  }
   if (a.length < 28 || b.length < 28) return false
   // Short Match/List template openings may legitimately repeat — only exact key collapses those.
   if (/^match (?:the|each)|list i\b|column i\b/.test(a) || /^match (?:the|each)|list i\b|column i\b/.test(b)) {
@@ -702,7 +712,10 @@ export function officialPyqQuestionsHaveCrossSubjectReprints(questions) {
 
 function pyqTrimSubjectHint(q) {
   const tagged = String(q?.subject || '').trim().toLowerCase()
-  if (tagged && tagged !== 'unknown' && String(q?.subjectSource || '') !== 'admin_facts') return tagged
+  // Trust subject tags including admin_facts stamps. Ignoring facts made short
+  // blank stems ("The value of x is ____.") in Physics and Chemistry look
+  // untagged and collapse together during trim (2021 P1 Q5/Q9 wiped).
+  if (tagged && tagged !== 'unknown') return tagged
   const stem = String(q?.text ?? q?.stem ?? '')
   if (
     /\\ce\{|smiles|colloids|hybridisation|organic|reagent|molecul|isomer|urea|complex(?:es)?\b|reaction of \d/i.test(
@@ -777,8 +790,8 @@ export function trimOverCountPyqQuestions(questions, expected) {
       if (keep.length >= target) break
       if (keep.includes(row.i)) continue
       if (row.score < 0) continue
-      if (pyqStemAlreadySeen(seen, row.key, row.subject)) continue
-      if (row.key.length >= 20) seen.push({ key: row.key, subject: row.subject })
+      if (pyqStemAlreadySeen(seen, row.key, row.subject, row.q)) continue
+      if (row.key.length >= 20) seen.push({ key: row.key, subject: row.subject, q: row.q })
       keep.push(row.i)
     }
   }
@@ -788,8 +801,8 @@ export function trimOverCountPyqQuestions(questions, expected) {
     for (const row of scored) {
       if (keep.length >= target) break
       if (keep.includes(row.i)) continue
-      if (pyqStemAlreadySeen(seen, row.key, row.subject)) continue
-      if (row.key.length >= 20) seen.push({ key: row.key, subject: row.subject })
+      if (pyqStemAlreadySeen(seen, row.key, row.subject, row.q)) continue
+      if (row.key.length >= 20) seen.push({ key: row.key, subject: row.subject, q: row.q })
       keep.push(row.i)
     }
   }

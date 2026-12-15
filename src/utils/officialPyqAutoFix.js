@@ -113,6 +113,34 @@ function cardReasons(card, ocr) {
  * @param {{ text: string, passageText: string, options: string[] }} draft
  * @param {{ ocr?: string, printedNumber?: number }} [ctx]
  */
+/**
+ * Strong stem cues that mean the body belongs to another subject. Used so Compare
+ * Auto-fix cannot park a Physics stem in a Chemistry slot (2021 P1 mix-ups).
+ * @param {string} text
+ * @returns {'' | 'physics' | 'chemistry' | 'mathematics'}
+ */
+function strongContentSubject(text) {
+  const t = String(text ?? '')
+  if (
+    /\\ce\{|<smiles>|hybridisation|hybridization|reagent|phenol|alkene|alkyne|Carius|PhSNa|enantiomer|diastereomer/i.test(
+      t,
+    )
+  ) {
+    return 'chemistry'
+  }
+  if (
+    /electric field|magnetic field|capacitor|radioactive|focal length|\blens\b|relative velocit|thin rod|free to rotate|hollow spherical|black bod(?:y|ies)|evacuated hollow|angular momentum|moment of inertia|Vernier|equipotential/i.test(
+      t,
+    )
+  ) {
+    return 'physics'
+  }
+  if (/\\mathbb\{R\}|differentiable|determinant|polynomial|inverse trigonometric|orthocentre|orthocenter/i.test(t)) {
+    return 'mathematics'
+  }
+  return ''
+}
+
 export function officialPyqAutoFixRejectReason(card, draft, ctx = {}) {
   const figure = officialPyqDraftFigureProblem(draft)
   if (figure) return figure
@@ -122,6 +150,14 @@ export function officialPyqAutoFixRejectReason(card, draft, ctx = {}) {
   const draftBlob = [draft?.text, draft?.passageText, ...(Array.isArray(draft?.options) ? draft.options : [])].join('\n')
   if (/<smiles\b/i.test(draftBlob)) {
     return 'the correction still uses a structure code (SMILES) instead of a page drawing'
+  }
+  const slotSubject = String(card?.subject ?? next?.subject ?? '')
+    .trim()
+    .toLowerCase()
+  const draftSubject = strongContentSubject(String(draft?.text ?? next?.text ?? ''))
+  if (slotSubject && draftSubject && draftSubject !== slotSubject) {
+    const label = { physics: 'Physics', chemistry: 'Chemistry', mathematics: 'Mathematics' }
+    return `the correction looks like ${label[draftSubject] || draftSubject}, not ${label[slotSubject] || slotSubject}`
   }
   const shown = drawnProblems(next)
   if (shown.length) return shown[0]

@@ -60,6 +60,8 @@ import { isMatrixGridCard } from './matrixGridPyq.js'
 import { solutionIsOnlyPrintedKeyLine } from './printedAnswerKey.js'
 import { keepMathpixPicturesLocal, mathpixPictureLinksIn } from './mathpixLocalPictures.js'
 import { isOriginalCropUrl, ORIGINAL_CROP_URL_PREFIX } from './mathpixMedia.js'
+import { recoverOptionsFromStem } from './mathpixQuestionSplit.js'
+import { applyCheapOfficialPyqCardRepairs } from './officialPyqCheapLocalRepair.js'
 
 const ANSWER_FIELDS = [
   'correctIndex',
@@ -973,7 +975,22 @@ export function maybeRebuildPendingFromSolutionsOcr(paperId, opts = {}) {
  */
 function cardFromInstituteEntry(entry, n, paper, key = '', slot = 0) {
   const numerical = paper.exam === 'jee-main' ? jeeMainIsNumerical(n) : false
-  const rawOptions = numerical ? [] : instituteOptionsOf(entry.question) || []
+  let rawOptions = numerical ? [] : instituteOptionsOf(entry.question) || []
+  let text = ''
+  if (!numerical) {
+    // Peel bare SMILES / unlabelled plot figures left in the stem (2021 P1 Chem Q1/Q12/Q14).
+    try {
+      const rec = recoverOptionsFromStem(String(entry.question ?? ''), rawOptions)
+      const recFilled = (rec.options || []).filter((o) => String(o ?? '').trim()).length
+      const rawFilled = rawOptions.filter((o) => String(o ?? '').trim()).length
+      if (recFilled > rawFilled) {
+        rawOptions = rec.options || rawOptions
+        text = String(rec.stem ?? '').trim()
+      }
+    } catch {
+      /* keep instituteOptionsOf result */
+    }
+  }
   const options = rawOptions.map((o) =>
     String(o ?? '')
       .replace(/\\end\{(?:itemize|enumerate)\}\s*$/i, '')
@@ -981,7 +998,11 @@ function cardFromInstituteEntry(entry, n, paper, key = '', slot = 0) {
       .trim(),
   )
   const filledOpts = options.filter(Boolean).length
-  const text = instituteStemOnlyText(entry.question, options)
+  if (!text) text = instituteStemOnlyText(entry.question, options)
+  // recoverOptionsFromStem can leave a bare printed "12 The reaction…" lead-in.
+  text = String(text)
+    .replace(/^\*{0,2}\s*\d{1,3}\s*[.):\-]?\s+(?=[A-Za-z$\\])/, '')
+    .trim()
   if (!String(text).trim()) return null
   const subject =
     (String(key).includes(':') && !key.startsWith('#') ? key.slice(0, key.lastIndexOf(':')) : '') ||
@@ -1270,6 +1291,14 @@ export function rebuildOfficialPyqFromInstituteSolutionsOcr(paperId, opts = {}) 
       }
     }
   }
+  // After facts stamp MCQ types, peel SMILES / plot figures still stuck in stems.
+  questions = questions.map((q) => {
+    try {
+      return applyCheapOfficialPyqCardRepairs(q, ocr).card
+    } catch {
+      return q
+    }
+  })
   const releaseAdminEditIndexes = (Array.isArray(paper.questions) ? paper.questions : []).map((_, i) => i)
   // Keep preparedText aligned with the Mathpix OCR we rebuilt from (never leave PDF font junk).
   const restorePrepared =

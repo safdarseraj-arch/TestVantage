@@ -1309,6 +1309,50 @@ assert.ok(
   'trimOverCount must drop Sol./Hence worked-solution stems',
 )
 
+// 2021 P1: Phys + Chem share "The value of x is ____." and Chem Q5/Q9 repeat it;
+// Math Q8/Q10 share "The value of D…". Facts-stamped subjects must keep all five.
+{
+  const twins = [
+    {
+      text: 'The value of x is ______.',
+      subject: 'physics',
+      subjectSource: 'admin_facts',
+      printedNumber: 6,
+      questionType: 'numerical',
+    },
+    {
+      text: 'The value of x is ______.',
+      subject: 'chemistry',
+      subjectSource: 'admin_facts',
+      printedNumber: 5,
+      questionType: 'numerical',
+    },
+    {
+      text: 'The value of x is ______.',
+      subject: 'chemistry',
+      subjectSource: 'admin_facts',
+      printedNumber: 9,
+      questionType: 'numerical',
+    },
+    {
+      text: 'The value of D is ______.',
+      subject: 'mathematics',
+      subjectSource: 'admin_facts',
+      printedNumber: 8,
+      questionType: 'numerical',
+    },
+    {
+      text: 'The value of D is ______.',
+      subject: 'mathematics',
+      subjectSource: 'admin_facts',
+      printedNumber: 10,
+      questionType: 'numerical',
+    },
+  ]
+  const kept = trimOverCountPyqQuestions(twins, 5)
+  assert.equal(kept.length, 5, `cross-subject short blanks must all stay, got ${kept.length}`)
+}
+
 const pageRescueOver = questionsFromOfficialPyqExtract(
   {
     engine: 'mathpix+gemini-pages',

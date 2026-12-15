@@ -214,6 +214,31 @@ await test('reject reason: number-answer correction with options, and wrong prin
   assert.equal(officialPyqAutoFixRejectReason(card, { text: 'Q.7 Find $n^2$.', passageText: '', options: [] }, { printedNumber: 7 }), '')
 })
 
+await test('reject reason: Compare correction that moves a Physics stem into a Chemistry slot', () => {
+  const card = {
+    text: 'The major product formed in the following reaction is',
+    subject: 'chemistry',
+    questionType: 'single_correct',
+    options: ['a', 'b', 'c', 'd'],
+  }
+  assert.match(
+    officialPyqAutoFixRejectReason(card, {
+      text: 'A thin rod is free to rotate about a hollow spherical shell with angular momentum L.',
+      passageText: '',
+      options: ['a', 'b', 'c', 'd'],
+    }),
+    /Physics, not Chemistry/,
+  )
+  assert.equal(
+    officialPyqAutoFixRejectReason(card, {
+      text: 'The major product with phenol and the reagent is',
+      passageText: '',
+      options: ['a', 'b', 'c', 'd'],
+    }),
+    '',
+  )
+})
+
 await test('a card changed by an earlier auto-fix is tried again when flagged, not listed as edited by the admin', async () => {
   const paper = freshPaper(2089, {
     flagged: [3],

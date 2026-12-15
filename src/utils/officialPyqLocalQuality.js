@@ -2554,7 +2554,16 @@ export function persistOfficialPyqQualityRun(paper) {
   }
   // Even after an institute booklet rebuild (which skips a full OCR re-split), fill
   // remaining empty placeholder slots from a fresh Mathpix split of the same OCR.
-  if (String(full?.status ?? '') === 'pending_review') {
+  // Skip when the OCR is the institute solutions booklet: splitting that as a
+  // "question paper" then aligning steals real Chem/Math numerical stems
+  // (2021 P1 Q24/Q28 wiped after Quality on a subject-ordered rebuild).
+  if (
+    String(full?.status ?? '') === 'pending_review' &&
+    !(
+      Boolean(full?.instituteSolutions?.rebuiltFromOcr) &&
+      ocrLooksLikeInstituteSolutionsBooklet(ocr)
+    )
+  ) {
     try {
       const gap = fillPlaceholderSlotsFromOcrSplit(full?.questions, ocr, full?.adminFacts)
       if (gap.stemsFilled > 0) {

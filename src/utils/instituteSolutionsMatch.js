@@ -286,6 +286,35 @@ export function matchInstituteEntries(cards, read, opts = {}) {
  * @param {unknown} question
  * @returns {string[] | null}
  */
+/**
+ * Mathpix sometimes parks (D) after \\end{itemize} while (A)–(C) stay inside
+ * (2021 P1 Math Q11). Fill empty letter slots from that trailing run.
+ * @param {string} text
+ * @param {string[]} out length-4 option slots
+ */
+function mergeTrailingLetterOptions(text, out) {
+  const next = out.slice()
+  const endAt = text.search(/\\end\{(?:enumerate|itemize)\}/i)
+  if (endAt < 0) return next
+  let rest = text.slice(endAt).replace(/^(?:\s*\\end\{(?:enumerate|itemize)\})+/i, '')
+  // Stop before Sol. / Ans. so solution text never becomes option D.
+  const solAt = rest.search(/(?:^|\n)\s*(?:\\item\s*\[\s*)?(?:Sol\.|Ans\.|Answer\b)/i)
+  if (solAt >= 0) rest = rest.slice(0, solAt)
+  for (const m of rest.matchAll(/(?:^|[\s$}])\(\s*([A-Da-d])\s*\)[ \t]*/g)) {
+    const idx = m[1].toUpperCase().charCodeAt(0) - 65
+    if (idx < 0 || idx > 3 || String(next[idx] ?? '').trim()) continue
+    const from = /** @type {number} */ (m.index) + m[0].length
+    const rel = rest.slice(from)
+    const stop = rel.search(/(?:^|[\s])\(\s*[A-Da-d]\s*\)|\\begin\{|\\item\s*\[/i)
+    const body = rel
+      .slice(0, stop >= 0 ? stop : undefined)
+      .replace(/\\end\{(?:itemize|enumerate)\}\s*$/i, '')
+      .trim()
+    if (body) next[idx] = body
+  }
+  return next
+}
+
 export function instituteOptionsOf(question) {
   const text = String(question ?? '')
   const env = text.match(/\\begin\{(?:enumerate|itemize)\}([\s\S]*?)\\end\{(?:enumerate|itemize)\}/)
@@ -294,7 +323,11 @@ export function instituteOptionsOf(question) {
     /** @type {(string | null)[]} */
     const byLabel = []
     let labelled = 0
-    for (const m of env[1].matchAll(/\\item\s*\[\s*\(\s*([A-Da-d]|[1-4])\s*\)\s*\]\s*([\s\S]*?)(?=\\item\b|\\end\{|$)/g)) {
+    // Stop at the next \\item or \\end{itemize|enumerate} — never at \\end{array}
+    // inside a matrix option (2021 P1 Math Q11 option A).
+    for (const m of env[1].matchAll(
+      /\\item\s*\[\s*\(\s*([A-Da-d]|[1-4])\s*\)\s*\]\s*([\s\S]*?)(?=\\item\b|\\end\{(?:itemize|enumerate)\}|$)/g,
+    )) {
       const idx = /\d/.test(m[1]) ? Number(m[1]) - 1 : m[1].toUpperCase().charCodeAt(0) - 65
       if (idx < 0 || idx > 3) continue
       byLabel[idx] = String(m[2] ?? '')
@@ -303,7 +336,8 @@ export function instituteOptionsOf(question) {
       labelled += 1
     }
     if (labelled >= 2) {
-      const out = [0, 1, 2, 3].map((i) => String(byLabel[i] ?? '').trim())
+      let out = [0, 1, 2, 3].map((i) => String(byLabel[i] ?? '').trim())
+      out = mergeTrailingLetterOptions(text, out)
       // Keep empty slots so Ans. (2)/(3)/(4) still map to the right index when Mathpix skipped (1).
       if (out.filter(Boolean).length >= 2) return out
     }
@@ -316,7 +350,12 @@ export function instituteOptionsOf(question) {
           .trim(),
       )
       .filter(Boolean)
-    if (items.length >= 2 && items.length <= 5) return items
+    if (items.length >= 2 && items.length <= 5) {
+      const padded = [0, 1, 2, 3].map((i) => String(items[i] ?? '').trim())
+      const merged = mergeTrailingLetterOptions(text, padded)
+      if (merged.filter(Boolean).length > items.length) return merged
+      return items
+    }
   }
   /** @type {RegExpMatchArray[]} */
   let run = []

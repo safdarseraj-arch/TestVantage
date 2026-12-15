@@ -771,6 +771,20 @@ await test('the matcher on its own: entries without text follow the numbers only
   assert.deepEqual(instituteOptionsOf('Which one?\n(A) sp (B) $\\mathrm{sp}^{2}$\n(C) $\\mathrm{sp}^{3}$\n(D) dsp'), ['sp', '$\\mathrm{sp}^{2}$', '$\\mathrm{sp}^{3}$', 'dsp'])
   assert.deepEqual(instituteOptionsOf('Pick\n\\begin{enumerate}\n\\item 1\n\\item 2\n\\end{enumerate}'), ['1', '2'])
   assert.equal(instituteOptionsOf('No options here'), null)
+  // 2021 P1 Math Q11: (D) parked after \\end{itemize} while (A)–(C) stay inside.
+  const trailingD = instituteOptionsOf(
+    'TRUE?\n\\begin{itemize}\n\\item[(A)] first\n\\item[(B)] second\n\\item[(C)] third\n\\end{itemize}\n\\end{itemize}\n(D) Sum of the diagonal entries\n\\begin{itemize}\n\\item[] Sol. A, B, D\n',
+  )
+  assert.equal(trailingD?.filter(Boolean).length, 4)
+  assert.match(String(trailingD?.[3] ?? ''), /Sum of the diagonal/)
+  assert.doesNotMatch(String(trailingD?.[3] ?? ''), /Sol\./i)
+  // Matrix \\end{array} must not cut option A short.
+  const matrixOpt = instituteOptionsOf(
+    'TRUE?\n\\begin{itemize}\n\\item[(A)] F = PEP and $P^{2}=\\left[\\begin{array}{lll}1 & 0 & 0 \\\\ 0 & 1 & 0 \\\\ 0 & 0 & 1\\end{array}\\right]$\n\\item[(B)] second\n\\item[(C)] third\n\\end{itemize}\n(D) fourth\n',
+  )
+  assert.match(String(matrixOpt?.[0] ?? ''), /\\end\{array\}/)
+  assert.match(String(matrixOpt?.[0] ?? ''), /\\right\]/)
+  assert.equal(matrixOpt?.filter(Boolean).length, 4)
   assert.deepEqual(instituteOptionOrder('Q\n(A) $\\mathrm{sp}^{3}$ (B) sp (C) dsp (D) $\\mathrm{sp}^{2}$', ['sp', '$sp^{2}$', '$sp^{3}$', 'dsp']), { order: [2, 0, 3, 1] })
   assert.deepEqual(instituteOptionOrder('Q with pictures only\n(A) ![](https://cdn.mathpix.com/a) (B) ![](https://cdn.mathpix.com/b)', ['x', 'y']), { same: true })
   assert.equal(mapInstituteAnswerLetters('A, D', [2, 0, 3, 1]), 'B, C')

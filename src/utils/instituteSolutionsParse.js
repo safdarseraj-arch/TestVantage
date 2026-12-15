@@ -80,6 +80,108 @@ function probeOf(line) {
 }
 
 /**
+ * FIITJEE "Question Stem for Question Nos. 7 and 8" + \\item[7.] / \\item[8.] asks +
+ * "Sol. (7. to 8.)" with \\item[7.] ans / \\item[8.] ans. The main line parser otherwise
+ * opens Q7 with only the short ask, then Q8 steals the shared Sol. — Maths Q7 (slot 45)
+ * stays empty on 2021 P1. Rewrite into two normal *Q.N blocks before splitting.
+ * @param {string} raw
+ */
+function expandQuestionStemNumberPairs(raw) {
+  const text = String(raw ?? '')
+  const headingRe =
+    /\\(?:sub)*section\*?\{\s*Question Stem for Question Nos?\.?\s*(\d{1,3})\s+and\s+(\d{1,3})\s*\}|Question Stem for Question Nos?\.?\s*(\d{1,3})\s+and\s+(\d{1,3})\b/gi
+  /** @type {Array<{ start: number, end: number, insert: string }>} */
+  const edits = []
+  let hm
+  while ((hm = headingRe.exec(text))) {
+    const n = Number(hm[1] || hm[3])
+    const m = Number(hm[2] || hm[4])
+    if (!(n > 0 && m === n + 1)) continue
+    const headAt = hm.index
+    const afterHead = text.slice(headAt)
+    const nextHead = afterHead.slice(hm[0].length).search(
+      /(?:\\(?:sub)*section\*?\{\s*)?Question Stem for Question Nos?\.?|\\(?:sub)*section\*?\{\s*PART\b|\\section\*?\{\s*PART\b/i,
+    )
+    const block = nextHead >= 0 ? afterHead.slice(0, hm[0].length + nextHead) : afterHead
+    // Shared Sol. (N. to M.) only — separate "Sol. 76.25" / "*Q.6 Sol." pairs stay as-is.
+    const solAt = block.search(new RegExp(String.raw`Sol\.\s*\(\s*${n}\s*\.?\s*to\s*${m}\s*\.?\s*\)`, 'i'))
+    if (solAt < 0) continue
+    const askRe = new RegExp(
+      String.raw`\\item\s*\[\s*${n}\s*\.?]\s*([\s\S]*?)(?=\\item\s*\[\s*${m}\s*\.?]|Sol\.|\\end\{itemize\})`,
+      'i',
+    )
+    const ask2Re = new RegExp(
+      String.raw`\\item\s*\[\s*${m}\s*\.?]\s*([\s\S]*?)(?=\\end\{itemize\}|Sol\.)`,
+      'i',
+    )
+    const a1 = block.match(askRe)
+    const a2 = block.match(ask2Re)
+    if (!a1 || !a2) continue
+    const stemEnd = a1.index ?? -1
+    if (stemEnd < 0) continue
+    const stem = block
+      .slice(hm[0].length, stemEnd)
+      .replace(/^\s*(?:\\(?:sub)*section\*?\{\s*)?Question Stem\s*(?:\}\s*)?/i, '')
+      .replace(/\\begin\{itemize\}\s*$/i, '')
+      .trim()
+    const ask1 = String(a1[1] ?? '')
+      .replace(/\\end\{itemize\}/gi, '')
+      .trim()
+    const ask2 = String(a2[1] ?? '')
+      .replace(/\\end\{itemize\}/gi, '')
+      .trim()
+    if (!stem || !ask1 || !ask2) continue
+    const solBlock = block.slice(solAt)
+    const ans1Re = new RegExp(
+      String.raw`\\item\s*\[\s*${n}\s*\.?]\s*([^\n\\]*)([\s\S]*?)(?=\\item\s*\[\s*${m}\s*\.?]|\\end\{itemize\}|\\(?:sub)*section|$)`,
+      'i',
+    )
+    const ans2Re = new RegExp(
+      String.raw`\\item\s*\[\s*${m}\s*\.?]\s*([^\n\\]*)([\s\S]*?)(?=\\end\{itemize\}|\\(?:sub)*section|Question Stem for Question Nos?\.?|$)`,
+      'i',
+    )
+    // Answers sit after "Sol. (N. to M.)", not the ask itemize.
+    const afterSol = solBlock.replace(/^Sol\.[^\n]*\n?/i, '')
+    const ans1 = afterSol.match(ans1Re)
+    const ans2 = afterSol.match(ans2Re)
+    if (!ans1 || !ans2) continue
+    const answer1 = String(ans1[1] ?? '').trim()
+    const answer2 = String(ans2[1] ?? '').trim()
+    const sol1 = String(ans1[2] ?? '').replace(/\\end\{itemize\}/gi, '').trim()
+    const sol2 = String(ans2[2] ?? '').replace(/\\end\{itemize\}/gi, '').trim()
+    if (!answer1 && !sol1 && !answer2 && !sol2) continue
+    const sharedSol = afterSol
+      .slice(0, Math.min(ans1.index ?? 0, ans2.index ?? 0))
+      .replace(/\\begin\{itemize\}\s*$/i, '')
+      .trim()
+    const insert = [
+      `*Q.${n}`,
+      stem,
+      ask1,
+      answer1 ? `Ans. ${answer1}` : 'Ans.',
+      'Sol.',
+      [sharedSol, sol1].filter(Boolean).join('\n\n'),
+      '',
+      `*Q.${m}`,
+      stem,
+      ask2,
+      answer2 ? `Ans. ${answer2}` : 'Ans.',
+      'Sol.',
+      [sharedSol, sol2].filter(Boolean).join('\n\n'),
+      '',
+    ].join('\n')
+    edits.push({ start: headAt, end: headAt + block.length, insert })
+  }
+  if (!edits.length) return text
+  let out = text
+  for (let i = edits.length - 1; i >= 0; i -= 1) {
+    const e = edits[i]
+    out = out.slice(0, e.start) + e.insert + out.slice(e.end)
+  }
+  return out
+}
+
+/**
  * Mathpix often glues the next question onto the previous solution on the same line
  * ("… $$ \item[] *Q. 4 Consider…", "Ans. B \item[] Sol. …"). Put those markers on their own
  * line so Q.3 / Q.4 never stay inside Q.2's solution. (Do not break every mid-line "Q.1" —
@@ -87,7 +189,7 @@ function probeOf(line) {
  * @param {string} raw
  */
 function breakInstituteMarkers(raw) {
-  return String(raw ?? '')
+  return expandQuestionStemNumberPairs(String(raw ?? ''))
     .replace(/\r\n?/g, '\n')
     // "$$ \item[] *Q. 4" / "… \item[] *Q.3" / "Ans. B \item[] Sol."
     .replace(/\\item\s*\[[^\]]*\]\s*(?=\*?Q\.?\s*\d)/gi, '\n\\item[] ')

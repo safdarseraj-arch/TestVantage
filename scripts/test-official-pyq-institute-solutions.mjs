@@ -926,6 +926,39 @@ await test('Mathpix glued "\\item[] *Q. 4" onto Q.2 is split; Q.2 solution does 
   assert.ok(merged.source === 'pdf' || merged.read.entries.get('mathematics:2') && !/\*?Q\.?\s*4\b/.test(merged.read.entries.get('mathematics:2').solution || ''))
 })
 
+await test('FIITJEE shared Question Stem Nos. 7 and 8 + Sol. (7. to 8.) fills both maths entries', () => {
+  const raw = [
+    'Mathematics',
+    '\\section*{Question Stem for Question Nos. 7 and 8}',
+    'Question Stem',
+    'Let $\\alpha, \\beta$ and $\\gamma$ be real numbers such that the system is consistent. Let $|M|$ be a determinant and D the squared distance.',
+    '\\begin{itemize}',
+    '\\item[7.] The value of |M| is \\_\\_\\_\\_',
+    '\\item[8.] The value of D is \\_\\_\\_\\_',
+    '\\end{itemize}',
+    'Sol. (7. to 8.)',
+    'Equation (1)+(3)-(2)=0 gives $\\alpha+\\gamma-1-2\\beta=0$.',
+    '\\begin{itemize}',
+    '\\item[7.] 1',
+    '$$|M|=1$$',
+    '\\item[8.] 1.5',
+    'Plane P is $x-2y+z-1=0$, so $D=1.5$.',
+    '\\end{itemize}',
+  ].join('\n')
+  const read = readInstituteSolutions(raw, { institute: 'FIITJEE' })
+  const m7 = read.entries.get('mathematics:7')
+  const m8 = read.entries.get('mathematics:8')
+  assert.ok(m7, 'mathematics:7 present (continuous slot 45 on 2021 P1)')
+  assert.ok(m8, 'mathematics:8 present (continuous slot 46 on 2021 P1)')
+  assert.equal(m7.answer, '1')
+  assert.equal(m8.answer, '1.5')
+  assert.match(m7.question, /\|M\||value of \|M\|/i)
+  assert.match(m8.question, /value of D/i)
+  assert.doesNotMatch(m7.question, /value of D/i)
+  assert.match(m7.solution, /\|M\|=1|aligned|alpha/i)
+  assert.match(m8.solution, /1\.5|Plane P/i)
+})
+
 await test('page and helper wiring', () => {
   const page = fs.readFileSync(new URL('../src/pages/OfficialPyqPending.jsx', import.meta.url), 'utf8')
   assert.match(page, /Add institute solutions \(1–3 PDFs\)|Add institute solutions \(PDF\)/)

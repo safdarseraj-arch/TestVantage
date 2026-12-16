@@ -53,7 +53,8 @@ with tempfile.TemporaryDirectory() as tmp:
 
     name = result["crops"][LINK].split("?")[0][len(opc.CROP_URL_PREFIX):]
     pix = fitz.Pixmap(opc.read_crop(name))
-    check("crop is the box at 220 DPI", abs(pix.width - 440) <= 2 and abs(pix.height - 220) <= 2)
+    # Crop DPI is 280 (sharper Newman / structure options); box is 144×72 pt → 560×280 px.
+    check("crop is the box at crop DPI", abs(pix.width - 560) <= 2 and abs(pix.height - 280) <= 2)
     centre = pix.pixel(pix.width // 2, pix.height // 2)
     check("crop covers the drawing on page 2 (1-based)", centre[:3] == (0, 0, 0))
     blank = fitz.Pixmap(opc.read_crop(result["crops"][other_page].split("?")[0][len(opc.CROP_URL_PREFIX):]))
@@ -127,6 +128,51 @@ with tempfile.TemporaryDirectory() as tmp:
     check(
         "watermark wash clears stipple hatch dots",
         washed.pixel(1, 1)[:3] == (255, 255, 255) and washed.pixel(30, 5)[:3] == (255, 255, 255),
+    )
+
+    # Shaded ion spheres (compact mid-gray disks) must survive wash (2021 P1 Chem Q22).
+    spheres = fitz.Pixmap(fitz.csRGB, fitz.IRect(0, 0, 80, 80), False)
+    spheres.set_rect(spheres.irect, (255, 255, 255))
+    spheres.set_rect(fitz.IRect(10, 10, 45, 45), (170, 170, 170))  # filled Y sphere
+    spheres.set_rect(fitz.IRect(18, 18, 28, 28), (240, 240, 240))  # sphere highlight
+    spheres.set_rect(fitz.IRect(48, 48, 62, 62), (120, 120, 120))  # smaller X sphere
+    for x, y in ((2, 2), (4, 3), (70, 5), (72, 8), (3, 70)):
+        spheres.set_rect(fitz.IRect(x, y, x + 1, y + 1), (150, 150, 150))  # hatch stipple
+    spheres_washed = fitz.Pixmap(opc._picture_png(spheres.tobytes("png")))
+    check(
+        "watermark wash keeps shaded ion spheres",
+        spheres_washed.pixel(14, 14)[:3] == (170, 170, 170)
+        and spheres_washed.pixel(55, 55)[:3] == (120, 120, 120),
+    )
+
+    # Thin mid-gray ring bonds (2021 P1 Q37) must survive wash; hatch dots still go.
+    rings = fitz.Pixmap(fitz.csRGB, fitz.IRect(0, 0, 64, 64), False)
+    rings.set_rect(rings.irect, (255, 255, 255))
+    rings.set_rect(fitz.IRect(12, 12, 52, 14), (198, 198, 198))
+    rings.set_rect(fitz.IRect(12, 50, 52, 52), (198, 198, 198))
+    rings.set_rect(fitz.IRect(12, 12, 14, 52), (198, 198, 198))
+    rings.set_rect(fitz.IRect(50, 12, 52, 52), (198, 198, 198))
+    rings.set_rect(fitz.IRect(20, 30, 44, 32), (198, 198, 198))  # inner double-bond
+    for x, y in ((2, 2), (4, 3), (58, 5), (3, 58)):
+        rings.set_rect(fitz.IRect(x, y, x + 1, y + 1), (150, 150, 150))
+    rings_washed = fitz.Pixmap(opc._picture_png(rings.tobytes("png")))
+    check(
+        "watermark wash keeps mid-gray ring / double-bond strokes",
+        rings_washed.pixel(30, 13)[:3] == (198, 198, 198)
+        and rings_washed.pixel(13, 30)[:3] == (198, 198, 198)
+        and rings_washed.pixel(30, 31)[:3] == (198, 198, 198),
+    )
+    check(
+        "watermark wash still clears hatch beside gray rings",
+        rings_washed.pixel(2, 2)[:3] == (255, 255, 255),
+    )
+    check(
+        "watermark wash keeps sphere highlights",
+        spheres_washed.pixel(22, 22)[:3] == (240, 240, 240),
+    )
+    check(
+        "watermark wash still clears stipple beside spheres",
+        spheres_washed.pixel(2, 2)[:3] == (255, 255, 255),
     )
 
     # Attach original: wash on save so See original / future crops never reintroduce hatch.

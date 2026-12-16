@@ -15,6 +15,8 @@ import numpy as np  # noqa: E402
 from official_pyq_compare import (  # noqa: E402
     figure_box_fraction,
     figure_place,
+    clamp_option_figure_to_letters,
+    fit_option_figure_box,
     snap_box_to_ink,
     tighten_option_figure_box,
     tighten_stem_figure_box,
@@ -77,6 +79,43 @@ check(
     and opt_tight[1] >= 0.692
     and (opt_tight[3] - opt_tight[1]) >= 0.05,
 )
+
+# Compact substituent labels above a ring must not be peeled as stem text (Q31 C MeS).
+mes_ink = np.zeros((1000, 800), dtype=bool)
+mes_ink[250:262, 190:230] = True  # MeS label
+mes_ink[272:340, 175:310] = True  # ring
+mes_box = (0.20, 0.24, 0.42, 0.36)
+mes_tight = tighten_option_figure_box(mes_ink, mes_box)
+check(
+    "option figure keeps compact MeS label above the ring",
+    mes_tight is not None and mes_tight[1] <= 0.252,
+)
+
+# 2-column grid: option A must drop MeS from the row below; option B drops lead-line text.
+grid = np.zeros((1000, 800), dtype=bool)
+grid[120:132, 180:420] = True  # lead line "The correct option"
+grid[160:220, 190:310] = True  # option A ring
+grid[250:262, 190:230] = True  # option C MeS leaking into A's box
+grid_a = fit_option_figure_box(grid, (0.20, 0.15, 0.42, 0.27))
+check(
+    "option A fit drops next-row MeS scrap",
+    grid_a is not None and grid_a[3] <= 0.235 and grid_a[1] >= 0.15,
+)
+grid_b = fit_option_figure_box(grid, (0.20, 0.115, 0.55, 0.23))
+check(
+    "option B fit drops wide lead-line scrap",
+    grid_b is not None and grid_b[1] >= 0.145,
+)
+letters = [
+    ("A", (0.18, 0.159, 0.205, 0.172)),
+    ("B", (0.545, 0.159, 0.568, 0.172)),
+    ("C", (0.18, 0.249, 0.205, 0.262)),
+    ("D", (0.545, 0.249, 0.568, 0.262)),
+]
+clamped_a = clamp_option_figure_to_letters((0.20, 0.15, 0.43, 0.26), letters, "A")
+check("option A letter clamp stops before row-2 MeS", clamped_a[3] <= 0.226)
+clamped_c = clamp_option_figure_to_letters((0.20, 0.20, 0.43, 0.32), letters, "C")
+check("option C letter clamp starts below row-1 NO2", clamped_c[1] >= 0.216)
 
 # Option A–D: tall stack rejected; wide short Fischer row kept (mirrors crop_suggested_figures).
 from official_pyq_compare import (  # noqa: E402

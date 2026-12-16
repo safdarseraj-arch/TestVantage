@@ -977,8 +977,25 @@ def _lighten_crop_watermark(pix: fitz.Pixmap) -> None:
                 continue  # colour — leave alone
             if mn < 235:
                 cand[row + x] = 1
-            if mn < 190:
+            # FIITJEE scans print thin ring / double-bond lines as mid-gray (~190–205).
+            # A 190 cut treated those bonds as hatch and bleached them (2021 P1 Q31/Q37).
+            if mn < 208:
                 stroke[row + x] = 1
+    # Join 1px gaps so a broken scan line still counts as one stroke, not hatch dots.
+    stroke_join = bytearray(stroke)
+    for y in range(h):
+        for x in range(w):
+            if not stroke[y * w + x]:
+                continue
+            for dy in (-1, 0, 1):
+                yy = y + dy
+                if yy < 0 or yy >= h:
+                    continue
+                for dx in (-1, 0, 1):
+                    xx = x + dx
+                    if 0 <= xx < w:
+                        stroke_join[yy * w + xx] = 1
+    stroke = stroke_join
     # Connected components of stroke gray; keep only sizable ink / bond strokes.
     seen = bytearray(w * h)
     keep = bytearray(w * h)
@@ -1019,21 +1036,112 @@ def _lighten_crop_watermark(pix: fitz.Pixmap) -> None:
                 span_x = max(xs) - min(xs) + 1
                 span_y = max(ys) - min(ys) + 1
                 long, short = max(span_x, span_y), min(span_x, span_y)
-                if long < 16 or long < short * 3:
+                thin = long >= 16 and long >= short * 3
+                # Closed ring / benzene outlines are mid-gray with a hollow centre
+                # (2021 P1 Chem Q37). Hatch grids fill the box, so they stay dropped.
+                hollow = False
+                if span_x >= 16 and span_y >= 16:
+                    cx0 = min(xs) + span_x // 4
+                    cx1 = max(xs) - span_x // 4
+                    cy0 = min(ys) + span_y // 4
+                    cy1 = max(ys) - span_y // 4
+                    inner = inner_ink = 0
+                    for yy in range(cy0, cy1 + 1):
+                        for xx in range(cx0, cx1 + 1):
+                            inner += 1
+                            inner_ink += 1 if stroke[yy * w + xx] else 0
+                    hollow = inner > 0 and (inner_ink / inner) < 0.28
+                if not thin and not hollow:
                     continue
             for p in comp:
                 keep[p] = 1
-    # Dilate kept strokes 1px so anti-aliased edges survive the pale bleach.
+    # Keep large compact mid-gray disks (shaded ion spheres X/Y on 2021 P1 Chem Q22).
+    # Hatch is sparse stipple; spheres are filled round blobs that the stroke pass misses.
+    seen_disk = bytearray(w * h)
+    for y0 in range(h):
+        base = y0 * w
+        for x0 in range(w):
+            start = base + x0
+            if not cand[start] or seen_disk[start] or keep[start]:
+                continue
+            stack = [start]
+            seen_disk[start] = 1
+            comp = [start]
+            while stack:
+                cur = stack.pop()
+                cy, cx = divmod(cur, w)
+                for dy, dx in ((0, 1), (0, -1), (1, 0), (-1, 0)):
+                    ny, nx = cy + dy, cx + dx
+                    if ny < 0 or ny >= h or nx < 0 or nx >= w:
+                        continue
+                    nxt = ny * w + nx
+                    if cand[nxt] and not seen_disk[nxt]:
+                        seen_disk[nxt] = 1
+                        stack.append(nxt)
+                        comp.append(nxt)
+            if len(comp) < 90:
+                continue
+            # Page-sized pale fog / hatch fill is not a sphere.
+            if len(comp) > int(0.42 * w * h):
+                continue
+            xs = [p % w for p in comp]
+            ys = [p // w for p in comp]
+            span_x = max(xs) - min(xs) + 1
+            span_y = max(ys) - min(ys) + 1
+            fill = len(comp) / max(span_x * span_y, 1)
+            aspect = max(span_x, span_y) / max(min(span_x, span_y), 1)
+            if fill < 0.32 or aspect > 2.4 or span_x < 14 or span_y < 14:
+                continue
+            avg = 0
+            for p in comp:
+                pi = p * n
+                avg += min(mv[pi], mv[pi + 1], mv[pi + 2])
+            avg /= max(len(comp), 1)
+            # Printed spheres are mid-gray; hatch backgrounds sit near white (≥215).
+            if avg >= 215:
+                continue
+            for p in comp:
+                keep[p] = 1
+            # Pale sphere highlights sit inside the disk but above the hatch cut (mn≥235).
+            # Grow keep into those enclosed pixels so Q22 highlights are not bleached.
+            x0d, x1d = min(xs), max(xs)
+            y0d, y1d = min(ys), max(ys)
+            changed = True
+            while changed:
+                changed = False
+                for yy in range(y0d, y1d + 1):
+                    for xx in range(x0d, x1d + 1):
+                        idx = yy * w + xx
+                        if keep[idx]:
+                            continue
+                        pi = idx * n
+                        mn = min(mv[pi], mv[pi + 1], mv[pi + 2])
+                        mx = max(mv[pi], mv[pi + 1], mv[pi + 2])
+                        if mx - mn > 36 or mn >= 250:
+                            continue
+                        near = False
+                        for dy in (-1, 0, 1):
+                            for dx in (-1, 0, 1):
+                                ny, nx = yy + dy, xx + dx
+                                if 0 <= ny < h and 0 <= nx < w and keep[ny * w + nx]:
+                                    near = True
+                                    break
+                            if near:
+                                break
+                        if near:
+                            keep[idx] = 1
+                            changed = True
+    # Dilate kept strokes 2px so gray bond bodies / anti-aliased edges survive bleach.
     keep2 = bytearray(keep)
     for y in range(h):
         for x in range(w):
             if not keep[y * w + x]:
                 continue
-            for dy in (-1, 0, 1):
+            for dy in (-2, -1, 0, 1, 2):
                 yy = y + dy
                 if yy < 0 or yy >= h:
                     continue
-                for dx in (-1, 0, 1):
+                for dx in (-2, -1, 0, 1, 2):
                     xx = x + dx
                     if 0 <= xx < w:
                         keep2[yy * w + xx] = 1
@@ -1046,11 +1154,9 @@ def _lighten_crop_watermark(pix: fitz.Pixmap) -> None:
             if mx - mn > 36:
                 continue
             idx = row + x
-            # Pale pixels in the stroke halo are hatch kissing the bond, not ink.
-            if keep2[idx] and mx - mn <= 36 and mn >= 185:
-                mv[i] = 255
-                mv[i + 1] = 255
-                mv[i + 2] = 255
+            # Never bleach kept stroke/disk pixels — shaded ion spheres (2021 P1 Chem Q22)
+            # have near-white highlights that looked like hatch film and got washed away.
+            if keep2[idx]:
                 continue
             # Pale hatch / leftover mid-gray stipple — wipe when not on a kept stroke halo.
             if cand[idx] and not keep2[idx] and mn >= 140:
@@ -1065,6 +1171,7 @@ def _lighten_crop_watermark(pix: fitz.Pixmap) -> None:
                 mv[i + 1] = 255
                 mv[i + 2] = 255
     # Final pass: mid-gray hatch islands not near real ink (Q34 empty corner grids).
+    # Skip kept disks/strokes — shaded spheres are mid-gray fills, not hatch islands.
     near_ink = bytearray(w * h)
     for y in range(h):
         row = y * w
@@ -1781,13 +1888,25 @@ def tighten_option_figure_box(ink: Any, box: Box) -> Box | None:
     bands.append((start / rows, (prev + 1) / rows))
 
     core_y0, core_y1 = y0, y1
+    def _band_span_frac(a: float, b: float) -> float:
+        ra = max(0, min(rows - 1, int(round(a * rows))))
+        rb = max(ra + 1, min(rows, int(round(b * rows))))
+        region = ink[ra:rb, c0:c1]
+        if region.size == 0 or not region.any():
+            return 0.0
+        used = region.any(axis=0).nonzero()[0]
+        return float(used[-1] - used[0] + 1) / max(c1 - c0, 1)
+
     # Peel one or two thin top bands (stem leftovers) when a taller drawing remains.
+    # Only wide text scraps — compact labels such as MeS sit above the ring and must stay
+    # (2021 P1 Chem Q31 option C).
     for _ in range(2):
         if len(bands) < 2:
             break
         top_h = bands[0][1] - bands[0][0]
         rest_h = bands[-1][1] - bands[1][0]
-        if top_h <= _OPTION_STEM_LEAK_H and rest_h >= _OPTION_FIG_MIN_H:
+        top_wide = _band_span_frac(*bands[0]) >= 0.42
+        if top_h <= _OPTION_STEM_LEAK_H and rest_h >= _OPTION_FIG_MIN_H and top_wide:
             core_y0 = max(core_y0, bands[1][0] - 0.002)
             bands = bands[1:]
             continue
@@ -1816,6 +1935,83 @@ def tighten_option_figure_box(ink: Any, box: Box) -> Box | None:
     )
 
 
+def fit_option_figure_box(ink: Any, box: Box) -> Box | None:
+    """Keep one option drawing: drop leftover stem text and the next-row scrap.
+
+    2-column option grids (2021 P1 Chem Q31) sit close together, so a snap that
+    grows downward grabs MeS from the option below, and a tall box keeps the lead
+    line ("The correct option") above option B.
+    """
+    x0, y0, x1, y1 = (float(v) for v in box)
+    if x1 - x0 < _MIN_FIGURE_W or y1 - y0 < _MIN_FIGURE_H:
+        return None
+    rows, cols = ink.shape
+    if rows < 8 or cols < 8:
+        return box
+    r0 = max(0, min(rows - 1, int(round(y0 * rows))))
+    r1 = max(r0 + 1, min(rows, int(round(y1 * rows))))
+    c0 = max(0, min(cols - 1, int(round(x0 * cols))))
+    c1 = max(c0 + 1, min(cols, int(round(x1 * cols))))
+    thr = max(4, int((c1 - c0) * 0.025))
+    active = [y for y in range(r0, r1) if bool(ink[y, c0:c1].sum() >= thr)]
+    if not active:
+        return None
+    # Substituent labels (MeS / NO2) sit a little off the ring; keep them with the drawing.
+    gap_px = max(2, int(round(0.016 * rows)))
+    bands: list[tuple[int, int]] = []
+    start = prev = active[0]
+    for y in active[1:]:
+        if y - prev <= gap_px:
+            prev = y
+            continue
+        bands.append((start, prev))
+        start = prev = y
+    bands.append((start, prev))
+
+    def band_ink(a: int, b: int) -> int:
+        return int(ink[a : b + 1, c0:c1].sum())
+
+    def band_span(a: int, b: int) -> float:
+        region = ink[a : b + 1, c0:c1]
+        if region.size == 0 or not region.any():
+            return 0.0
+        used = region.any(axis=0).nonzero()[0]
+        return float(used[-1] - used[0] + 1) / max(c1 - c0, 1)
+
+    # Drop a wide lead-line scrap glued above the structure.
+    while len(bands) >= 2:
+        a, b = bands[0]
+        h = (b - a + 1) / rows
+        rest = (bands[-1][1] - bands[1][0] + 1) / rows
+        if h <= 0.030 and rest >= _OPTION_FIG_MIN_H and band_span(a, b) >= 0.42:
+            bands = bands[1:]
+            continue
+        break
+
+    groups: list[list[tuple[int, int]]] = [[bands[0]]]
+    for band in bands[1:]:
+        prev_end = groups[-1][-1][1]
+        if band[0] - prev_end <= gap_px + 1:
+            groups[-1].append(band)
+        else:
+            groups.append([band])
+    best = max(groups, key=lambda g: sum(band_ink(a, b) for a, b in g))
+    top = best[0][0]
+    bot = best[-1][1]
+    region = ink[top : bot + 1, c0:c1]
+    if region.size == 0 or not region.any():
+        return box
+    used_rows = region.any(axis=1).nonzero()[0]
+    used_cols = region.any(axis=0).nonzero()[0]
+    margin_x, margin_y = 0.008, 0.010
+    return (
+        max(0.0, (c0 + int(used_cols[0])) / cols - margin_x),
+        max(0.0, (top + int(used_rows[0])) / rows - margin_y),
+        min(1.0, (c0 + int(used_cols[-1]) + 1) / cols + margin_x),
+        min(1.0, (top + int(used_rows[-1]) + 1) / rows + margin_y),
+    )
+
+
 def _page_ink_and_labels(path: Path, page: int) -> tuple[Any, list[Box]]:
     import numpy as np
 
@@ -1834,6 +2030,56 @@ def _page_ink_and_labels(path: Path, page: int) -> tuple[Any, list[Box]]:
     return gray < _INK_LEVEL, labels
 
 
+def _page_option_letters(path: Path, page: int) -> list[tuple[str, Box]]:
+    """Printed (A)–(H) letter boxes on a PDF page, used to keep 2-column option crops apart."""
+    out: list[tuple[str, Box]] = []
+    if path.suffix != ".pdf":
+        return out
+    with fitz.open(str(path)) as doc:
+        if not 1 <= page <= doc.page_count:
+            return out
+        pdf_page = doc[page - 1]
+        w, h = pdf_page.rect.width or 1.0, pdf_page.rect.height or 1.0
+        for word in pdf_page.get_text("words") or []:
+            token = str(word[4] or "").strip()
+            m = re.fullmatch(r"\(([A-Ha-h])\)", token)
+            if not m:
+                continue
+            out.append((m.group(1).upper(), (word[0] / w, word[1] / h, word[2] / w, word[3] / h)))
+    return out
+
+
+def clamp_option_figure_to_letters(box: Box, letters: list[tuple[str, Box]], place: str) -> Box:
+    """Stop a 2-column option crop at the next-row letter so neighbour scraps stay out."""
+    if not letters or not re.fullmatch(r"[A-H]", str(place or "")):
+        return box
+    x0, y0, x1, y1 = (float(v) for v in box)
+    mine = [lab for let, lab in letters if let == place]
+    if not mine:
+        return box
+    cx, cy = (x0 + x1) / 2, (y0 + y1) / 2
+    letter = min(mine, key=lambda lab: abs((lab[0] + lab[2]) / 2 - cx) + abs((lab[1] + lab[3]) / 2 - cy))
+    lx = (letter[0] + letter[2]) / 2
+    ly = (letter[1] + letter[3]) / 2
+    same_col = [
+        lab
+        for let, lab in letters
+        if abs(((lab[0] + lab[2]) / 2) - lx) <= 0.08
+    ]
+    below = [lab for lab in same_col if (lab[1] + lab[3]) / 2 > ly + 0.03]
+    above = [lab for lab in same_col if (lab[1] + lab[3]) / 2 < ly - 0.03]
+    if below:
+        nxt = min(below, key=lambda lab: lab[1])
+        y1 = min(y1, float(nxt[1]) - 0.024)
+    if above:
+        prv = max(above, key=lambda lab: lab[3])
+        # Keep this option's top substituent (MeS sits above the letter).
+        y0 = max(y0, float(prv[3]) + 0.046)
+    if y1 - y0 < _MIN_FIGURE_H or x1 - x0 < _MIN_FIGURE_W:
+        return box
+    return (x0, y0, x1, y1)
+
+
 def crop_suggested_figures(paper_id: str, pages: list[int], figures: list[Any]) -> dict[str, Any]:
     """Cut Gemini's figure boxes out of the original page (pixels only), grouped by place.
     Boxes off the page, too small, too big, blank, or for an unknown place are skipped."""
@@ -1845,6 +2091,7 @@ def crop_suggested_figures(paper_id: str, pages: list[int], figures: list[Any]) 
         page_count = doc.page_count
     allowed = [p for p in pages if 1 <= p <= page_count] or ([1] if path.suffix != ".pdf" else [])
     ink_cache: dict[int, tuple[Any, list[Box]]] = {}
+    letter_cache: dict[int, list[tuple[str, Box]]] = {}
     options: dict[int, list[str]] = {}
     for fig in figures[:_MAX_FIGURE_BOXES]:
         data = fig.model_dump() if hasattr(fig, "model_dump") else dict(fig or {})
@@ -1861,6 +2108,7 @@ def crop_suggested_figures(paper_id: str, pages: list[int], figures: list[Any]) 
             continue
         if page not in ink_cache:
             ink_cache[page] = _page_ink_and_labels(path, page)
+            letter_cache[page] = _page_option_letters(path, page)
         ink, labels = ink_cache[page]
         # Stem/passage: tighten Gemini's box first so a loose snap cannot merge the ask
         # line + diagram + option scraps into one crop (2021 P1 Phys Q12).
@@ -1892,6 +2140,10 @@ def crop_suggested_figures(paper_id: str, pages: list[int], figures: list[Any]) 
                     snapped[2],
                     snapped[3],
                 )
+            fitted = fit_option_figure_box(ink, snapped)
+            if fitted is not None:
+                snapped = fitted
+            snapped = clamp_option_figure_to_letters(snapped, letter_cache.get(page) or [], place)
         else:
             snapped = snap_box_to_ink(ink, box, labels, place=place)
         if snapped is None:

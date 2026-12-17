@@ -5,6 +5,8 @@
  */
 
 import { applyStoredOcrCardFixes, healUploadQuestionCard } from './uploadQualityGuards.js'
+import { repairInstituteCardOptions } from './instituteSolutionsMatch.js'
+import { officialPyqCardIsMachineEdited } from './officialPyqPendingStore.js'
 import { extractMathpixImageUrls, hasOriginalPageCrop } from './mathpixMedia.js'
 import { officialPyqCardAllowsPassage, peelOfficialPyqCardForDisplay } from './passage.js'
 import { restoreMissingFiguresFromSource } from './extendTruncatedStem.js'
@@ -57,6 +59,10 @@ export function officialPyqCardAsShown(q, rawSourceText = '') {
       // next question's LaTeX scheme over it via restoreReactionSchemeBodyFromSource.
       if (sourceText.length >= 40 && !stemHasCrop) {
         healed = applyStoredOcrCardFixes(healed, sourceText)
+      }
+      if (officialPyqCardIsMachineEdited(q)) {
+        const unglued = repairInstituteCardOptions(healed?.options)
+        if (unglued) healed = { ...healed, options: unglued }
       }
     } else {
       healed = peelOfficialPyqCardForDisplay(healUploadQuestionCard(q, sourceText), sourceText)

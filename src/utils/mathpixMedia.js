@@ -59,7 +59,40 @@ export function trimOptionLetterFromOriginalCropMarkup(text) {
 
 /** A picture cut from the original page (Compare / Fix it now / admin crop) sits in this text. */
 export function hasOriginalPageCrop(text) {
-  return /\\includegraphics(?:\[[^\]]*\])?\{\/api\/official-pyq\/original\/crops\/[^}]+\}/.test(String(text ?? ''))
+  const s = String(text ?? '')
+  return (
+    /\\includegraphics(?:\[[^\]]*\])?\{\/api\/official-pyq\/original\/crops\/[^}]+\}/.test(s) ||
+    /!\[[^\]]*\]\(\/api\/official-pyq\/original\/crops\/[^)]+\)/.test(s)
+  )
+}
+
+const ORIGINAL_PAGE_CROP_MARK_RE =
+  /\\includegraphics(?:\[[^\]]*\])?\{\/api\/official-pyq\/original\/crops\/[^}]+\}|!\[[^\]]*\]\(\/api\/official-pyq\/original\/crops\/[^)]+\)/g
+const MATHPIX_FIGURE_MARK_RE =
+  /!\[[^\]]*\]\(https?:\/\/cdn\.mathpix\.com[^)]+\)|\\includegraphics(?:\[[^\]]*\])?\{https?:\/\/cdn\.mathpix\.com[^}]+\}/gi
+
+/**
+ * Keep a page crop already on the card when a later booklet rebuild only has the scan picture.
+ * Does not invent a crop that was never saved.
+ * @param {unknown} nextText
+ * @param {unknown} prevText
+ */
+export function keepOriginalPageFigures(nextText, prevText) {
+  const next = String(nextText ?? '')
+  const prevMarks = String(prevText ?? '').match(ORIGINAL_PAGE_CROP_MARK_RE) || []
+  if (!prevMarks.length) return next
+  const nextMarks = next.match(ORIGINAL_PAGE_CROP_MARK_RE) || []
+  if (nextMarks.length >= prevMarks.length && prevMarks.every((mark) => next.includes(mark))) return next
+  const scanMarks = next.match(MATHPIX_FIGURE_MARK_RE) || []
+  if (scanMarks.length && scanMarks.length === prevMarks.length) {
+    let i = 0
+    return next.replace(MATHPIX_FIGURE_MARK_RE, () => prevMarks[i++] || '')
+  }
+  let out = next
+  for (const mark of prevMarks) {
+    if (!out.includes(mark)) out = `${out.trim()}\n${mark}`.trim()
+  }
+  return out
 }
 
 function mathStateBefore(str, offset) {

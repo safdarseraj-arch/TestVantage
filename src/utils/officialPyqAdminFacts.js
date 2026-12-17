@@ -16,6 +16,7 @@ import { stripHindiOcr } from './stripHindiOcr.js'
 import { labelNumberedQuestions } from './numberedQuestionMarkers.js'
 import { inferSubjectFromPaperBlob } from './parsePaperSectionMap.js'
 import { isOfficialPyqPlaceholder, makeOfficialPyqPlaceholder } from './officialPyqMissingSlots.js'
+import { keepOriginalPageFigures } from './mathpixMedia.js'
 
 /** Subject from stem when OCR tags are missing / facts-stamped (single-hit ok). */
 function contentSubjectGuess(text) {
@@ -325,7 +326,9 @@ function questionsPerSubject(admin) {
 export function numberingPrintedInOcr(ocr, perSubject) {
   const src = labelNumberedQuestions(stripHindiOcr(ocr))
   if (!(perSubject > 0) || !src) return ''
-  const nums = allMatches(ANY_Q_MARKER_RE, src).map(({ index, end }) => Number(src.slice(index, end).match(/(\d{1,3})\s*\]?$/)?.[1]))
+  const nums = allMatches(ANY_Q_MARKER_RE, src).map(({ index, end }) =>
+    Number((src.slice(index, end).match(/\d{1,3}/g) || []).pop()),
+  )
   const seen = nums.filter((n) => n > 0)
   if (seen.length < perSubject) return ''
   if (Math.max(...seen) > perSubject + 2) return 'continuous'
@@ -421,14 +424,50 @@ const PASSAGE_HEADER_RE =
   /\\section\*?\{\s*(?:Question\s+Stem|Paragraph|Passage|Comprehension)[^}]*\}|(?:^|\n)[ \t]*(?:Question\s+Stem(?:\s+for\s+Question\s+Nos?\.?\s*\d{1,3}\s*(?:and|&|to|-|–|,)\s*\d{1,3})?|PARAGRAPH\b[^\n]{0,30}|Paragraph[ \t]*[A-Z0-9'"“”‘’]{0,6}|Passage[ \t]*[A-Z0-9'"“”‘’]{0,6}|Comprehension[ \t]*[A-Z0-9'"“”‘’]{0,6})[ \t]*(?=\n|$)/g
 
 const ANY_Q_MARKER_RE =
-  /\\item\s*\[\s*Q\.?\s*\]\s*\d{1,3}(?!\d)|\\item\s*\[\s*Q\.?\s*\d{1,3}\s*\]|\\item\s*\[\s*\d{1,3}\s*\.?]\s*(?=[A-Za-z$\\*])|(?<![A-Za-z\\])\*?Q\s*\.\s*\d{1,3}(?!\d)/g
+  /\\item\s*\[\s*Q\.?\s*\]\s*\d{1,3}(?!\d)|\\item\s*\[\s*Q\.?\s*\d{1,3}\s*\]|\\item\s*\[\s*\d{1,3}\s*\.?]\s*(?=[A-Za-z$\\*])|\\item\s*\[\s*\]\s*\*?\s*(?:Q\s*\.?\s*)?\d{1,3}(?!\d)(?!\s*[-–])|(?<![A-Za-z\\])\*?Q\s*\.\s*\d{1,3}(?!\d)|(?:^|\n)[ \t]*\*?\d{1,3}\.(?!\d)[ \t]+(?=[A-Za-z$\\])/gm
+
+const SUBJECT_SPAN_RE = /\\section\*?\{[^}\n]*\b(PHYSICS|CHEMISTRY|MATHEMATICS|MATHS?)\b[^}\n]*\}/gi
 
 /** @param {number} n */
 function questionMarkerRe(n) {
   return new RegExp(
-    String.raw`\\item\s*\[\s*Q\.?\s*\]\s*${n}(?!\d)|\\item\s*\[\s*Q\.?\s*${n}\s*\]|\\item\s*\[\s*${n}\s*\.?]\s*(?=[A-Za-z$\\*])|(?<![A-Za-z\\])\*?Q\s*\.\s*${n}(?!\d)`,
-    'g',
+    String.raw`\\item\s*\[\s*Q\.?\s*\]\s*${n}(?!\d)|\\item\s*\[\s*Q\.?\s*${n}\s*\]|\\item\s*\[\s*${n}\s*\.?]\s*(?=[A-Za-z$\\*])|\\item\s*\[\s*\]\s*\*?\s*(?:Q\s*\.?\s*)?${n}(?!\d)(?!\s*[-–])|(?<![A-Za-z\\])\*?Q\s*\.\s*${n}(?!\d)|(?:^|\n)[ \t]*\*?${n}\.(?!\d)[ \t]+(?=[A-Za-z$\\])`,
+    'gm',
   )
+}
+
+function subjectNameFromHead(raw) {
+  const s = String(raw ?? '').toLowerCase()
+  return s.startsWith('math') ? 'mathematics' : s
+}
+
+/** OCR range of one subject's questions, from its PART/subject heading to the next. */
+function subjectSpanFor(src, subject) {
+  const want = String(subject ?? '').toLowerCase()
+  if (!want) return null
+  const heads = [...String(src ?? '').matchAll(SUBJECT_SPAN_RE)].map((m) => ({
+    subject: subjectNameFromHead(m[1]),
+    index: m.index ?? 0,
+  }))
+  const at = heads.findIndex((h) => h.subject === want)
+  if (at < 0) return null
+  return { start: heads[at].index, end: heads[at + 1]?.index ?? src.length }
+}
+
+function looksLikeQuestionMarker(src, end) {
+  const after = String(src ?? '').slice(end, end + 80)
+  if (/^\s*[-–]/.test(after)) return false
+  if (/^\s*(?:Sol(?:ution)?\.?|Ans\.?)\b/i.test(after)) return false
+  const line = after.split('\n')[0].trim()
+  if (/^-?\d+(?:\.\d+)?$/.test(line)) return false
+  return true
+}
+
+function questionMarkersIn(src, n, from = 0, to = src.length) {
+  const region = src.slice(from, to)
+  return allMatches(questionMarkerRe(n), region)
+    .map((m) => ({ index: from + m.index, end: from + m.end }))
+    .filter((m) => looksLikeQuestionMarker(src, m.end))
 }
 
 /** @param {RegExp} re @param {string} src */
@@ -478,22 +517,29 @@ export function cutAdminPassagesFromOcr(ocr, slots) {
   const out = new Map()
   if (src.length < 80 || !Array.isArray(slots)) return out
   const headers = allMatches(PASSAGE_HEADER_RE, src)
-  const anyMarkers = allMatches(ANY_Q_MARKER_RE, src)
-  /** @type {Map<number, Array<{ index: number, end: number }>>} */
+  const anyMarkers = allMatches(ANY_Q_MARKER_RE, src).filter((m) => looksLikeQuestionMarker(src, m.end))
+  /** @type {Map<string, Array<{ index: number, end: number }>>} */
   const markerCache = new Map()
-  const markersFor = (n) => {
-    if (!markerCache.has(n)) markerCache.set(n, allMatches(questionMarkerRe(n), src))
-    return markerCache.get(n) || []
-  }
   const local = subjectLocalNumbers(slots)
-  /** Paper slot -> its marker: the confirmed number first, else the number inside its subject. */
   const markerAt = (i) => {
-    for (const nums of [slots.map((s) => s.printed), local]) {
-      const n = nums[i]
-      const sameNumber = nums.filter((x) => x === n).length
-      const occurrence = nums.slice(0, i).filter((x) => x === n).length
-      const markers = markersFor(n)
+    const slot = slots[i]
+    const span = subjectSpanFor(src, slot?.subject)
+    const nums = span ? [local[i], slot?.printed] : [slot?.printed, local[i]]
+    for (const n of nums) {
+      if (!(n > 0)) continue
+      const cacheKey = `${slot?.subject || ''}:${n}`
+      if (!markerCache.has(cacheKey)) {
+        const from = span ? span.start : 0
+        const to = span ? span.end : src.length
+        markerCache.set(cacheKey, questionMarkersIn(src, n, from, to))
+      }
+      const markers = markerCache.get(cacheKey) || []
+      if (!markers.length) continue
+      if (span) return markers[0].index
+      const sameNumber = (span ? local : slots.map((s) => s.printed)).filter((x) => x === n).length
+      const occurrence = (span ? local : slots.map((s) => s.printed)).slice(0, i).filter((x) => x === n).length
       if (markers.length === sameNumber) return markers[occurrence].index
+      if (markers[occurrence]) return markers[occurrence].index
     }
     return -1
   }
@@ -502,8 +548,10 @@ export function cutAdminPassagesFromOcr(ocr, slots) {
     if (!key || out.has(key)) return
     const at = markerAt(i)
     if (at < 0) return
-    const prevQuestion = anyMarkers.filter((m) => m.index < at).pop()
-    const floor = prevQuestion ? prevQuestion.end : 0
+    const span = subjectSpanFor(src, slot?.subject)
+    const floor0 = span ? span.start : 0
+    const prevQuestion = anyMarkers.filter((m) => m.index >= floor0 && m.index < at).pop()
+    const floor = prevQuestion ? prevQuestion.end : floor0
     const header = headers.filter((h) => h.index >= floor && h.index < at).shift()
     if (!header) return
     const body = cleanPassageBody(src.slice(header.end, at))
@@ -878,6 +926,22 @@ function swapStrongContentIntoSubjectBlocks(ordered, slots, locked) {
  * @param {any} admin
  * @param {unknown} ocr
  */
+function passageWordsStillMatch(have, want) {
+  const words = (text) =>
+    String(text ?? '')
+      .toLowerCase()
+      .replace(/!\[[^\]]*\]\([^)]*\)|\\includegraphics(?:\[[^\]]*\])?\{[^}]*\}|https?:\/\/\S+|\/api\/\S+/gi, ' ')
+      .replace(/[^a-z0-9]+/g, ' ')
+      .trim()
+      .split(/\s+/)
+      .filter((w) => w.length > 3)
+  const left = new Set(words(have))
+  const right = [...new Set(words(want))]
+  if (!left.size || !right.length) return false
+  const hit = right.filter((w) => left.has(w)).length
+  return hit / Math.min(left.size, right.length) >= 0.55
+}
+
 export function enforceAdminFactsOnQuestions(questions, admin, ocr) {
   const list = Array.isArray(questions) ? questions : []
   if (!admin?.confirmedAt) return list
@@ -917,9 +981,11 @@ export function enforceAdminFactsOnQuestions(questions, admin, ocr) {
     const id = `admin-${slot.passage.replace(/[^a-z0-9]+/gi, '-')}`
     const cut = passages.get(slot.passage)
     if (cut) {
+      const prevPass = String(q.passageText ?? '')
+      const samePassage = passageWordsStillMatch(prevPass, cut)
       return {
         ...next,
-        passageText: cut,
+        passageText: samePassage ? keepOriginalPageFigures(cut, prevPass) : cut,
         passageSource: 'admin_facts',
         passageId: id,
         passageGroup: id,

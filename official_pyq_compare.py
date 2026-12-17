@@ -1273,6 +1273,7 @@ def crops_for_mathpix_links(paper_id: str, urls: list[str], institute: bool = Fa
     keyed: dict[str, str] = {}
     skipped: list[str] = []
     seen_ids: set[str] = set()
+    letter_cache: dict[int, list[tuple[str, Box]]] = {}
     with fitz.open(str(path)) as doc:
         for url in list(dict.fromkeys(str(u or "") for u in urls))[:_MAX_MATHPIX_URLS]:
             box = _mathpix_box(url)
@@ -1297,6 +1298,19 @@ def crops_for_mathpix_links(paper_id: str, urls: list[str], institute: bool = Fa
                 (clip.x1 - rect.x0) / rect.width,
                 (clip.y1 - rect.y0) / rect.height,
             )
+            # Option-sized Mathpix cuts often keep the printed (A). The card already shows A.
+            if not institute and (box[3] - box[1]) <= _OPTION_LETTER_CROP_MAX_H:
+                if page not in letter_cache:
+                    letter_cache[page] = _page_option_letters(path, page)
+                peeled = peel_option_letter_from_figure_box(box, letter_cache[page], "")
+                if peeled[0] > box[0] + 0.001:
+                    box = peeled
+                    clip = fitz.Rect(
+                        rect.x0 + box[0] * rect.width,
+                        rect.y0 + box[1] * rect.height,
+                        rect.x0 + box[2] * rect.width,
+                        rect.y0 + box[3] * rect.height,
+                    ) & rect
             crop_id = f"{paper_id}-institute" if institute else paper_id
             out[url] = _save_crop(crop_id, page, pdf_page, clip, _CROP_DPI / 72.0, box)["url"]
             keyed[str(_mathpix_key(url))] = out[url]
@@ -2080,10 +2094,53 @@ def clamp_option_figure_to_letters(box: Box, letters: list[tuple[str, Box]], pla
     return (x0, y0, x1, y1)
 
 
+# Gap after the printed (A) so the letter is gone but O2N / MeS on the left stay.
+_OPTION_LETTER_PEEL_PAD = 0.005
+_OPTION_LETTER_CROP_MAX_H = 0.18
+
+
+def peel_option_letter_from_figure_box(
+    box: Box, letters: list[tuple[str, Box]], place: str = ""
+) -> Box:
+    """Cut the printed (A)–(H) off the left of an option drawing.
+
+    The card already shows A./B./C./D., so the crop must start at the structure
+    (2021 P1 Chem Q31).
+    """
+    if not letters:
+        return box
+    x0, y0, x1, y1 = (float(v) for v in box)
+    want = str(place or "")
+    hits: list[Box] = []
+    for let, lab in letters:
+        if want and re.fullmatch(r"[A-H]", want) and let != want:
+            continue
+        lx0, ly0, lx1, ly1 = (float(v) for v in lab)
+        if ly1 <= y0 or ly0 >= y1:
+            continue
+        cx = (lx0 + lx1) / 2.0
+        if cx < x0 - 0.012 or cx > x0 + 0.40 * max(x1 - x0, 1e-6):
+            continue
+        if lx1 <= x0 + 0.001:
+            continue
+        hits.append((lx0, ly0, lx1, ly1))
+    if not hits and want and re.fullmatch(r"[A-H]", want):
+        return peel_option_letter_from_figure_box(box, letters, "")
+    if not hits:
+        return box
+    letter_right = max(lab[2] for lab in hits)
+    new_x0 = letter_right + _OPTION_LETTER_PEEL_PAD
+    if new_x0 <= x0 + 0.002 or x1 - new_x0 < _MIN_FIGURE_W:
+        return box
+    return (new_x0, y0, x1, y1)
+
+
 def crop_suggested_figures(paper_id: str, pages: list[int], figures: list[Any]) -> dict[str, Any]:
     """Cut Gemini's figure boxes out of the original page (pixels only), grouped by place.
     Boxes off the page, too small, too big, blank, or for an unknown place are skipped."""
     path = _original_file(paper_id)
+    # Washed view pages are pictures; printed (A)–(D) live on the raw text layer.
+    letter_path = _raw_original_file(paper_id) or path
     out: dict[str, Any] = {"text": [], "passage": [], "options": []}
     if path is None:
         return out
@@ -2108,7 +2165,7 @@ def crop_suggested_figures(paper_id: str, pages: list[int], figures: list[Any]) 
             continue
         if page not in ink_cache:
             ink_cache[page] = _page_ink_and_labels(path, page)
-            letter_cache[page] = _page_option_letters(path, page)
+            letter_cache[page] = _page_option_letters(letter_path or path, page)
         ink, labels = ink_cache[page]
         # Stem/passage: tighten Gemini's box first so a loose snap cannot merge the ask
         # line + diagram + option scraps into one crop (2021 P1 Phys Q12).
@@ -2144,6 +2201,26 @@ def crop_suggested_figures(paper_id: str, pages: list[int], figures: list[Any]) 
             if fitted is not None:
                 snapped = fitted
             snapped = clamp_option_figure_to_letters(snapped, letter_cache.get(page) or [], place)
+            # Ink trim / snap can put the printed (A) back inside the box. Peel last.
+            peeled = peel_option_letter_from_figure_box(
+                snapped, letter_cache.get(page) or [], place
+            )
+            if peeled[0] > snapped[0] + 0.001:
+                fitted_letter = fit_option_figure_box(ink, peeled)
+                if fitted_letter is not None:
+                    snapped = (
+                        max(float(fitted_letter[0]), float(peeled[0])),
+                        float(fitted_letter[1]),
+                        float(fitted_letter[2]),
+                        float(fitted_letter[3]),
+                    )
+                else:
+                    snapped = peeled
+                snapped = clamp_option_figure_to_letters(
+                    snapped, letter_cache.get(page) or [], place
+                )
+            else:
+                snapped = peeled
         else:
             snapped = snap_box_to_ink(ink, box, labels, place=place)
         if snapped is None:

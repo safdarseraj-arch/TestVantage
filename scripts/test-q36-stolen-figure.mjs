@@ -68,3 +68,25 @@ for (const form of [`![](${URL15})`, `\\includegraphics{${URL15}}`]) {
   assert.ok(out.solution.includes('9.8'), 'Sol. text must survive')
 }
 console.log('PASS q36 stolen figure dropped')
+
+const KEEP =
+  'https://cdn.mathpix.com/cropped/c7fbb1eb-f08a-46e8-8a23-25846e3ae99b-10.jpg?height=317&width=370&top_left_y=869&top_left_x=1279'
+const keepSource = String.raw`Q. 11 The value of C is ____.
+Sol. 100.00
+Impedance of circuit Z = 40 ohm
+![](${KEEP})
+Q. 12 The value of phi is ____.
+Sol. 60.00
+`.replace('${KEEP}', KEEP)
+const kept = healCardSolutionFigures(
+  {
+    printedNumber: 11,
+    questionNumber: 11,
+    text: 'The value of C is ____.',
+    solution: `Impedance of circuit Z = 40 ohm\n\\includegraphics{${KEEP}}`,
+  },
+  keepSource,
+  null,
+)
+assert.match(String(kept.solution), /c7fbb1eb/, 'booklet solution diagram just before the next question stays')
+console.log('PASS booklet solution figure before next question stays')

@@ -11,7 +11,7 @@ const SUBJECT_RE =
   /^(?:PART\s*[-\u2013\u2014]?\s*(?:IV|I{1,3}|[A-D1-4])\s*[:.\-\u2013\u2014]?\s*)?(PHYSICS|CHEMISTRY|MATHEMATICS|MATHS?|BIOLOGY)\s*(?:[:\-\u2013\u2014(|][^\n]{0,24})?$/i
 /** Section instructions and paragraph headings sit between one solution and the next question. */
 const SKIP_HEAD_RE =
-  /^(?:SECTION\b|Section\s*[-\u2013\u2014:^]?\s*(?:[IVX]+|[A-D1-4])\b|PARAGRAPH\b|Paragraph\s+(?:for|\d|[IVX]+\b)|PASSAGE\b|Passage\s+(?:for|\d|[IVX]+\b)|COMPREHENSION\b|.*\bMaximum\s+Marks\b)/i
+  /^(?:SECTION\b|Section\s*[-\u2013\u2014:^]?\s*(?:[IVX]+|[A-D1-4])\b|PARAGRAPH\b|Paragraph\s+(?:for|\d|[IVX]+\b)|PASSAGE\b|Passage\s+(?:for|\d|[IVX]+\b)|COMPREHENSION\b|Question\s+Stem\b|.*\bMaximum\s+Marks\b)/i
 /** Marking-scheme / next-section chrome that Mathpix sometimes leaves after Sol. */
 const SOLUTION_TAIL_CHROME_RE =
   /(?:^|\n)\s*(?:\\(?:sub)*section\*?\{)?\s*SECTION[\s^]*\d|\\(?:sub)*section\*?\{[^}\n]*SECTION[\s^]*\d|\\(?:sub)*section\*?\{(?:PHYSICS|CHEMISTRY|MATHEMATICS|MATHS?|BIOLOGY)\}|(?:^|\n)\s*(?:\\(?:sub)*section\*?\{\s*)?PART\s*[-–—]?\s*[A-D]\b|(?:^|\n)\s*\([A-D]\)(?:\s*,\s*\([A-D]\))*(?:\s+and\s+\([A-D]\))?\.?\s*(?:ONE OR MORE|ONLY three options|ONLY ONE)|(?:^|\n)\s*ONE OR MORE THAN ONE of these four|(?:^|\n)\s*ONLY ONE of these four|(?:^|\n)\s*Answer to each question will be evaluated|(?:^|\n)\s*For each question,\s*choose the option|(?:^|\n)\s*\\item\[-\]\s*(?:This section|Answer to each|For each question)|(?:^|\n)\s*(?:Full Marks|Maximum\s+Marks)\s*:|(?:^|\n)\s*[^\n]{0,40}marking scheme/i
@@ -386,9 +386,13 @@ function readBlock(lines) {
         const asAns = normalizeInstituteAnswer(after)
         if (asAns && /^(?:[A-H](?:, [A-H])*|-?\d+(?:\.\d+)?)$/.test(asAns)) {
           answer = asAns
-          const leftover = after.replace(/^\(?\s*[A-Da-d1-4](?:\s*,\s*[A-Da-d])*\s*\)?\s*/, '').trim()
+          // Numerical keys like "Sol. 3.57" / "Sol. 10.00" / "Sol. 1.875" must keep the
+          // leading digit. The old letter strip treated 1–4 as option marks and left ".57".
+          const leftover = /^-?\d/.test(asAns)
+            ? after.replace(/^\s*-?\d+(?:\.\d+)?\s*/, '').trim()
+            : after.replace(/^\(?\s*[A-Da-d1-4](?:\s*,\s*[A-Da-d])*\s*\)?\s*/, '').trim()
           if (leftover && leftover !== after) rest.push(leftover)
-          else if (leftover && !/^[A-Da-d1-4,\s()]+$/.test(after.trim())) rest.push(leftover)
+          else if (leftover && !/^[A-Da-d1-4,\s()]+$/.test(after.trim()) && !/^-?\d/.test(asAns)) rest.push(leftover)
           continue
         }
       }
@@ -597,8 +601,9 @@ export function cleanInstituteSolutionBody(text) {
   // Keep real pictures; only drop empty placeholders.
   s = s.replace(/!\[\]\(\s*\)/g, '')
   // `$\\end{itemize}$` / `$\\item[…]$` — drop the whole dollar wrap so we do not leave `$$`.
-  s = s.replace(/\$\s*\\item\s*\[[^\]]*\]\s*\$/g, '')
-  s = s.replace(/\$\s*\\(?:begin|end)\{(?:itemize|enumerate)\}\s*\$/g, '')
+  // Same-line only: a closing `$` of the previous formula must not eat the next `\item[(D)] $…`.
+  s = s.replace(/\$[ \t]*\\item\s*\[[^\]]*\][ \t]*\$/g, '')
+  s = s.replace(/\$[ \t]*\\(?:begin|end)\{(?:itemize|enumerate)\}[ \t]*\$/g, '')
   // Keep Match-list labels in Sol. (`\\item[(p)] → 3` / `\\item[(P)]`). Stripping the
   // whole marker left a bare `→ 3, (q) → 1…` (2023 P1 Q33) that Compare this solution
   // then marked as differs.
@@ -678,6 +683,13 @@ export function healInstituteSolutionMath(text) {
     /(\\end\{aligned\}\$\$)(?!\$)(\\(?:mathrm|mathbf|mathbb|frac|sum|prod|int)\{)/g,
     (_, end, cmd) => `${end}\n$$${cmd}`,
   )
+  // Closed aligned then a bare command with its own closer (2021 P2 Chem Q5 / Math Q3).
+  s = s.replace(
+    /(\\end\{aligned\}\$\$)(?!\$)\s*(\\(?:left|lim|mathrm|mathbf|frac|int)\b[^$\n]{0,240}?\$\$)/g,
+    (_, end, cmd) => `${end}\n$$${cmd}`,
+  )
+  // Keep a following inline formula off the aligned closer (2021 P2 Math Q2).
+  s = s.replace(/(\\end\{aligned\}\$\$)\s*(\$(?!\$))/g, (_, end, open) => `${end}\n${open}`)
   // Empty leftover `$$\n$$` before aligned — only when the first $$ sits after
   // whitespace/start (a hole). Never eat a real closer (`\mathrm{O}$$\n$$\begin`
   // or `\end{aligned}$$\n$$\begin`) — that left bare `\begin{aligned}` (2022 P1
@@ -751,6 +763,11 @@ export function healInstituteSolutionMath(text) {
   // `$$y_1=…$\n$$\\begin` / `$$…=14$` — display opened then closed with a single `$` (S2 Q3/Q51).
   s = s.replace(/\$\$([^$\n]{1,240}?)\$\s*(?=\$\$)/g, (_, inner) => `$$${inner}$$\n`)
   s = s.replace(/\$\$([^$\n]{1,240}?)\$\s*$/gm, (_, inner) => `$$${inner}$$`)
+  // Long last display closed with one `$` (2021 P2 Phys Q5). The 240-char cap above missed it.
+  s = s.replace(/\$\$([^$\n]+)\$\s*$/gm, (_, inner) => `$$${inner}$$`)
+  s = s.replace(/\}\${3,}\s*$/g, '}$$')
+  // Inner `$` after `$$=` leaves `\frac` outside the display (2021 P2 Chem Q9).
+  s = s.replace(/\$\$=\$\\/g, '$$=\\')
   // `Proteins $$\xrightarrow{…}$ Peptides` — display opened then closed with one `$` (S1 Q66).
   s = s.replace(/\$\$(\\xrightarrow\{[^}]*\}[^$\n]{0,80}?)\$(?!\$)/g, (_, inner) => `$$${inner}$$`)
   // `$$\left\{\begin{array}…\end{array}\right.$\\mathrm` — piecewise display closed with
@@ -770,6 +787,32 @@ export function healInstituteSolutionMath(text) {
   ) {
     s = `${s.trimEnd()}$$`
   }
+  // After smash splits, put a prose line's broken display back as inline math
+  // (2021 P2 Chem Q9 "Moles of Sn $$\\n$$=\\frac"). Do not touch `}$$\n$$=`.
+  s = s.replace(/([A-Za-z0-9)])[ \t]*\$\$[ \t]*\n[ \t]*\$\$=\$?/g, (_, lead) => `${lead} $=$`)
+  s = s.replace(/^(?!\$\$)([^\n]*?[A-Za-z0-9)])\s*\$=\$*(\\frac[^\n]*?)\$+$/gm, (_, prose, frac) => `${prose} $${frac}$`)
+  // `$\Rightarrow \mathrm{p}<0$, false$` closed the math before the comma (2021 P2 Math Q2).
+  // The last `$` must end the clause. A following `$\\lambda…` is the next formula, not a closer
+  // (2021 P2 Math Q5: `$\\Rightarrow \\quad \\lambda= \\pm 1$, as $\\lambda>0, \\lambda=1$`).
+  s = s.replace(
+    /\$(\\Rightarrow[^$\n]{0,160})\$(\s*,\s*[^$\n\\]{1,60})\$(?=\s|$|[.,;:!?])/g,
+    (_, body, tail) => `$${body}${tail}$`,
+  )
+  // wrap / hole-heal left the printed "as $\lambda>0, \lambda=1$" split across dollars (2021 P2 Math Q5).
+  s = s.replace(
+    /as\s*\$*\s*\$*\\lambda\s*>\s*0\s*\$*\s*,\s*\\lambda\s*=\s*1\s*\$*/g,
+    'as $\\lambda>0, \\lambda=1$',
+  )
+  // Parser smash of the printed line: closer after `\pm 1` was eaten, next formula left open.
+  s = s.replace(
+    /\$(\\Rightarrow\s*\\quad\s*\\lambda\s*=\s*\\pm\s*1),\s*as\s*\$(\\lambda>0,\s*\\lambda=1)\$/g,
+    (_, lead, rest) => `$${lead}$, as $${rest}$`,
+  )
+  // `$…=9 / 2` lost its closer and the next `\item[(D)]` was glued on (2021 P2 Math Q5).
+  s = s.replace(
+    /(\$\\Delta\s*\\mathrm\{ABC\}=9\s*\/\s*2)(\\overrightarrow[\s\S]*?\$)/g,
+    (_, head, tail) => `${head}$\n(D) $${tail}`,
+  )
   return s
 }
 
@@ -1061,6 +1104,18 @@ export function readInstituteSolutions(raw, opts = {}) {
       return
     }
     const n = starts[i]
+    if (n && cur && n === last && !cur.marked) {
+      const rest = String(l.probe || '')
+        .replace(QUESTION_START_RE, '')
+        .trim()
+      // FIITJEE sometimes reprints the number as the key: "\item[19.] 182" with no "Sol." line.
+      if (/^(?:[A-D](?:\s*,\s*[A-D])*|-?\d+(?:\.\d+)?)$/i.test(rest)) {
+        const keyLine = { raw: `Sol. ${rest}`, probe: `Sol. ${rest}` }
+        cur.lines.push(keyLine)
+        cur.marked = true
+        return
+      }
+    }
     if (n) {
       const inSequence = last === 0 || (n > last && n <= last + 3) || (n === 1 && (fresh || last >= 8))
       // A question whose "Ans." Mathpix lost still ends at the next number, unless that number counts solution steps.
@@ -1108,6 +1163,8 @@ export function readInstituteSolutions(raw, opts = {}) {
     const key = `${b.subject || `#${b.segment}`}:${b.n}`
     if (!entries.has(key)) entries.set(key, read)
   }
+  restoreInstituteSolutionKeyHeads(entries)
+  sharePairedInstituteSolutions(entries)
   // One Sol. block is enough; do not replace it with an answer-key read of the marking scheme.
   if (entries.size >= 1) return { entries, subjects, layout: 'repeated_questions', sectionText: '' }
   const plain = readAnswerFileSection(raw)
@@ -1118,6 +1175,63 @@ export function readInstituteSolutions(raw, opts = {}) {
     return { entries: asRead, subjects: plain.subjects, layout: 'answers_only', sectionText: plain.sectionText }
   }
   return null
+}
+
+/** Lost leading digits of a numerical key ("3.57" stored as ".57", "10.00" as "0.00"). */
+function restoreInstituteSolutionKeyHeads(entries) {
+  for (const entry of entries.values()) {
+    const answer = String(entry?.answer || '').trim()
+    const sol = String(entry?.solution || '')
+    if (!/^-?\d+(?:\.\d+)?$/.test(answer) || !sol.trim()) continue
+    const head = sol.split('\n')[0].trim()
+    if (!head || head === answer) continue
+    if (answer.endsWith(head) && answer.length - head.length >= 1 && answer.length - head.length <= 2) {
+      entry.solution = sol.replace(head, answer)
+    }
+  }
+}
+
+function instituteSolutionIsKeyScrap(sol, answer) {
+  const s = String(sol ?? '').trim()
+  if (!s) return true
+  const ans = String(answer ?? '').trim()
+  if (ans && (s === ans || (ans.endsWith(s) && s.length <= 8))) return true
+  return s.length <= 12 && !/\$|\\frac|\\mathrm|\\begin/.test(s)
+}
+
+function pairRangeFromInstituteSolution(sol) {
+  const s = String(sol ?? '').trim()
+  const named = s.match(/^(?:Solution\s*\(\s*)?(\d{1,3})\s*(?:and|to)\s*(\d{1,3})\s*\)?/i)
+  const dashed = named || s.match(/^(\d{1,3})\s*[-–—]\s*(\d{1,3})\s*[.:)]/)
+  if (!dashed) return null
+  const a = Number(dashed[1])
+  const b = Number(dashed[2])
+  if (!(a > 0) || b !== a + 1) return null
+  return { a, b }
+}
+
+/**
+ * FIITJEE prints one working for a passage pair after both keys ("15-16. …",
+ * "Solution (7 and 8)"). Copy that printed working onto the sibling whose Sol. was only the key.
+ */
+function sharePairedInstituteSolutions(entries) {
+  for (const [key, entry] of entries.entries()) {
+    const range = pairRangeFromInstituteSolution(entry?.solution)
+    if (!range) continue
+    const at = String(key).lastIndexOf(':')
+    const prefix = at >= 0 ? String(key).slice(0, at + 1) : ''
+    const shared = String(entry.solution || '').trim()
+    if (shared.length < 24) continue
+    for (const n of [range.a, range.b]) {
+      const sibKey = `${prefix}${n}`
+      const sib = entries.get(sibKey)
+      if (!sib || sibKey === key) continue
+      if (instituteSolutionIsKeyScrap(sib.solution, sib.answer)) {
+        const head = String(sib.answer || '').trim()
+        sib.solution = head && /^-?\d/.test(head) ? `${head}\n${shared}` : shared
+      }
+    }
+  }
 }
 
 /** The institute's question without its options (the suggestion an admin may take by hand). @param {unknown} text */

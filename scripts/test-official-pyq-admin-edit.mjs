@@ -172,5 +172,68 @@ assert.equal(parseOfficialPyqAnswerKey('zz', {}).ok, false)
 const plain = [{ text: 'a', pyqSlot: 1 }]
 assert.equal(keepAdminEditedOfficialPyqCards(plain, plain), plain)
 
+// A cheap local repair mark is not a hand edit. Quality repair may save unglued options.
+const smashed = [
+  'The equation f(x)-3 cos 3x = 0 has at least one solution',
+  'The equation f(x)-3 sin 3x = -6/pi has at least one solution',
+  '$\\lim_{x \\rightarrow 0} \\frac{x \\int_{0}^{x} f(t) dt}{1-e^{x^{2}}}=-1$\n$\\sin x \\int^{x} f(t) dt$',
+  '$\\lim_{x \\rightarrow 0} \\frac{0}{x^{2}}=-1$\n$x \\int^{x} f(t) dt$',
+]
+const machine = {
+  id: 'machine-q',
+  text: 'Let f be differentiable. Which of the following is true?',
+  options: smashed,
+  pyqSlot: 1,
+  questionNumber: 1,
+  printedNumber: 1,
+  subject: 'mathematics',
+  questionType: 'multiple_correct',
+  adminEdited: true,
+  adminEditedAt: 4,
+  editSource: 'auto_solution_tex',
+  solutionSource: 'admin_edit',
+  solution: 'The limit is split across the last two options. Working stays long enough.',
+}
+const { repairOfficialPyqUntilQuality } = await import('../src/utils/officialPyqLocalQuality.js')
+const { officialPyqCardAsShown } = await import('../src/utils/officialPyqCardAsShown.js')
+const repairedMachine = repairOfficialPyqUntilQuality({
+  id: 'machine-options',
+  status: 'pending_review',
+  preparedText: '',
+  questions: [machine],
+}).paper.questions[0]
+assert.doesNotMatch(String(repairedMachine.options[2] ?? ''), /\\sin x/, 'quality repair unglues option C')
+assert.match(String(repairedMachine.options[3] ?? ''), /\\sin x/, 'quality repair rebuilds option D')
+const shownMachine = officialPyqCardAsShown(machine, '')
+assert.doesNotMatch(String(shownMachine.options[2] ?? ''), /\\sin x/, 'preview unglues an auto-edited card')
+const machinePaper = addOfficialPyqPendingPaper({
+  exam: 'jee-advanced',
+  year: 2098,
+  session: 'Paper 2',
+  sourceLabel: 'machine edit',
+  questions: [machine],
+})
+updateOfficialPyqPendingPaper(machinePaper.id, {
+  questions: [{ ...machine, options: repairedMachine.options }],
+})
+const savedMachine = getOfficialPyqPendingPaper(machinePaper.id).questions[0]
+assert.doesNotMatch(String(savedMachine.options[2] ?? ''), /\\sin x/, 'store saves the option repair')
+const hand = { ...machine, id: 'hand-q', editSource: undefined }
+const handPaper = addOfficialPyqPendingPaper({
+  exam: 'jee-advanced',
+  year: 2097,
+  session: 'Paper 2',
+  sourceLabel: 'hand edit',
+  questions: [hand],
+})
+updateOfficialPyqPendingPaper(handPaper.id, {
+  questions: [{ ...hand, options: repairedMachine.options }],
+})
+assert.match(
+  String(getOfficialPyqPendingPaper(handPaper.id).questions[0].options[2] ?? ''),
+  /\\sin x/,
+  'a hand-edited card keeps the options the admin saved',
+)
+
 clearOfficialPyqPendingPapers()
 console.log('test-official-pyq-admin-edit: ok')

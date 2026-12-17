@@ -330,9 +330,17 @@ export function instituteOptionsOf(question) {
     )) {
       const idx = /\d/.test(m[1]) ? Number(m[1]) - 1 : m[1].toUpperCase().charCodeAt(0) - 65
       if (idx < 0 || idx > 3) continue
-      byLabel[idx] = String(m[2] ?? '')
+      const body = String(m[2] ?? '')
         .replace(/\\end\{(?:itemize|enumerate)\}\s*$/i, '')
         .trim()
+      // A repeated label (2021 P2 Physics Q3 prints (C) twice) goes in the next empty slot.
+      let slot = idx
+      if (String(byLabel[slot] ?? '').trim()) {
+        slot = byLabel.findIndex((value, i) => i > idx && !String(value ?? '').trim())
+        if (slot < 0) slot = [0, 1, 2, 3].find((i) => !String(byLabel[i] ?? '').trim()) ?? -1
+      }
+      if (slot < 0 || slot > 3) continue
+      byLabel[slot] = body
       labelled += 1
     }
     if (labelled >= 2) {
@@ -433,10 +441,106 @@ export function instituteOptionOrder(question, cardOptions) {
 }
 
 /**
+ * Four unlabeled reaction drawings under the ask are the printed options (2021 P2 Chem Q1).
+ * A labelled (A)–(D) list is left to {@link instituteOptionsOf}.
+ * @param {unknown} question
+ * @returns {{ stem: string, options: string[] } | null}
+ */
+export function unlabeledFigureOptions(question) {
+  const text = String(question ?? '')
+  if (!text.trim()) return null
+  if (/\\item\s*\[\s*\(?\s*[A-Da-d1-4]\s*\)?\s*\]/.test(text)) return null
+  if (/(?:^|\n)\s*\(\s*[A-Da-d]\s*\)\s+\S/.test(text)) return null
+  const figRe = /!\[[^\]]*\]\((https?:\/\/[^)\s]+)\)|\\includegraphics(?:\[[^\]]*\])?\{([^}]+)\}/g
+  const figs = [...text.matchAll(figRe)]
+  if (figs.length !== 4) return null
+  const first = figs[0].index ?? -1
+  if (first < 12) return null
+  const stem = text
+    .slice(0, first)
+    .replace(/\\(?:begin|end)\{(?:itemize|enumerate)\}\s*$/i, '')
+    .trim()
+  if (stem.length < 20) return null
+  const options = figs.map((m) => `\\includegraphics{${m[1] || m[2]}}`)
+  return { stem, options }
+}
+
+/**
  * The institute's option answer in the card's order ("C" → "A", "(3)" read as option 3); ''
  * when an option has no place.
  * @param {string} answer normalised ("A, C" or "3") @param {number[]} order
  */
+function optionPlain(value) {
+  return String(value ?? '')
+    .replace(/\s+/g, ' ')
+    .trim()
+}
+
+/**
+ * Rebuild options the scan split or glued. Uses only pieces already on the card.
+ * Returns a new array when something changed, else null.
+ * @param {unknown} options
+ */
+export function repairInstituteCardOptions(options) {
+  const opts = (Array.isArray(options) ? options : []).map((o) => String(o ?? ''))
+  if (opts.filter((o) => o.trim()).length < 2) return null
+  const next = opts.slice()
+  let changed = false
+  for (let i = 0; i < next.length; i += 1) {
+    let body = next[i].trim()
+    if (!body) continue
+    for (let j = 0; j < next.length; j += 1) {
+      if (i === j) continue
+      const other = next[j].trim()
+      if (other.length < 12 || body === other) continue
+      const compactBody = body.replace(/\s+/g, ' ').trim()
+      const compactOther = other.replace(/\s+/g, ' ').trim()
+      if (compactBody.endsWith(compactOther) && compactBody !== compactOther) {
+        const cut = body.toLowerCase().lastIndexOf(other.toLowerCase())
+        body = (cut > 0 ? body.slice(0, cut) : body.slice(0, body.length - other.length)).trim()
+        next[i] = body
+        changed = true
+      }
+    }
+  }
+  for (let i = 0; i < next.length - 1; i += 1) {
+    const cur = next[i]
+    const nxt = next[i + 1]
+    const done = cur.match(/([\s\S]*?=\s*-?\d+)\s*\$?\s*\n+([\s\S]+)$/)
+    if (!done) continue
+    const leftover = done[2].trim()
+    if (leftover.length < 4 || leftover.length > 90) continue
+    const smashedZero = /\\frac\s*\{\s*0\s*\}/.test(nxt)
+    const leftoverHasSin = /\\sin/.test(leftover)
+    if (smashedZero && leftoverHasSin && /\\int/.test(`${leftover}\n${nxt}`)) {
+      next[i] = /\$\s*$/.test(cur.slice(0, done[1].length + 2)) || /\$/.test(done[1])
+        ? `${done[1].trim().replace(/\$\s*$/, '')}$`
+        : done[1].trim()
+      const intBit =
+        (nxt.match(
+          /(?:\\mathrm\{x\}|x)\s*\\int(?:\^\s*(?:\{?\\mathrm\{x\}\}?|x)|_\{?0\}?\^\{?\\?m?a?t?h?r?m?\{?x\}?\})?[\s\S]*?(?:\\mathrm\{f\}|f)\s*(?:\(|\\left\()[\s\S]*?(?:\\mathrm\{d\}|d)\s*(?:t|\\mathrm\{t\})/,
+        ) || [])[0] ||
+        (nxt.match(/(?:\\mathrm\{x\}|x)\s*\\int[\s\S]*?(?:d\s*t|\\mathrm\{d\}\s*t)/) || [])[0] ||
+        ''
+      let integrand = intBit.replace(/^(?:\\mathrm\{x\}|x)\s*/, '').replace(/\\int\s*\^\s*(?:\{\s*(?:\\mathrm\{x\}|x)\s*\}|x)/, '\\int_{0}^{x}')
+      if (/\\mathrm\{[a-z]+\s*$/i.test(integrand)) integrand += '}'
+      const numerator = `\\sin x ${integrand || '\\int_{0}^{x} f(t) dt'}`.replace(/\s+/g, ' ').trim()
+      const rebuilt = nxt
+        .replace(/\\frac\s*\{\s*0\s*\}\s*\{/, () => `\\frac{${numerator}}{`)
+        .replace(/\n+[\s\S]*$/, '')
+        .trim()
+      next[i + 1] = rebuilt.startsWith('$') && !rebuilt.endsWith('$') ? `${rebuilt}$` : rebuilt
+      changed = true
+      continue
+    }
+    if (optionPlain(nxt).includes(optionPlain(leftover)) || leftover.split(/\s+/).some((w) => w.length > 2 && nxt.includes(w))) {
+      next[i] = done[1].trim()
+      changed = true
+    }
+  }
+  return changed ? next : null
+}
+
 export function mapInstituteAnswerLetters(answer, order) {
   const a = String(answer ?? '').trim()
   const letters = /^[1-4]$/.test(a) ? [LETTERS[Number(a) - 1]] : a.match(/[A-H]/g) || []

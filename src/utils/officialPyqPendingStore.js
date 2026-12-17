@@ -242,6 +242,21 @@ export function officialPyqCardIsAdminEdited(q) {
   return Boolean(q && typeof q === 'object' && /** @type {any} */ (q).adminEdited === true)
 }
 
+/**
+ * Auto-fix or cheap local repair marked this card edited. A person did not type it,
+ * so quality repair may still change glued options, a swapped solution, or a lost drawing.
+ * @param {unknown} q
+ */
+export function officialPyqCardIsMachineEdited(q) {
+  if (!officialPyqCardIsAdminEdited(q) || /** @type {any} */ (q).adminApproved === true) return false
+  return String(/** @type {any} */ (q).editSource ?? '').startsWith('auto_')
+}
+
+/** A person edited this card. Machine marks such as auto_solution_tex do not count. @param {unknown} q */
+function officialPyqCardIsHandEdited(q) {
+  return officialPyqCardIsAdminEdited(q) && !officialPyqCardIsMachineEdited(q)
+}
+
 const FAKE_KEY_MIN_CARDS = 5
 
 /** @param {any} q */
@@ -302,6 +317,8 @@ function officialPyqCardSlotKey(q, index) {
  * Re-parse, auto-heal, quality fix, snapshot restore and Gemini fill must never
  * overwrite a card an admin edited by hand. Matches cards by slot number.
  * A newer admin save (larger adminEditedAt) is the only thing that replaces one.
+ * A card marked edited only by Auto-fix or a cheap local repair is not a hand edit,
+ * so quality repair can save glued options or a restored booklet solution.
  * `release` lists old card indexes the admin chose to undo (Undo last edit /
  * Go back to the scanned version); those may be replaced.
  * @param {unknown[] | null | undefined} prevQuestions
@@ -329,10 +346,10 @@ export function keepAdminEditedOfficialPyqCards(prevQuestions, nextQuestions, op
   /** @type {Map<number, any>} */
   const carried = new Map()
   prev.forEach((q, i) => {
-    if (!officialPyqCardIsAdminEdited(q)) return
+    if (!officialPyqCardIsHandEdited(q)) return
     // A card that moved slot (e.g. a passage card before it was removed) keeps its edit by id.
     const at = nextById.get(String(q?.id ?? '').trim())
-    if (at != null && officialPyqCardIsAdminEdited(next[at])) carried.set(at, q)
+    if (at != null && officialPyqCardIsHandEdited(next[at])) carried.set(at, q)
     else if (!editedContent.has(JSON.stringify([q.text ?? '', q.options ?? []]))) {
       edited.set(officialPyqCardSlotKey(q, i), q)
     }
@@ -359,9 +376,9 @@ export function keepAdminEditedOfficialPyqCards(prevQuestions, nextQuestions, op
     used.add(key)
     const nextAt = Number(/** @type {any} */ (q)?.adminEditedAt) || 0
     const mineAt = Number(mine.adminEditedAt) || 0
-    if (officialPyqCardIsAdminEdited(q) && nextAt > mineAt) return q
+    if (officialPyqCardIsHandEdited(q) && nextAt > mineAt) return q
     changed = true
-    if (officialPyqCardIsAdminEdited(q) && nextAt === mineAt) {
+    if (officialPyqCardIsHandEdited(q) && nextAt === mineAt) {
       const forced = { ...q }
       for (const field of OFFICIAL_PYQ_ADMIN_EDIT_FIELDS) {
         if (Object.prototype.hasOwnProperty.call(mine, field)) forced[field] = mine[field]

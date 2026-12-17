@@ -19,6 +19,8 @@ import {
   instituteSolutionIsUsable,
   instituteSolutionLooksLikeRawPdf,
   instituteSolutionLooksPoorForStudents,
+  healInstituteSolutionMath,
+  instituteStemOnly,
   instituteTextDifference,
   pdfTextIsMathFontJunk,
   peelGluedNextPassageFromSolution,
@@ -29,11 +31,15 @@ import {
 import { officialPyqStoredOcrTextLocal } from './officialPyqLocalReparse.js'
 import { cleanMathpixCardText, preCleanMathpixOcr } from './mathpixCleanPipeline.js'
 import { wrapBareLatexRuns } from './wrapBareLatexRuns.js'
+import { mathDrawFailure } from './mathDrawCheck.js'
+import { visibleLatexSourceHits } from './visibleLatexSource.js'
 import {
   instituteOptionOrder,
   instituteOptionsOf,
   mapInstituteAnswerLetters,
   matchInstituteEntries,
+  repairInstituteCardOptions,
+  unlabeledFigureOptions,
 } from './instituteSolutionsMatch.js'
 import {
   officialPyqCardAnswerIsKept,
@@ -56,11 +62,11 @@ import {
   officialPyqSlotNumber,
   reserveOfficialPyqMissingSlots,
 } from './officialPyqMissingSlots.js'
-import { alignQuestionsToAdminFactSlots } from './officialPyqAdminFacts.js'
+import { alignQuestionsToAdminFactSlots, enforceAdminFactsOnQuestions } from './officialPyqAdminFacts.js'
 import { isMatrixGridCard } from './matrixGridPyq.js'
 import { solutionIsOnlyPrintedKeyLine } from './printedAnswerKey.js'
 import { keepMathpixPicturesLocal, mathpixPictureLinksIn } from './mathpixLocalPictures.js'
-import { isOriginalCropUrl, ORIGINAL_CROP_URL_PREFIX } from './mathpixMedia.js'
+import { isOriginalCropUrl, keepOriginalPageFigures, ORIGINAL_CROP_URL_PREFIX } from './mathpixMedia.js'
 import { recoverOptionsFromStem } from './mathpixQuestionSplit.js'
 import { applyCheapOfficialPyqCardRepairs } from './officialPyqCheapLocalRepair.js'
 
@@ -312,7 +318,12 @@ function prepareInstituteSolutionForStore(raw) {
   try {
     const pre = preCleanMathpixOcr(cleaned)
     const formatted = cleanMathpixCardText(pre).trim() || pre.trim() || cleaned
-    return wrapBareLatexRuns(formatted).trim() || formatted
+    const wrapped = wrapBareLatexRuns(formatted).trim() || formatted
+    try {
+      return healInstituteSolutionMath(wrapped).trim() || wrapped
+    } catch {
+      return wrapped
+    }
   } catch {
     return cleaned
   }
@@ -999,6 +1010,11 @@ function cardFromInstituteEntry(entry, n, paper, key = '', slot = 0) {
   let rawOptions = numerical ? [] : instituteOptionsOf(entry.question) || []
   let text = ''
   if (!numerical) {
+    const figures = unlabeledFigureOptions(entry.question)
+    if (figures && rawOptions.filter((o) => String(o ?? '').trim()).length < 2) {
+      rawOptions = figures.options
+      text = figures.stem
+    }
     // Peel bare SMILES / unlabelled plot figures left in the stem (2021 P1 Chem Q1/Q12/Q14).
     try {
       const rec = recoverOptionsFromStem(String(entry.question ?? ''), rawOptions)
@@ -1012,12 +1028,13 @@ function cardFromInstituteEntry(entry, n, paper, key = '', slot = 0) {
       /* keep instituteOptionsOf result */
     }
   }
-  const options = rawOptions.map((o) =>
+  const mappedOptions = rawOptions.map((o) =>
     String(o ?? '')
       .replace(/\\end\{(?:itemize|enumerate)\}\s*$/i, '')
       .replace(/\\begin\{(?:itemize|enumerate)\}\s*$/i, '')
       .trim(),
   )
+  const options = repairInstituteCardOptions(mappedOptions) || mappedOptions
   const filledOpts = options.filter(Boolean).length
   if (!text) text = instituteStemOnlyText(entry.question, options)
   // recoverOptionsFromStem can leave a bare printed "12 The reaction…" lead-in.
@@ -1209,6 +1226,342 @@ export async function healMissingOfficialPyqSlots(paperId, opts = {}) {
         }
   }
   return healMissingOfficialPyqSlotsFromSolutionsOcr(paperId, { ...opts, ocrText: pdfText })
+}
+
+function bookletHead(text) {
+  return String(text ?? '')
+    .replace(/^\s*(?:\*{0,2}\s*)?(?:Q(?:ue(?:stion)?)?\s*\.?\s*(?:No\.?\s*)?)?\d{1,3}\s*[.):\-]?\s*/i, '')
+    .replace(
+      /!\[[^\]]*\]\([^)]*\)|\\includegraphics(?:\[[^\]]*\])?\{[^}]*\}|https?:\/\/\S+|\/api\/official-pyq\/original\/crops\/\S+/gi,
+      ' ',
+    )
+    .replace(/\\(?:begin|end)\{(?:itemize|enumerate)\}/gi, ' ')
+    .toLowerCase()
+    .replace(/\$[^$]*\$/g, ' ')
+    .replace(/[^a-z0-9]+/g, '')
+    .slice(0, 72)
+}
+
+function sameBookletQuestion(have, want) {
+  const left = bookletHead(have)
+  const right = bookletHead(want)
+  if (!left || !right) return false
+  if (left === right) return true
+  // Short numerical stems ("The value of x is") are the same question on this slot.
+  if (Math.min(left.length, right.length) >= 10 && (left.startsWith(right) || right.startsWith(left))) return true
+  const n = Math.min(36, left.length, right.length)
+  return n >= 18 && (left.startsWith(right.slice(0, n)) || right.startsWith(left.slice(0, n)))
+}
+
+function stemPlainLength(text) {
+  return String(text ?? '')
+    .replace(/!\[[^\]]*\]\([^)]*\)|\\includegraphics(?:\[[^\]]*\])?\{[^}]*\}|https?:\/\/\S+/gi, ' ')
+    .replace(/\s+/g, ' ')
+    .trim().length
+}
+
+function optionFigureCount(opts) {
+  return (Array.isArray(opts) ? opts : []).filter((o) =>
+    /cdn\.mathpix\.com|\/original\/crops\/|\\includegraphics|!\[[^\]]*\]\(/i.test(String(o ?? '')),
+  ).length
+}
+
+/** Keep a Compare / page crop when the rebuilt booklet card only has the scan picture. */
+function keepBookletCardFigures(built, cur) {
+  if (!built || !cur) return built
+  if (!sameBookletQuestion(String(cur.text ?? ''), String(built.text ?? ''))) return built
+  const next = { ...built, text: keepOriginalPageFigures(built.text, cur.text) }
+  if (cur.passageText) next.passageText = keepOriginalPageFigures(built.passageText || cur.passageText, cur.passageText)
+  if (Array.isArray(cur.options) && Array.isArray(built.options)) {
+    next.options = built.options.map((opt, i) => keepOriginalPageFigures(opt, cur.options[i]))
+  }
+  if (cur.solution) next.solution = keepOriginalPageFigures(built.solution, cur.solution)
+  return next
+}
+
+const BOOKLET_LATEX_WORDS = new Set([
+  'mathrm',
+  'mathbf',
+  'mathbb',
+  'begin',
+  'end',
+  'aligned',
+  'frac',
+  'dfrac',
+  'left',
+  'right',
+  'text',
+  'quad',
+  'qquad',
+  'cdot',
+  'times',
+  'sqrt',
+  'infty',
+  'ldots',
+  'rightarrow',
+  'Rightarrow',
+])
+
+function bookletWords(text) {
+  return String(text ?? '')
+    .toLowerCase()
+    .replace(/!\[[^\]]*\]\([^)]*\)|\\includegraphics(?:\[[^\]]*\])?\{[^}]*\}|https?:\/\/\S+|\/api\/\S+/gi, ' ')
+    .replace(/\$[^$]*\$/g, ' ')
+    .replace(/\\[a-zA-Z]+/g, ' ')
+    .replace(/[^a-z0-9]+/g, ' ')
+    .trim()
+    .split(/\s+/)
+    .filter((w) => w.length > 3 && !BOOKLET_LATEX_WORDS.has(w) && w !== 'http' && w !== 'https' && w !== 'mathpix')
+}
+
+function bookletOverlap(a, b) {
+  const left = new Set(bookletWords(a))
+  const right = [...new Set(bookletWords(b))]
+  if (!left.size || !right.length) return 0
+  const hit = right.filter((w) => left.has(w)).length
+  return hit / Math.min(left.size, right.length)
+}
+
+function cardScrapOptions(q) {
+  const opts = (Array.isArray(q?.options) ? q.options : []).map((o) => String(o ?? '').trim()).filter(Boolean)
+  return opts.some((o) => /will get \+?\d|choosing ONLY|question is unanswered/i.test(o))
+}
+
+/**
+ * Put shifted / truncated / wrong-solution booklet cards back onto the confirmed slots.
+ * Text and answers come only from the stored solutions OCR. Hand-approved cards stay.
+ * @param {string} paperId
+ * @param {{ institute?: string, ocrText?: string }} [opts]
+ */
+export function realignOfficialPyqCardsFromInstituteOcr(paperId, opts = {}) {
+  const paper = getOfficialPyqPendingPaper(paperId)
+  if (!paper) return { ok: false, changed: 0, error: 'Paper not found.' }
+  if (paper.status === 'published') return { ok: true, changed: 0, paper }
+  const ocr = String(
+    opts.ocrText || officialPyqStoredOcrTextLocal(paper) || getOfficialPyqPendingOcrText(paperId) || paper.preparedText || '',
+  ).trim()
+  if (ocr.length < 400 || !ocrLooksLikeInstituteSolutionsBooklet(ocr)) {
+    return { ok: true, changed: 0, paper }
+  }
+  const name = cleanInstituteName(opts.institute || paper.instituteSolutions?.institute || 'FIITJEE')
+  const read = readInstituteSolutions(ocr, { institute: name })
+  if (!read?.entries?.size) return { ok: true, changed: 0, paper }
+  const expected =
+    paper.exam === 'jee-main'
+      ? Math.max(Number(paper.expectedQuestionCount) || 0, Number(paper.adminFacts?.totalQuestions) || 0, 90)
+      : Number(paper.expectedQuestionCount) || Number(paper.adminFacts?.totalQuestions) || 0
+  let questions = Array.isArray(paper.questions) ? paper.questions.map((q) => (q && typeof q === 'object' ? { ...q } : q)) : []
+  if (expected >= 8) questions = reserveOfficialPyqMissingSlots(questions, expected, paper.id)
+  const subjectOrder =
+    (Array.isArray(paper.adminFacts?.subjectOrder) && paper.adminFacts.subjectOrder.length
+      ? paper.adminFacts.subjectOrder.map((s) => String(s || '').toLowerCase())
+      : Array.isArray(read.subjects) && read.subjects.length
+        ? read.subjects.map((s) => String(s || '').toLowerCase())
+        : ['physics', 'chemistry', 'mathematics']
+    ).filter(Boolean)
+  /** @type {Map<string, number>} */
+  const perSubject = new Map()
+  for (const key of read.entries.keys()) {
+    const at = String(key).lastIndexOf(':')
+    const sub = at > 0 && !String(key).startsWith('#') ? String(key).slice(0, at).toLowerCase() : ''
+    const pn = Number(at > 0 ? String(key).slice(at + 1) : 0) || 0
+    if (!sub || !(pn > 0)) continue
+    perSubject.set(sub, Math.max(perSubject.get(sub) || 0, pn))
+  }
+  const slotCtx = {
+    adminFacts: paper.adminFacts,
+    subjectOrder,
+    perSubject,
+    exam: paper.exam,
+  }
+  /** @type {number[]} */
+  const releaseAdminEditIndexes = []
+  let changed = 0
+  for (const [key, entry] of read.entries.entries()) {
+    const n = Number(String(key).split(':').pop())
+    if (!Number.isFinite(n) || n < 1) continue
+    const subject =
+      (String(key).includes(':') && !key.startsWith('#') ? key.slice(0, key.lastIndexOf(':')) : '') ||
+      (paper.exam === 'jee-main' ? jeeMainSubjectForNumber(n) : '')
+    const slot = continuousSlotForInstituteEntry(subject, n, slotCtx)
+    if (!(slot >= 1) || slot > questions.length) continue
+    const cur = questions[slot - 1]
+    if (cur?.adminApproved === true) continue
+    const built = cardFromInstituteEntry(entry, n, paper, key, slot)
+    if (!built) continue
+    const wantStem = instituteStemOnly(entry.question) || String(entry.question || '')
+    const haveStem = String(cur?.text ?? '')
+    const placeholder = !cur || isOfficialPyqPlaceholder(cur) || !haveStem.trim()
+    const headHit = sameBookletQuestion(haveStem, wantStem)
+    const truncated =
+      stemPlainLength(wantStem) > stemPlainLength(haveStem) + 40 &&
+      stemPlainLength(haveStem) >= 24 &&
+      bookletHead(wantStem).startsWith(bookletHead(haveStem).slice(0, 18))
+    const filledOpts = (Array.isArray(cur?.options) ? cur.options : []).filter((o) => String(o ?? '').trim()).length
+    const builtOpts = (Array.isArray(built.options) ? built.options : []).filter((o) => String(o ?? '').trim()).length
+    const missingOpts = builtOpts >= 3 && filledOpts < Math.min(3, builtOpts)
+    const figureUrls = (value) =>
+      [...String(value ?? '').matchAll(/https?:\/\/cdn\.mathpix\.com\/[^\s)}"'\]]+/gi)].map((m) => m[0])
+    const builtOptUrls = figureUrls((built.options || []).join('\n'))
+    const haveOptUrls = figureUrls((Array.isArray(cur?.options) ? cur.options : []).join('\n'))
+    const figureOptsMissing =
+      builtOptUrls.length >= 4 &&
+      builtOptUrls.some((url) => !haveOptUrls.includes(url)) &&
+      optionFigureCount(cur?.options) < 4
+    const optWords = (opts) =>
+      (Array.isArray(opts) ? opts : [])
+        .map((o) => String(o ?? '').replace(/\\includegraphics[\s\S]*?\}|!\[[^\]]*\]\([^)]*\)|https?:\/\/\S+/g, ' '))
+        .join(' ')
+    const wrongOpts =
+      builtOpts >= 3 &&
+      filledOpts >= 1 &&
+      bookletOverlap(optWords(cur?.options), optWords(built.options)) < 0.34 &&
+      bookletOverlap(optWords(built.options), optWords(cur?.options)) < 0.34
+    const flatVectors =
+      /\\overrightarrow\b/.test(wantStem) &&
+      /\\overline\b/.test(haveStem) &&
+      !/\\overrightarrow\b/.test(haveStem)
+    const pictureMarks = (value) => {
+      const s = String(value ?? '')
+      return Math.max(
+        (s.match(/!\[[^\]]*\]\(/g) || []).length,
+        (s.match(/\\includegraphics/g) || []).length,
+        (s.match(/\/original\/crops\//g) || []).length,
+      )
+    }
+    const builtSolFigs = pictureMarks(built.solution)
+    const haveSolFigs = pictureMarks(cur?.solution)
+    const missingSolFigs = builtSolFigs >= 1 && haveSolFigs < builtSolFigs
+    const storedSol = String(cur?.solution ?? '')
+    const bookletSol = String(entry.solution ?? '')
+    const storedHead = storedSol.split('\n')[0].trim()
+    const bookHead = bookletSol.split('\n')[0].trim()
+    const printedKey = String(entry.answer || cur?.numericalAnswer || cur?.correctNumerical || '').trim()
+    const truncatedHead =
+      (Boolean(bookHead) &&
+        Boolean(storedHead) &&
+        bookHead !== storedHead &&
+        bookHead.endsWith(storedHead) &&
+        bookHead.length - storedHead.length <= 2) ||
+      (/^-?\d+(?:\.\d+)?$/.test(printedKey) &&
+        Boolean(storedHead) &&
+        storedHead !== printedKey &&
+        printedKey.endsWith(storedHead) &&
+        printedKey.length - storedHead.length <= 2)
+    const solOverlap = bookletOverlap(storedSol, bookletSol)
+    const wrongSol =
+      bookletSol.trim().length > 24 &&
+      storedSol.trim().length > 12 &&
+      solOverlap < 0.25
+    const replace =
+      placeholder ||
+      cardScrapOptions(cur) ||
+      missingOpts ||
+      figureOptsMissing ||
+      wrongOpts ||
+      flatVectors ||
+      truncated ||
+      !headHit
+    if (replace) {
+      const kept = keepBookletCardFigures(built, cur)
+      const next = {
+        ...kept,
+        id: cur?.id || built.id,
+        adminEdited: false,
+      }
+      if (JSON.stringify(next) !== JSON.stringify(cur)) {
+        questions[slot - 1] = next
+        releaseAdminEditIndexes.push(slot - 1)
+        changed += 1
+      }
+      continue
+    }
+    const missingSol = !storedSol.trim() && bookletSol.trim()
+    const preparedBook = bookletSol.trim() ? prepareInstituteSolutionForStore(bookletSol) : ''
+    const storedDirty =
+      visibleLatexSourceHits(storedSol).length > 0 || Boolean(mathDrawFailure(storedSol))
+    const bookClean =
+      Boolean(preparedBook) &&
+      visibleLatexSourceHits(preparedBook).length === 0 &&
+      !mathDrawFailure(preparedBook)
+    const dirtySol = storedDirty && bookClean && preparedBook !== storedSol
+    const fixedOpts = repairInstituteCardOptions(cur?.options)
+    const builtOptsFixed = repairInstituteCardOptions(built.options)
+    const nextOpts = fixedOpts || (builtOptsFixed && builtOpts >= 3 ? built.options : null)
+    if (nextOpts && JSON.stringify(nextOpts) !== JSON.stringify(cur?.options || [])) {
+      questions[slot - 1] = { ...(questions[slot - 1] || cur), options: nextOpts }
+      changed += 1
+    }
+    if (wrongSol || missingSol || (truncatedHead && bookletSol.trim()) || dirtySol || missingSolFigs) {
+      const prepared = prepareInstituteSolutionForStore(entry.solution)
+      if (prepared) {
+        const base = questions[slot - 1] || cur
+        const solution = keepOriginalPageFigures(prepared, base?.solution)
+        const next = {
+          ...base,
+          solution,
+          solutionSource: 'institute',
+          solutionInstitute: solution,
+          adminEdited:
+            missingSol
+              ? false
+              : base?.adminEdited === true && String(base?.solutionSource ?? '') === 'admin_edit'
+                ? true
+                : false,
+        }
+        if (JSON.stringify(next) !== JSON.stringify(base)) {
+          questions[slot - 1] = next
+          if (next.adminEdited !== true) releaseAdminEditIndexes.push(slot - 1)
+          changed += 1
+        }
+      }
+    }
+  }
+  if (paper.adminFacts?.confirmedAt) {
+    try {
+      // Stamp type / passage / subject. Do not re-order: booklet slots are already right,
+      // and affinity matching swaps “The value of …” numericals (2021 P2).
+      const beforeFacts = questions
+      questions = enforceAdminFactsOnQuestions(questions, paper.adminFacts, ocr)
+      questions = questions.map((q, i) => {
+        const prev = beforeFacts[i]
+        if (!q || !prev) return q
+        const text = keepOriginalPageFigures(q.text, prev.text)
+        const passageText = keepOriginalPageFigures(q.passageText, prev.passageText)
+        const solution = keepOriginalPageFigures(q.solution, prev.solution)
+        const options = Array.isArray(q.options) && Array.isArray(prev.options)
+          ? q.options.map((opt, oi) => keepOriginalPageFigures(opt, prev.options[oi]))
+          : q.options
+        if (
+          text === q.text &&
+          passageText === String(q.passageText ?? '') &&
+          solution === String(q.solution ?? '') &&
+          JSON.stringify(options ?? null) === JSON.stringify(q.options ?? null)
+        ) {
+          return q
+        }
+        return { ...q, text, passageText, solution, options }
+      })
+    } catch {
+      /* keep realigned cards */
+    }
+  }
+  const changedNow = questions.filter((q, i) => JSON.stringify(q) !== JSON.stringify((paper.questions || [])[i])).length
+  if (!changedNow) return { ok: true, changed: 0, paper }
+  const saved = updateOfficialPyqPendingPaper(paper.id, {
+    questions,
+    expectedQuestionCount: expected >= 8 ? expected : questions.length,
+    allowPublishedQuestionWrite: paper.status === 'approved',
+    releaseAdminEditIndexes,
+    notes: [
+      String(paper.notes || '').trim(),
+      `Auto-repair put ${changedNow} booklet card(s) back on the right question from stored OCR.`,
+    ]
+      .filter(Boolean)
+      .join('\n\n'),
+  })
+  if (!saved) return { ok: false, changed: 0, error: 'Could not save the realigned paper.' }
+  return { ok: true, changed: changedNow, paper: saved }
 }
 
 /**

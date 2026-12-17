@@ -31,10 +31,10 @@ const SECTION_ANCHOR_RE =
   /\\section\*?\{[^}\n]*SECTION[^}]*\}|(?:^|\n)\s*SECTION\s*[-–]?\s*\d+\b/gi
 
 const PARA_ANCHOR_RE =
-  /\\section\*?\{[^}\n]*PARAGRAPH[^}]*\}|(?:^|\n)\s*PARAGRAPH\s*["']?[IVXL\d]|(?:^|\n)\s*Paragraph\s+for\s+(?:Questions?|Q\.?)\s*\d|(?:^|\n)\s*(?:Passage|Comprehension)\s*:|(?:\\section\*?\{\s*)?Question\s+Stem\s+for\s+Question\s+Nos?\.?\s*\d{1,3}|(?:\\section\*?\{\s*)?Answer\s+Q\.?\s*\d{1,3}(?:\s*,\s*Q\.?\s*\d{1,3})*\s+and\s+Q\.?\s*\d{1,3}\s+by\s+appropriately\s+matching/gi
+  /\\section\*?\{[^}\n]*PARAGRAPH[^}]*\}|(?:^|\n)\s*PARAGRAPH\s*["']?[IVXL\d]|(?:^|\n)\s*Paragraph\s+for\s+(?:Questions?|Q\.?)\s*\d|(?:^|\n)\s*Paragraph\s*(?=\n|$)|(?:^|\n)\s*(?:Passage|Comprehension)\s*:|(?:\\section\*?\{\s*)?Question\s+Stem\s+for\s+Question\s+Nos?\.?\s*\d{1,3}|(?:\\section\*?\{\s*)?Answer\s+Q\.?\s*\d{1,3}(?:\s*,\s*Q\.?\s*\d{1,3})*\s+and\s+Q\.?\s*\d{1,3}\s+by\s+appropriately\s+matching/gi
 
 const Q_ITEM_RE =
-  /\\item\s*\[\s*\*?\s*Q\s*\.?\s*\]\s*(\d{1,3})\b|\\item\s*\[\s*\]\s*\*?\s*Q\s*\.?\s*(\d{1,3})\b|\\item\s*\[\s*\*?\s*Q\s*\.?\s*(\d{1,3})\s*\.?\s*\]|(?:^|\n)[ \t]*\*?\s*Q\s*\.?\s*(\d{1,3})\b(?!\s*[,;])/gi
+  /\\item\s*\[\s*\*?\s*Q\s*\.?\s*\]\s*(\d{1,3})\b|\\item\s*\[\s*\]\s*\*?\s*Q\s*\.?\s*(\d{1,3})\b|\\item\s*\[\s*\*?\s*Q\s*\.?\s*(\d{1,3})\s*\.?\s*\]|\\item\s*\[\s*(\d{1,3})\s*\.?\s*\]|\\item\s*\[\s*\]\s*\*?\s*(\d{1,3})\s*\.?|(?:^|\n)[ \t]*\*?\s*Q\s*\.?\s*(\d{1,3})\b(?!\s*[,;])/gi
 
 const EMPTY_OPTS = ['', '', '', '']
 
@@ -149,7 +149,7 @@ export function parseExplicitQuestionRange(text) {
 /** @param {string} text */
 function firstQuestionItemIndex(text) {
   const t = String(text ?? '')
-  const item = t.search(/\\item\s*\[\s*(?:\*?\s*Q[^\]]*\]\s*\d{1,3}\b|\*?\s*Q\s*\.?\s*\d{1,3}\s*\.?\s*\]|\]\s*\*?\s*Q\s*\.?\s*\d{1,3}\b)/i)
+  const item = t.search(/\\item\s*\[\s*(?:\*?\s*Q[^\]]*\]\s*\d{1,3}\b|\*?\s*Q\s*\.?\s*\d{1,3}\s*\.?\s*\]|\]\s*\*?\s*Q\s*\.?\s*\d{1,3}\b|\d{1,3}\s*\.?\s*\]|\]\s*\*?\s*\d{1,3}\b)/i)
   const line = t.search(
     /(?:^|\n)[ \t]*\*?\s*Q\s*\.?\s*\d{1,3}\.?\s+(?:If|Let|Which|Consider|Suppose|In\s|Among\s|Based\s|A\s|The\s|For\s|List[-\s]?I\b)/i,
   )
@@ -163,7 +163,7 @@ function qNumbersInText(text) {
   const re = new RegExp(Q_ITEM_RE.source, 'gi')
   let m
   while ((m = re.exec(String(text ?? '')))) {
-    const n = Number(m[1] || m[2] || m[3] || m[4])
+    const n = Number(m[1] || m[2] || m[3] || m[4] || m[5] || m[6])
     if (n > 0 && !out.includes(n)) out.push(n)
   }
   return out
@@ -172,7 +172,7 @@ function qNumbersInText(text) {
 function qBodyAfterNumber(window, n) {
   const t = String(window ?? '')
   const re = new RegExp(
-    `(?:\\\\item\\s*\\[\\s*\\*?\\s*Q\\.?\\s*\\]\\s*|\\\\item\\s*\\[\\s*\\]\\s*\\*?\\s*Q\\s*\\.?\\s*|\\\\item\\s*\\[\\s*\\*?\\s*Q\\s*\\.?\\s*(?=${Number(n)}\\s*\\.?\\s*\\])|\\*?\\s*Q\\s*\\.?\\s*)${Number(n)}\\b\\.?\\]?`,
+    `(?:\\\\item\\s*\\[\\s*\\*?\\s*Q\\.?\\s*\\]\\s*|\\\\item\\s*\\[\\s*\\]\\s*\\*?\\s*Q\\s*\\.?\\s*|\\\\item\\s*\\[\\s*\\*?\\s*Q\\s*\\.?\\s*(?=${Number(n)}\\s*\\.?\\s*\\])|\\\\item\\s*\\[\\s*|\\\\item\\s*\\[\\s*\\]\\s*\\*?\\s*|\\*?\\s*Q\\s*\\.?\\s*)${Number(n)}\\b\\.?\\]?`,
     'i',
   )
   const m = t.match(re)
@@ -596,6 +596,14 @@ export function parsePaperSectionMap(raw) {
       from = bodyNums[0]
       to = bodyNums[bodyNums.length - 1]
       if (childN > 0 && bodyNums.length > childN) to = bodyNums[childN - 1]
+    } else if (
+      /^(?:\\section\*?\s*\{\s*Paragraph\s*\}|Paragraph(?!\s+for)\s*(?:\n|$))/i.test(window.trimStart()) &&
+      bodyNums.length
+    ) {
+      // Bare "Paragraph" heading: the next two printed numbers, even when they are MCQs.
+      const take = childN >= 2 ? childN : 2
+      from = bodyNums[0]
+      to = bodyNums[Math.min(take, bodyNums.length) - 1]
     }
     if (childN === 2 && from && from === to) {
       const before = qNumbersInText(text.slice(Math.max(0, start - 400), start)).pop()

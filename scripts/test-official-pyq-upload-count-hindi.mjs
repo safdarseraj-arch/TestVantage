@@ -550,6 +550,7 @@ const countingOpts = (extra = {}) => ({
 let factsOut = null
 let factsPaper = null
 let factsFlagged = null
+let factsFlaggedGoTo = 0
 let factsPublished = null
 globalThis.localStorage.clear()
 {
@@ -565,7 +566,16 @@ globalThis.localStorage.clear()
   factsRun.asked = 0
 
   // A card that still shows an alert after the free step: the paid step needs Compare and the admin's yes.
-  pendingStore.updateOfficialPyqPendingPaper(added.id, { localQuality: { ...factsPaper.localQuality, passed: false, failedGoTo: [5] } })
+  // Q5 was already tried on this same card, so Auto-fix correctly skips it. Use a card not yet tried.
+  const stillFlagged = factsPaper.questions.findIndex((q) => {
+    const tried = Array.isArray(q?.autoFix?.tried) ? q.autoFix.tried : []
+    return q && q.adminEdited !== true && !tried.length
+  })
+  assert.ok(stillFlagged >= 0, 'the free step left a card Auto-fix has not tried')
+  pendingStore.updateOfficialPyqPendingPaper(added.id, {
+    localQuality: { ...factsPaper.localQuality, passed: false, failedGoTo: [stillFlagged + 1] },
+  })
+  factsFlaggedGoTo = stillFlagged + 1
   const unavailable = await autoFixAfterOfficialPyqFactsConfirmed(added.id, countingOpts({ canCompare: false }))
   const declined = await autoFixAfterOfficialPyqFactsConfirmed(added.id, countingOpts({ confirmPaid: () => false }))
   const unasked = await autoFixAfterOfficialPyqFactsConfirmed(added.id, countingOpts({ confirmPaid: undefined }))
@@ -598,7 +608,7 @@ test('2014 P1: confirming facts (60) on 56 stored cards starts auto-fix, rebuild
 
 test('after confirm, a card still flagged is only sent to Gemini when Compare works and the admin agrees', () => {
   const { unavailable, declined, unasked, comparesBeforeYes, agreed, compares } = factsFlagged
-  assert.deepEqual(unavailable.todo, [5])
+  assert.deepEqual(unavailable.todo, [factsFlaggedGoTo])
   assert.equal(unavailable.waiting, 'compare_unavailable')
   assert.equal(declined.waiting, 'declined')
   assert.equal(unasked.waiting, 'declined', 'no confirmPaid means no paid call')

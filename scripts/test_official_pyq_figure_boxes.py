@@ -17,6 +17,7 @@ from official_pyq_compare import (  # noqa: E402
     figure_place,
     clamp_option_figure_to_letters,
     fit_option_figure_box,
+    peel_option_letter_from_figure_box,
     snap_box_to_ink,
     tighten_option_figure_box,
     tighten_stem_figure_box,
@@ -116,6 +117,12 @@ clamped_a = clamp_option_figure_to_letters((0.20, 0.15, 0.43, 0.26), letters, "A
 check("option A letter clamp stops before row-2 MeS", clamped_a[3] <= 0.226)
 clamped_c = clamp_option_figure_to_letters((0.20, 0.20, 0.43, 0.32), letters, "C")
 check("option C letter clamp starts below row-1 NO2", clamped_c[1] >= 0.216)
+peeled_a = peel_option_letter_from_figure_box((0.175, 0.154, 0.430, 0.222), letters, "A")
+check("option A crop starts after printed (A)", peeled_a[0] >= 0.205)
+peeled_b = peel_option_letter_from_figure_box((0.535, 0.136, 0.760, 0.224), letters, "B")
+check("option B crop starts after printed (B)", peeled_b[0] >= 0.568)
+already = peel_option_letter_from_figure_box((0.220, 0.154, 0.430, 0.222), letters, "A")
+check("tight option crop already past the letter stays put", already[0] == 0.220)
 
 # Option A–D: tall stack rejected; wide short Fischer row kept (mirrors crop_suggested_figures).
 from official_pyq_compare import (  # noqa: E402

@@ -333,7 +333,8 @@ export function cleanupBrokenStemDelimiters(text) {
     .replace(/\$\$\$+/g, '$$')
     .replace(/\$\\\$\$/g, '$$')
     .replace(/\$\\\$/g, '$')
-    .replace(/\$\$\s*\$(?=\\frac)/g, '$')
+    // Same-line only. `$$\n$\frac` is a closed display then the next inline formula (2021 P2 Math Q2).
+    .replace(/\$\$[ \t]*\$(?=\\frac)/g, '$')
     .replace(/\$\$A\s*=\s*\\begin\{bmatrix\}/g, '$$A=\\begin{bmatrix}')
     .replace(
       /Let\s*\\mathbf\{A\}\s*=\s*[^$\\]*\$\s*A=\\begin\{bmatrix\}/gi,

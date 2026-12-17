@@ -1011,6 +1011,56 @@ test('shared-paragraph MCQ siblings with different choices are not structure dup
   assert.equal(damage.size, 0, [...damage.values()].join(' | '))
 })
 
+test('FIITJEE \\\\item[] *13. markers cut the chemistry paragraph (2021 P2)', () => {
+  const ocr = [
+    '\\section*{CHEMISTRY}',
+    '\\section*{Paragraph}',
+    'The amount of energy required to break a bond is same as the amount of energy released when the same bond is formed. In gaseous state this is the bond dissociation energy.',
+    '\\item[] *1. Correct match of the C-H bonds is',
+    '(A) P-iii (B) P-i (C) P-iii (D) P-ii',
+    '\\item[] Sol.: A',
+    '\\item[] *2. For the following reaction CH4 and Cl2',
+    '\\item[] Sol.: D',
+  ].join('\n')
+  const admin = {
+    confirmedAt: 1,
+    subjectOrder: ['chemistry'],
+    numbering: 'continuous',
+    samePattern: true,
+    totalQuestions: 2,
+    pattern: {
+      rows: [{ from: 1, to: 2, type: 'single_correct', options: 4 }],
+      passages: '1-2',
+    },
+  }
+  const { slots, errors } = validateAdminFacts(admin)
+  assert.equal(errors.length, 0, errors.join(' '))
+  const cut = cutAdminPassagesFromOcr(ocr, slots)
+  assert.match(String(cut.get(slots[0].passage) || ''), /bond dissociation energy/)
+})
+
+test('solution numbers after Sol.: are not flagged as missing from the card (2021 P2 Q22)', () => {
+  const ocr =
+    'For the following reaction 2 X + Y the rate of reaction is k[X]. Two moles of X are mixed with one mole of Y. The correct statement(s) about the reaction is(are)\n(A) k is 13.86\n(B) half-life is 50s\n(C) rate at 50 s\n(D) rate at 100 s\n\\item[] Sol.: B,C,D\n2 K = 0.653 / 50\nK = 0.6932 / 100 = 6.332'
+  const card = {
+    text: 'For the following reaction 2 X + Y the rate of reaction is k[X]. Two moles of X are mixed with one mole of Y. The correct statement(s) about the reaction is(are)',
+    options: ['k is 13.86', 'half-life is 50s', 'rate at 50 s', 'rate at 100 s'],
+    questionType: 'multiple_correct',
+  }
+  const messages = reviewOfficialPyqCards([card], ocr, null, { cardsOnly: true }).messages.join('\n')
+  assert.doesNotMatch(messages, /OCR text is missing/)
+})
+
+test('a printed reaction equation is the scheme, so Quality does not ask for a figure (2021 P2 Q32)', () => {
+  const card = {
+    text: 'For the following reaction\n$$\\mathrm{CH}_{4}(\\mathrm{~g})+\\mathrm{Cl}_{2}(\\mathrm{~g}) \\xrightarrow{\\text { light }} \\mathrm{CH}_{3} \\mathrm{Cl}(\\mathrm{~g})+\\mathrm{HCl}(\\mathrm{~g})$$\nThe correct statement is',
+    options: ['Initiation is exothermic', 'Propagation with methyl is exothermic', 'Propagation with CH3Cl is endothermic', 'The reaction is exothermic'],
+    questionType: 'single_correct',
+  }
+  const messages = reviewOfficialPyqCards([card], '', null, { cardsOnly: true }).messages.join('\n')
+  assert.doesNotMatch(messages, /reaction scheme/)
+})
+
 test('greatest-integer [4x] inside inline math draws after repair (JEE Adv 2023 P2 Q6 style)', () => {
   const stem =
     'Let $f : (0, 1) \\to \\mathbb{R}$ be defined as $f(x)=[4x](x - \\frac{1}{4})^2 (x - \\frac{1}{2})$, where [x] denotes the greatest integer function.'

@@ -14,6 +14,7 @@ import {
   isMatrixGridCard,
 } from './matrixGridPyq.js'
 import { solutionIsOnlyPrintedKeyLine } from './printedAnswerKey.js'
+import { repairInstituteCardOptions } from './instituteSolutionsMatch.js'
 
 const OPENING = /^Then\b/
 
@@ -98,6 +99,8 @@ function cardHasFigure(q) {
   if (String(q?.questionImage ?? '').trim()) return true
   const blob = `${cardBlob(q)}\n${String(q?.passageText ?? '')}`
   if (/\\includegraphics|!\[[^\]]*\]\([^)]+\)|cdn\.mathpix/i.test(blob)) return true
+  // A printed reaction equation on the card is the scheme (2021 P2 Chem Q14 / Q22).
+  if (/\\xrightarrow|\\longrightarrow/.test(blob)) return true
   try {
     return /sheet-config|data-sheet|<svg\b/i.test(prepareTextForMathTextDisplay(String(q?.text ?? '')))
   } catch {
@@ -172,7 +175,7 @@ function passageHasFigure(passage) {
 
 /** Where one question's scan text ends: the next Q number, a section heading, the next stem/paragraph, the printed "Answer: [0.7 to 0.8]" / "Ans. +1" key, Sol., answer-key / solutions booklet, or a starred next item (*86.). */
 const QUESTION_END =
-  /\b[Qq]\s*\.?\s*\d{1,2}\b|\\item\s*\[\s*(?:\*?\s*[Qq]|\]\s*\*?\s*[Qq]\s*\.?\s*\d)|\\section\*?\{|\bSECTION\s*[-–]?\s*\d+\b|\bQuestion Stem\b|\b(?:Paragraph|PARAGRAPH)\b|\b(?:Answer|Ans)\.?\s*[:.]?\s*(?:\[|\(|\$|[+\u2212\uFF0B-]?\s*\d|[A-D]\b)|\bSol\.\s|\*\s*\d{1,2}\.|\bANSWER\s+KEY\b|\bSOLUTIONS?\s+TO\b|\n---\s*page\s*---/i
+  /\b[Qq]\s*\.?\s*\d{1,2}\b|\\item\s*\[\s*(?:\*?\s*[Qq]|\]\s*\*?\s*[Qq]\s*\.?\s*\d|\]\s*\*?\s*\d{1,2}|[0-9]{1,2}\s*\.)|\\section\*?\{|\bSECTION\s*[-–]?\s*\d+\b|\bQuestion Stem\b|\b(?:Paragraph|PARAGRAPH)\b|\b(?:Answer|Ans)\.?\s*[:.]?\s*(?:\[|\(|\$|[+\u2212\uFF0B-]?\s*\d|[A-D]\b)|\bSol(?:ution)?\.?\s*[:.]?(?:\s|$|[A-D0-9(])|\*\s*\d{1,2}\.|\bANSWER\s+KEY\b|\bSOLUTIONS?\s+TO\b|\n---\s*page\s*---/i
 
 /**
  * Two questions can open with the same words ("One mole of a monatomic ideal gas undergoes…"),
@@ -397,6 +400,15 @@ export function reviewOfficialPyqCards(questions, ocr = '', facts = null, checkO
     }
     const lost = nothingLost(q, ocr)
     if (lost) reasons.push(lost)
+    if (['numerical', 'integer', 'passage_integer'].includes(type) && filled(q?.options).length) {
+      reasons.push('An integer or numerical question should have no options')
+    }
+    if (/(?:^|\n)\s*\}\s*(?:\n|$)/.test(text)) {
+      reasons.push('A leftover brace from the page is still in the question')
+    }
+    if (repairInstituteCardOptions(q?.options)) {
+      reasons.push('An option still has another option glued on, or a limit option is split')
+    }
     if (/single_correct|multiple_correct|matrix_match/.test(type)) {
       // Confirmed paper facts name the option count; their own message says it.
       if (opts.length < 4 && !(slot?.options > 0)) reasons.push('An MCQ option is empty')

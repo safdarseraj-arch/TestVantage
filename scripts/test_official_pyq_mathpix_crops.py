@@ -71,6 +71,38 @@ with tempfile.TemporaryDirectory() as tmp:
     except opc.OriginalMissingError:
         check("paper without original is refused", True)
 
+    letter_doc = fitz.open()
+    letter_page = letter_doc.new_page(width=595, height=842)
+    letter_page.insert_text((108, 150), "(A)", fontsize=12, color=(0, 0, 0))
+    letter_page.draw_rect(fitz.Rect(150, 145, 250, 200), color=(0, 0, 0), fill=(0, 0, 0))
+    letter_bytes = letter_doc.tobytes()
+    letter_doc.close()
+    opc.save_original("opyq-letter", "letter.pdf", letter_bytes)
+    # Mathpix 250 DPI: page box covering (A) plus the structure.
+    letter_link = (
+        "https://cdn.mathpix.com/cropped/aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee-01.jpg"
+        "?height=220&width=520&top_left_y=480&top_left_x=360"
+    )
+    letter_cut = opc.crops_for_mathpix_links("opyq-letter", [letter_link])
+    letter_url = letter_cut["crops"][letter_link]
+    letter_x0 = float(letter_url.split("x0=")[1].split("&")[0])
+    check("Mathpix option crop starts after printed (A)", letter_x0 > 0.19)
+    letter_pix = fitz.Pixmap(opc.read_crop(letter_url.split("?")[0][len(opc.CROP_URL_PREFIX):]))
+    check(
+        "Mathpix option crop keeps the structure ink",
+        letter_pix.pixel(letter_pix.width // 2, letter_pix.height // 2)[:3] == (0, 0, 0),
+    )
+    suggested = opc.crop_suggested_figures(
+        "opyq-letter",
+        [1],
+        [{"place": "A", "page": 1, "box_2d": [165, 165, 260, 460]}],
+    )
+    opt_urls = (suggested.get("options") or [[]])[0]
+    opt_url = opt_urls[0] if opt_urls else ""
+    check("suggested option A crop is cut", bool(opt_url))
+    opt_x0 = float(opt_url.split("x0=")[1].split("&")[0])
+    check("suggested option A crop starts after printed (A)", opt_x0 > 0.19)
+
     # Question Bank uploads have no original PDF: the picture is downloaded while its link still loads.
     jpg = fitz.Pixmap(fitz.csRGB, fitz.IRect(0, 0, 40, 20), False)
     jpg.set_rect(jpg.irect, (10, 20, 30))

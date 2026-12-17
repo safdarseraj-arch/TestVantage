@@ -33,6 +33,7 @@ import {
   getOfficialPyqPendingOcrText,
   getOfficialPyqPendingPaper,
   listOfficialPyqPendingSummaries,
+  officialPyqCardIsMachineEdited,
   updateOfficialPyqPendingPaper,
 } from './officialPyqPendingStore.js'
 import { peelOfficialPyqCardForDisplay } from './passage.js'
@@ -89,6 +90,7 @@ import {
   healMissingOfficialPyqSlotsFromSolutionsOcr,
   maybeRebuildPendingFromSolutionsOcr,
   ocrLooksLikeInstituteSolutionsBooklet,
+  realignOfficialPyqCardsFromInstituteOcr,
   rebuildOfficialPyqFromInstituteSolutionsOcr,
 } from './officialPyqInstituteSolutions.js'
 import {
@@ -135,8 +137,10 @@ import {
   instituteSolutionDirtyReason,
   instituteSolutionLooksLikeRawPdf,
   peelGluedNextPassageFromSolution,
+  readInstituteSolutions,
   salvageInstituteSolutionBody,
 } from './instituteSolutionsParse.js'
+import { repairInstituteCardOptions, unlabeledFigureOptions } from './instituteSolutionsMatch.js'
 import { wrapBareLatexRuns } from './wrapBareLatexRuns.js'
 import { stripTrailingPyqSectionHeader } from './bulkExtractClean.js'
 
@@ -305,7 +309,7 @@ function hasScrapOption(q) {
   return scrapOpt || leftovers || blank || repeats || cut
 }
 
-export const LOCAL_QUALITY_REVISION = 49
+export const LOCAL_QUALITY_REVISION = 59
 const MAX_QUALITY_PASSES = 4
 const SAME_CHECK = 'banner-v4'
 const RECHECK_ONCE = new Set([
@@ -541,6 +545,58 @@ function lostClosingLines(card, fresh) {
 function stemLostOcrQuestion(q, fresh) {
   if (!fresh || q?.adminEdited === true || q?.adminApproved === true || isMatrixGridCard(q)) return false
   return lostClosingLines(q, fresh).length > 0
+}
+
+/** Printed fill-in blanks, in order. `$\_\_\_\_$` is the scan form; a later heal may rewrite it as `____`. */
+const ANSWER_BLANK_RE = /\$\\_\\_\\_\\_\$|\$____\$|(?:\\_){3,}|_{3,}/g
+
+function answerBlankTokens(text) {
+  return String(text ?? '').match(ANSWER_BLANK_RE) || []
+}
+
+/** True when the scan still prints a blank and the card rewrote that same blank. */
+function scanAnswerBlankRewritten(q, fresh) {
+  if (!fresh || cardLockedAsHandEdit(q) || q?.adminApproved === true || isMatrixGridCard(q)) return false
+  for (const key of ['text', 'passageText']) {
+    const want = answerBlankTokens(fresh?.[key])
+    const have = answerBlankTokens(q?.[key])
+    if (want.length && want.length === have.length && want.some((tok, i) => tok !== have[i])) return true
+  }
+  return false
+}
+
+/** Put the scan's own blank spelling back. Does not invent a missing blank. */
+function withScanAnswerBlankRestored(q, fresh) {
+  if (!q || !scanAnswerBlankRewritten(q, fresh)) return q
+  let next = q
+  for (const key of ['text', 'passageText']) {
+    const want = answerBlankTokens(fresh?.[key])
+    const have = answerBlankTokens(next?.[key])
+    if (!want.length || want.length !== have.length || want.every((tok, i) => tok === have[i])) continue
+    let i = 0
+    const text = String(next?.[key] ?? '').replace(ANSWER_BLANK_RE, () => want[i++] ?? '')
+    if (text !== String(next?.[key] ?? '')) next = { ...next, [key]: text }
+  }
+  return next
+}
+
+/** Fresh split card for this slot, used to put a rewritten answer blank back. */
+function freshPrintedCard(q, ocr) {
+  const slot = Number(q?.printedNumber) || 0
+  if (!(slot > 0)) return null
+  const subject = String(q?.subject ?? '')
+    .trim()
+    .toLowerCase()
+  return (
+    freshCardsFromOcr(ocr).find((item) => {
+      if (Number(item?.printedNumber) !== slot) return false
+      const other = String(item?.subject ?? '')
+        .trim()
+        .toLowerCase()
+      if (subject && other && other !== subject) return false
+      return ocrBodyMatchesStoredStem(item?.text, q?.text)
+    }) || null
+  )
 }
 
 /** A question never opens in lower case; the scan dropped its first letter or number. */
@@ -829,7 +885,12 @@ const HAND_SOLUTION_SOURCES = new Set(['manual', 'admin_edit'])
 const SOLUTION_CUE_RE = /\\therefore|\b(?:Hence|Therefore|Thus|we get|we have)\b/
 const LONG_OPTION_CHARS = 350
 
+function cardLockedAsHandEdit(q) {
+  return q?.adminEdited === true && !officialPyqCardIsMachineEdited(q)
+}
+
 function solutionIsHandWritten(q) {
+  if (officialPyqCardIsMachineEdited(q)) return false
   return q?.adminEdited === true || HAND_SOLUTION_SOURCES.has(String(q?.solutionSource ?? ''))
 }
 
@@ -936,6 +997,9 @@ function sameSolutionBody(saved, printed) {
 function printedSolutionWasChanged(q, fresh) {
   if (!fresh || fresh.solutionSource !== 'from_paper' || !String(fresh.solution ?? '').trim()) return false
   if (solutionIsHandWritten(q) || q?.adminApproved === true) return false
+  // Booklet OCR reprints every subject as Q.1… A scan split that matches only the printed
+  // number puts Physics Sol. on Chemistry / Maths (2021 P2). Keep the institute Sol.
+  if (String(q?.solutionSource ?? '') === 'institute' && String(q?.solution ?? '').trim()) return false
   const saved = String(q?.solution ?? '')
   const printed = String(fresh.solution ?? '')
   // OCR chrome like `\item[]` normalizes to empty — not a real printed Sol. to put back
@@ -1282,7 +1346,119 @@ function listLayoutDropsPicture(q) {
   return pictures.some((url) => !drawn.has(url))
 }
 
+function pictureCount(text) {
+  const s = String(text ?? '')
+  const md = (s.match(/!\[[^\]]*\]\(/g) || []).length
+  const ig = (s.match(/\\includegraphics/g) || []).length
+  const crops = (s.match(/\/original\/crops\//g) || []).length
+  return Math.max(md, ig, crops)
+}
+
+function optionWords(opts) {
+  return (Array.isArray(opts) ? opts : [])
+    .join(' ')
+    .replace(/\\includegraphics(?:\[[^\]]*\])?\{[^}]*\}|!\[[^\]]*\]\([^)]*\)|https?:\/\/\S+|\/api\/\S+/gi, ' ')
+    .toLowerCase()
+    .match(/[a-z]{5,}/g)
+}
+
+/** Booklet card drifted from the stored solutions OCR: wrong options, flat vectors, lost drawings. */
+function instituteBookletMismatchReason(q, ocr) {
+  const scan = String(ocr ?? '')
+  if (scan.length < 80) return ''
+  const text = String(q?.text ?? '')
+  const opts = Array.isArray(q?.options) ? q.options.map((o) => String(o ?? '')) : []
+  const type = String(q?.questionType ?? '')
+  const matchCard = /matrix_match|matching/.test(type) || /\bList-I\b/i.test(text)
+  const figures = matchCard ? null : unlabeledFigureOptions(text)
+  if (figures) {
+    const have = opts.join('\n')
+    const already = figures.options.every((opt) => have.includes(opt.replace(/^\\includegraphics\{|\}$/g, '')))
+    const cropped = opts.filter((o) => /\\includegraphics|cdn\.mathpix|\/original\/crops\//i.test(o)).length >= 4
+    if (!already && !cropped) {
+      return 'The printed figure options are still in the question; they are put in A–D'
+    }
+  }
+  const cardBlob = `${text}\n${opts.join('\n')}`
+  if (/\\overline\{\\mathrm\{O[A-Za-z]/.test(cardBlob) && !/\\overrightarrow\{\\mathrm\{O[A-Za-z]/.test(cardBlob)) {
+    const needle = text.replace(/\$[^$]*\$/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 28)
+    const at = needle.length >= 12 ? scan.indexOf(needle) : -1
+    const window = at >= 0 ? scan.slice(Math.max(0, at - 40), at + 1600) : ''
+    if (/\\overrightarrow\{\\mathrm\{O[A-Za-z]/.test(window)) {
+      return 'The printed vector arrows were turned into bars; they are put back from the stored scan'
+    }
+  }
+  try {
+    if (!ocrLooksLikeInstituteSolutionsBooklet(scan)) return ''
+    const read = readInstituteSolutions(scan)
+    const slot = Number(q?.printedNumber) || 0
+    const subject = String(q?.subject ?? '').toLowerCase()
+    const entry = slot && subject ? read?.entries?.get(`${subject}:${slot}`) : null
+    if (!entry) return ''
+    const bookOpts = unlabeledFigureOptions(entry.question)?.options || []
+    const haveWords = optionWords(opts)
+    const bookWords = optionWords(bookOpts.length ? bookOpts : [])
+    if (!bookOpts.length && haveWords && haveWords.length >= 4) {
+      const bookText = String(entry.question ?? '').toLowerCase()
+      const hit = haveWords.filter((w) => bookText.includes(w)).length
+      if (hit / haveWords.length < 0.34) {
+        return 'The options on this card are not the ones printed with this question'
+      }
+    }
+    if (bookWords && bookWords.length >= 4 && haveWords && haveWords.length >= 4) {
+      const bookSet = new Set(bookWords)
+      const hit = haveWords.filter((w) => bookSet.has(w)).length
+      if (hit / haveWords.length < 0.34) {
+        return 'The options on this card are not the ones printed with this question'
+      }
+    }
+    const bookFigs = pictureCount(entry.solution)
+    const haveFigs = pictureCount(q?.solution)
+    if (bookFigs >= 1 && haveFigs < bookFigs) {
+      return 'The solution lost a printed drawing; it is put back from the stored scan'
+    }
+    const bookSol = String(entry.solution ?? '')
+    const haveSol = String(q?.solution ?? '')
+    if (bookSol.trim().length > 40 && haveSol.trim().length > 20) {
+      const solWords = (value) =>
+        String(value ?? '')
+          .toLowerCase()
+          .replace(/!\[[^\]]*\]\([^)]*\)|\\includegraphics(?:\[[^\]]*\])?\{[^}]*\}|https?:\/\/\S+|\/api\/\S+/gi, ' ')
+          .replace(/\$[^$]*\$/g, ' ')
+          .replace(/\\[a-zA-Z]+/g, ' ')
+          .replace(/[^a-z0-9]+/g, ' ')
+          .trim()
+          .split(/\s+/)
+          .filter((w) => w.length > 3 && w !== 'aligned' && w !== 'begin' && w !== 'end')
+      const left = new Set(solWords(bookSol))
+      const right = [...new Set(solWords(haveSol))]
+      if (left.size && right.length) {
+        const hit = right.filter((w) => left.has(w)).length
+        if (hit / Math.min(left.size, right.length) < 0.25) {
+          return 'The solution on this card is not the one printed with this question'
+        }
+      }
+    }
+  } catch {
+    /* booklet read is optional */
+  }
+  return ''
+}
+
 function cardDamageReason(q, fresh, passageLostFigure, solutionRules = true, items = [], ocr = '') {
+  if (/(?:^|\n)\s*\}\s*(?:\n|$)/.test(String(q?.text ?? ''))) {
+    return 'A leftover brace from the page is still in the question'
+  }
+  const typeNow = String(q?.questionType ?? '').toLowerCase()
+  if (/^(?:numerical|integer|passage_integer)$/.test(typeNow) && Array.isArray(q?.options) && q.options.length) {
+    return 'A number-answer question still has option boxes'
+  }
+  if (scanAnswerBlankRewritten(q, fresh)) {
+    return 'The printed answer blank was rewritten; it is put back from the scan'
+  }
+  if (repairInstituteCardOptions(q?.options)) {
+    return 'An option still has another option glued on, or a limit option is split'
+  }
   if (answerLabelWithoutAnswer(q)) {
     return `The card is marked “${ANSWER_CLAIMS[q.answerSource]}”, and no answer is saved`
   }
@@ -1293,6 +1469,8 @@ function cardDamageReason(q, fresh, passageLostFigure, solutionRules = true, ite
   if (printed) return printed
   const instituteSol = instituteSolutionDirtyReason(q?.solution)
   if (instituteSol) return instituteSol
+  const bookletMiss = instituteBookletMismatchReason(q, ocr)
+  if (bookletMiss) return bookletMiss
   // Code-only P–S options beat a junk printed-key solution on the same card (2014 P2 Q40
   // before-persist). Auto-fix still heals the solution; matchListReason reports the codes.
   if (
@@ -1378,7 +1556,15 @@ function withInstituteSolutionRepaired(q) {
     return next
   }
   if (cleaned === raw.trim() || cleaned === raw) {
-    return repairTruncatedSolutionTeX(q)
+    const kept = repairTruncatedSolutionTeX(q)
+    if (
+      String(q?.solutionSource ?? '') === 'institute' &&
+      String(q?.solution ?? '').trim().length > 40 &&
+      !String(kept?.solution ?? '').trim()
+    ) {
+      return q
+    }
+    return kept
   }
   // Prefer a version that no longer shows raw commands.
   if (
@@ -1391,7 +1577,17 @@ function withInstituteSolutionRepaired(q) {
   const candidate = { ...q, solution: cleaned }
   // Healed text still cannot draw (e.g. closed $$ but truncated `\cot ^`) — clear scrap.
   if (mathDrawFailure(cleaned) || visibleLatexSourceHits(cleaned).length > 0) {
-    return repairTruncatedSolutionTeX(candidate)
+    const kept = repairTruncatedSolutionTeX(candidate)
+    // Printed booklet working stays; wiping it made Quality flag "solution changed"
+    // and the next realign put the broken OCR back (2021 P2 Q28).
+    if (
+      String(q?.solutionSource ?? '') === 'institute' &&
+      String(cleaned).trim().length > 40 &&
+      !String(kept?.solution ?? '').trim()
+    ) {
+      return candidate
+    }
+    return kept
   }
   return candidate
 }
@@ -1433,6 +1629,60 @@ function cardDamageReasons(questions, ocr, solutionRules = true, structureCodes 
     if (reason) out.set(i, reason)
   })
   return out
+}
+
+/** Put the booklet solution back when this card lost its drawing or kept another question's working. */
+function withBookletSolutionRestored(q, ocr) {
+  if (!q || typeof q !== 'object' || q.adminApproved === true) return q
+  if (cardLockedAsHandEdit(q) && String(q.solutionSource ?? '') === 'admin_edit') return q
+  const scan = String(ocr ?? '')
+  if (scan.length < 80 || !ocrLooksLikeInstituteSolutionsBooklet(scan)) return q
+  const slot = Number(q.printedNumber) || 0
+  const subject = String(q.subject ?? '')
+    .trim()
+    .toLowerCase()
+  if (!(slot > 0) || !subject) return q
+  let entry = null
+  try {
+    entry = readInstituteSolutions(scan)?.entries?.get(`${subject}:${slot}`) || null
+  } catch {
+    return q
+  }
+  const book = String(entry?.solution ?? '')
+  if (!book.trim()) return q
+  const have = String(q.solution ?? '')
+  const bookFigs = pictureCount(book)
+  const haveFigs = pictureCount(have)
+  const missingFig = bookFigs >= 1 && haveFigs < bookFigs
+  const wordsOf = (value) =>
+    String(value ?? '')
+      .toLowerCase()
+      .replace(/!\[[^\]]*\]\([^)]*\)|\\includegraphics(?:\[[^\]]*\])?\{[^}]*\}|https?:\/\/\S+|\/api\/\S+/gi, ' ')
+      .replace(/\$[^$]*\$/g, ' ')
+      .replace(/\\[a-zA-Z]+/g, ' ')
+      .replace(/[^a-z0-9]+/g, ' ')
+      .trim()
+      .split(/\s+/)
+      .filter((w) => w.length > 3 && w !== 'aligned' && w !== 'begin' && w !== 'end')
+  const left = new Set(wordsOf(book))
+  const right = [...new Set(wordsOf(have))]
+  const overlap =
+    left.size && right.length ? right.filter((w) => left.has(w)).length / Math.min(left.size, right.length) : 0
+  const wrong = book.trim().length > 40 && have.trim().length > 20 && overlap < 0.25
+  if (!missingFig && !wrong && have.trim()) return q
+  let solution = cleanInstituteSolutionBody(book) || book
+  try {
+    solution = healInstituteSolutionMath(wrapBareLatexRuns(solution)).trim() || solution
+  } catch {
+    /* keep the cleaned booklet solution */
+  }
+  if (!String(solution).trim()) return q
+  return {
+    ...q,
+    solution,
+    solutionSource: 'institute',
+    solutionInstitute: solution,
+  }
 }
 
 /**
@@ -1500,10 +1750,12 @@ function withDamageRepaired(q, fresh, siblingPassage, items = [], ocr = '') {
   // Still strip booklet-cover bleed and clear options wrongly glued onto numericals.
   if (isInstituteOcrCard(next)) {
     next = withInstituteBookletStemTidy(next)
+    next = withMathDrawRepaired(next)
+    next = withInstituteSolutionRepaired(next)
     if (siblingPassage && !FIGURE_IN_TEXT_RE.test(String(next.passageText ?? ''))) {
       next = { ...next, passageText: siblingPassage }
     }
-    return next
+    return withBookletSolutionRestored(next, ocr)
   }
   next = withStemLeaksRepaired(next, fresh, items, ocr)
   const unnumbered = stemWithoutPrintedNumber(next, ocr)
@@ -1514,6 +1766,10 @@ function withDamageRepaired(q, fresh, siblingPassage, items = [], ocr = '') {
   if (withoutOptions) next = { ...next, text: withoutOptions }
   const split = gluedOptionsSplit(next)
   if (split) next = { ...next, options: split }
+  const unglued = repairInstituteCardOptions(next.options)
+  if (unglued) next = { ...next, options: unglued }
+  const bareBrace = String(next.text ?? '').replace(/\n[ \t]*\}[ \t]*\n/g, ' ')
+  if (bareBrace !== String(next.text ?? '')) next = { ...next, text: bareBrace }
   const once = stemWithoutRepeatedPictures(next.text)
   if (once) next = { ...next, text: once }
   next = dropOptionFigureRepeatingStem(next)
@@ -1559,7 +1815,7 @@ function withDamageRepaired(q, fresh, siblingPassage, items = [], ocr = '') {
   // fresh stem cannot leave the card as one smashed paragraph.
   next = withStructuredListLinesRestored(next)
   if (siblingPassage && !FIGURE_IN_TEXT_RE.test(String(next.passageText ?? ''))) next = { ...next, passageText: siblingPassage }
-  return next
+  return withBookletSolutionRestored(next, ocr)
 }
 
 const optionKey = (text) => String(text ?? '').replace(/\s+/g, ' ').trim()
@@ -1886,11 +2142,16 @@ function isInstituteOcrCard(q) {
 function withInstituteBookletStemTidy(q) {
   if (!q || typeof q !== 'object') return q
   let next = q
-  const text = stripTrailingPyqSectionHeader(String(next.text ?? ''))
+  let text = stripTrailingPyqSectionHeader(String(next.text ?? ''))
+  const unbraced = text.replace(/\n[ \t]*\}[ \t]*\n/g, ' ').replace(/(?:^|\n)[ \t]*\}[ \t]*(?=\n|$)/g, '\n')
+  if (unbraced !== text) text = unbraced.replace(/[ \t]+\n/g, '\n').replace(/\n{3,}/g, '\n\n').trim()
   if (text && text !== String(next.text ?? '')) next = { ...next, text }
   const type = String(next.questionType ?? '').toLowerCase()
   if (/^(?:numerical|integer|passage_integer)$/.test(type) && Array.isArray(next.options) && next.options.length) {
     next = { ...next, options: [] }
+  } else {
+    const fixed = repairInstituteCardOptions(next.options)
+    if (fixed) next = { ...next, options: fixed }
   }
   return next
 }
@@ -2000,9 +2261,34 @@ function withEmptySmilesRepaired(q, ocr) {
  * restored figures and List-II rows.
  */
 function repairFailingCard(q, ocr) {
-  if (q?.adminEdited === true || isMatrixGridCard(q)) return q
-  // Institute OCR cards: only tidy booklet bleed / numerical options — never re-split from scan OCR.
-  if (isInstituteOcrCard(q)) return withInstituteBookletStemTidy(q)
+  if (isMatrixGridCard(q)) return q
+  // Hand-typed solutions stay. A cheap local repair mark is not a hand edit.
+  if (cardLockedAsHandEdit(q) && String(q?.solutionSource ?? '') === 'admin_edit') return q
+  // Institute OCR cards: never re-split the booklet as a scan, but still heal math and empty drawings.
+  if (isInstituteOcrCard(q) || (q?.adminEdited === true && String(q?.solutionSource ?? '') === 'institute')) {
+    let next = withMathDrawRepaired(withEmptySmilesRepaired(withInstituteBookletStemTidy(q), ocr))
+    next = withInstituteSolutionRepaired(next)
+    try {
+      const healed = healUploadQuestionCard(next, ocr)
+      const shown = peelOfficialPyqCardForDisplay(healed, ocr)
+      const curSol = String(next.solution ?? '')
+      const nextSol = String(shown?.solution ?? healed?.solution ?? '')
+      if (
+        nextSol.trim() &&
+        nextSol !== curSol &&
+        visibleLatexSourceHits(nextSol).length === 0 &&
+        !mathDrawFailure(nextSol) &&
+        (visibleLatexSourceHits(curSol).length > 0 || Boolean(mathDrawFailure(curSol)))
+      ) {
+        next = { ...next, solution: nextSol, solutionSource: next.solutionSource || 'institute' }
+      }
+    } catch {
+      /* keep the wrapped card */
+    }
+    // Booklet heal can drop the dollars around `$\_\_\_\_$` (2021 P2 Q17, Q19).
+    return withScanAnswerBlankRestored(withBookletSolutionRestored(next, ocr), freshPrintedCard(next, ocr))
+  }
+  if (cardLockedAsHandEdit(q)) return q
   let next = { ...applyStoredOcrCardFixes(q, ocr) }
   next = fillMissingPyqMcqOptions(next, ocr)
   // fillMissing already peels wide stacked plates; keep a second pass after OCR fixes
@@ -2208,7 +2494,12 @@ function repairFailingCard(q, ocr) {
       /* keep the card; the scan slice did not display cleanly */
     }
   }
-  return cardSignature(next) === cardSignature(q) ? q : next
+  next = withBookletSolutionRestored(next, ocr)
+  // A scan rebuild can clear empty option boxes and still rewrite `$\_\_\_\_$` as `____` (2025 P2 Q11).
+  next = withScanAnswerBlankRestored(next, freshPrintedCard(next, ocr))
+  const same =
+    cardSignature(next) === cardSignature(q) && String(next?.solution ?? '') === String(q?.solution ?? '')
+  return same ? q : next
 }
 
 function cleanCard(q, ocr) {
@@ -2371,6 +2662,11 @@ export function repairOfficialPyqUntilQuality(paper) {
         questionsChanged = true
       }
     }
+    const keptBlank = withScanAnswerBlankRestored(questions[index], fresh)
+    if (keptBlank !== questions[index]) {
+      questions[index] = keptBlank
+      questionsChanged = true
+    }
     const view = cleanCard(questions[index], ocr)
     const adopted =
       questions[index]?.adminApproved === true ? adoptLeftoverFixes(questions[index]) : adoptKnownFixes(questions[index], view, ocr)
@@ -2451,7 +2747,10 @@ export function repairOfficialPyqUntilQuality(paper) {
     for (const go of failedGoTo) {
       const index = go - 1
       if (questions[index]?.adminApproved === true || codeOnly.has(go)) continue
-      const repaired = repairFailingCard(questions[index], ocr)
+      const repaired = withScanAnswerBlankRestored(
+        repairFailingCard(questions[index], ocr),
+        freshCardFor(questions, index, ocr),
+      )
       if (repaired !== questions[index]) {
         questions[index] = repaired
         cleaned.delete(index)
@@ -2598,6 +2897,18 @@ export function persistOfficialPyqQualityRun(paper) {
           ocr = getOfficialPyqPendingOcrText(paper.id) || String(full?.preparedText ?? '')
         }
       }
+    }
+    try {
+      const aligned = realignOfficialPyqCardsFromInstituteOcr(full.id, {
+        institute: full.instituteSolutions?.institute || full.sourceLabel,
+        ocrText: ocr,
+      })
+      if (aligned.ok && aligned.changed > 0 && aligned.paper) {
+        full = getOfficialPyqPendingPaper(paper.id) || aligned.paper
+        ocr = getOfficialPyqPendingOcrText(paper.id) || String(full?.preparedText ?? '') || ocr
+      }
+    } catch {
+      /* realign is best-effort; quality still checks the saved cards */
     }
   }
   // Even after an institute booklet rebuild (which skips a full OCR re-split), fill
@@ -2763,6 +3074,13 @@ export function persistOfficialPyqQualityRun(paper) {
         .map((q, i) => {
           if (!stored[i]) return -1
           if (hasScrapOption(stored[i]) && !hasScrapOption(q)) return i
+          if (
+            officialPyqCardIsMachineEdited(stored[i]) &&
+            repairInstituteCardOptions(stored[i]?.options) &&
+            !repairInstituteCardOptions(q?.options)
+          ) {
+            return i
+          }
           if (scanDamageRepaired(stored[i], q)) return i
           if (instituteSolutionDirtyReason(stored[i]?.solution) && !instituteSolutionDirtyReason(q?.solution)) return i
           if (dropOptionFigureRepeatingStem(stored[i]) !== stored[i] && dropOptionFigureRepeatingStem(q) === q) return i
@@ -2835,6 +3153,46 @@ export function persistOfficialPyqQualityRun(paper) {
     if (cleaned !== saved.questions) {
       saved = updateOfficialPyqPendingPaper(full.id, { questions: cleaned }) || saved
       questionsChanged = true
+    }
+  }
+  // Quality repair can put a wrong from-paper Sol. back on a booklet card. Realign again.
+  if (saved && status === 'pending_review' && ocrLooksLikeInstituteSolutionsBooklet(ocr)) {
+    try {
+      const aligned = realignOfficialPyqCardsFromInstituteOcr(saved.id, {
+        institute: saved.instituteSolutions?.institute || saved.sourceLabel,
+        ocrText: ocr,
+      })
+      if (aligned.ok && aligned.changed > 0 && aligned.paper) {
+        saved = getOfficialPyqPendingPaper(saved.id) || aligned.paper
+        questionsChanged = true
+      }
+      // Realign can put a dirty booklet Sol. back. Heal the stored cards, then mark.
+      if (saved && Array.isArray(saved.questions)) {
+        const healed = saved.questions.map((q) => {
+          if (!q || q.adminApproved === true) return q
+          if (
+            String(q.solutionSource ?? '') !== 'institute' &&
+            String(q.typeSource ?? '') !== 'institute_ocr' &&
+            !officialPyqCardIsMachineEdited(q)
+          ) {
+            return q
+          }
+          return repairFailingCard(q, ocr || String(saved.preparedText ?? ''))
+        })
+        const source = ocr || String(saved.preparedText ?? '')
+        const kept = healed.map((q, index) => withScanAnswerBlankRestored(q, freshCardFor(healed, index, source)))
+        const same =
+          kept.length === saved.questions.length &&
+          kept.every((q, i) => JSON.stringify(q) === JSON.stringify(saved.questions[i]))
+        if (!same) {
+          saved = updateOfficialPyqPendingPaper(saved.id, { questions: kept }) || saved
+          questionsChanged = true
+        }
+        const quality = localOfficialPyqQualityCheck({ ...saved, preparedText: ocr || saved.preparedText })
+        saved = updateOfficialPyqPendingPaper(saved.id, { localQuality: quality }) || saved
+      }
+    } catch {
+      /* keep the quality mark */
     }
   }
   if (saved?.localQuality) {

@@ -108,6 +108,7 @@ import {
   replaceConflictingStemFromOcr,
 } from './passage.js'
 import { stemLooksIncompleteOnDisplay } from './sanitizeStemForDisplay.js'
+import { repairInstituteCardOptions } from './instituteSolutionsMatch.js'
 import { visibleLatexSourceHits } from './visibleLatexSource.js'
 import {
   cutPrintedSolutionTail,
@@ -1249,6 +1250,7 @@ function dropStolenSolutionFiguresBySpan(solution, source, printedNumber, map, s
   let next = t
   for (const url of urls) {
     if (isOriginalCropUrl(url)) continue
+    if (urlInsideThisSolutionBlock(src, url, t)) continue
     if (solutionLocallyOwnsUrl(t, url)) continue
     const atInSpan = span.length >= 80 ? indexOfMathpixUrl(span, url) : 0
     // End-section Sol. crops are often outside the stem span — only drop when
@@ -1291,10 +1293,10 @@ function dropStolenSolutionFiguresBySpan(solution, source, printedNumber, map, s
       .replace(/\\[a-zA-Z]+/g, ' ')
       .replace(/[{}&]/g, ' ')
       .replace(/\s+/g, '')
-    // No real Sol. prose between the crop and the next Q → crop belongs to that stem.
-    if (prose.length < 20) {
-      const solClaimsFig = /\b(?:figure|diagram|graph|shown below|as shown)/i.test(t)
-      if (!(solClaimsFig && solAt >= 0 && atSrc > solAt)) next = stripUrlFromStem(next, url)
+    // Crop just before the next Q stays when that stem does not claim a drawing
+    // (2021 P2 solution diagrams). Drop it only for the next stem's own figure.
+    if (prose.length < 20 && nextStemClaimsTrailingFigure(region, atSrc, t)) {
+      next = stripUrlFromStem(next, url)
     }
   }
   return next.replace(/\n{3,}/g, '\n\n').trim()
@@ -1405,13 +1407,19 @@ function dropStolenFigures(stem, source, printedNumber, map, { passage = false }
  * before the next question marker — classic two-column glue (S2 Q36 tension Sol.
  * pulled Q37's circuit stem crop).
  */
-function mathpixUrlGluedBeforeNextQuestion(hay, urlAt) {
+function solutionMentionsDrawing(text) {
+  return /\b(?:figure|diagram|graph|circuit|shown below|as shown|refer to figure)\b/i.test(String(text ?? ''))
+}
+
+/**
+ * A crop just before the next question is stolen only when that next stem is the
+ * one that names a drawing and this solution does not. FIITJEE often prints the
+ * solution diagram immediately before the next question (2021 P2 Q9/Q11/Q18).
+ */
+function nextStemClaimsTrailingFigure(hay, urlAt, solution) {
   if (urlAt < 0) return false
   const t = String(hay ?? '')
-  const from = urlAt
-  // Skip past this image's markdown / includegraphics so we measure real Sol. prose.
-  // urlAt is the URL start (inside ![]( or \includegraphics{): skip the URL itself and its closer.
-  let i = from
+  let i = urlAt
   const urlTok = t.slice(i).match(/^[^\s)}]*/)
   if (urlTok) i += urlTok[0].length
   if (t[i] === ')' || t[i] === '}') i += 1
@@ -1427,7 +1435,41 @@ function mathpixUrlGluedBeforeNextQuestion(hay, urlAt) {
     .replace(/\\[a-zA-Z]+/g, ' ')
     .replace(/[{}&]/g, ' ')
     .replace(/\s+/g, '')
-  return between.length < 20
+  if (between.length >= 20) return false
+  const nextStem = tail.slice(nextQ, nextQ + 360)
+  const nextSol = nextStem.search(/(?:^|\n)\s*(?:\\item\s*\[\s*\]\s*)?(?:Sol\.|Solution\s*:)/i)
+  const stemOnly = nextSol >= 0 ? nextStem.slice(0, nextSol) : nextStem
+  return solutionMentionsDrawing(stemOnly) && !solutionMentionsDrawing(solution)
+}
+
+function mathpixUrlGluedBeforeNextQuestion(hay, urlAt, solution = '') {
+  return nextStemClaimsTrailingFigure(hay, urlAt, solution)
+}
+
+/**
+ * Shared pair working (2021 P2 Sol. 15-16) is printed after both questions.
+ * A crop inside that working belongs to the earlier child even though the next
+ * question marker comes first.
+ */
+function urlInsideThisSolutionBlock(src, url, solution) {
+  const head = String(solution ?? '')
+    .replace(/!\[[^\]]*\]\([^)]*\)|\\includegraphics(?:\[[^\]]*\])?\{[^}]*\}/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 28)
+  if (head.length < 16) return false
+  const loose = head.replace(/[.*+?^${}()|[\]\\]/g, '\\$&').replace(/ /g, '\\s+')
+  const hit = String(src ?? '').match(new RegExp(loose))
+  const at = hit && hit.index != null ? hit.index : -1
+  if (at < 0) return false
+  const urlAt = indexOfMathpixUrl(src, url)
+  if (urlAt < at) return false
+  const nextQ = nextQuestionMarkerAfter(src, at + head.length)
+  if (nextQ >= 0 && urlAt >= nextQ) return false
+  // Only a crop sitting on the next stem is stolen. A later circuit question
+  // after shared pair working does not take this solution's diagrams.
+  if (nextStemClaimsTrailingFigure(src, urlAt, solution)) return false
+  return true
 }
 
 /**
@@ -1450,15 +1492,10 @@ function mathpixUrlOwnedByNextQuestion(src, url, printedNumber) {
   if (localUrlAt < 0) return false
   const nextQAt = nextQuestionMarkerAfter(t, cardAt + 2)
   const solRe = /(?:^|\n)\s*(?:\\item\s*\[\s*\]\s*)?(?:Sol\.|Solution\s*:)/i
-  const afterCard = t.slice(cardAt)
-  const solRel = afterCard.search(solRe)
-  const solAt = solRel >= 0 ? cardAt + solRel : -1
   // URL sits after the next question marker → belongs to that stem (or later).
+  // A crop still before that marker is this solution's drawing, even when it is
+  // printed near the end of the working (2021 P2). Closeness alone is not theft.
   if (nextQAt >= 0 && atInSrc >= nextQAt && atInSrc <= cardAt + 9000) return true
-  // Next-Q marker closer to the URL than this card's Sol. → glued next-stem crop.
-  if (nextQAt >= 0 && solAt >= 0 && Math.abs(atInSrc - nextQAt) < Math.abs(atInSrc - solAt)) {
-    return true
-  }
   // URL in next card's stem window (before that card's Sol.).
   if (nextQAt >= 0 && atInSrc > nextQAt && atInSrc <= cardAt + 9000) {
     const nextSolRel = t.slice(nextQAt).search(solRe)
@@ -1504,6 +1541,7 @@ function dropStolenSolutionFigures(solution, source, printedNumber, map, stemPro
   let next = t
   for (const url of urls) {
     if (isOriginalCropUrl(url)) continue
+    if (urlInsideThisSolutionBlock(src, url, t)) continue
     // Worked Sol. that names the drawing keeps its own crop (2022 P1 Q3 Venn, Q51 graphs).
     if (solutionLocallyOwnsUrl(t, url)) continue
     const inSpan = span.length >= 80 ? indexOfMathpixUrl(span, url) >= 0 : true
@@ -1521,13 +1559,13 @@ function dropStolenSolutionFigures(solution, source, printedNumber, map, stemPro
     }
     if (inSpan) {
       const atInSol = indexOfMathpixUrl(solRegion, url)
-      if (atInSol >= 0 && mathpixUrlGluedBeforeNextQuestion(solRegion, atInSol)) {
+      if (atInSol >= 0 && mathpixUrlGluedBeforeNextQuestion(solRegion, atInSol, t)) {
         next = stripUrlFromStem(next, url)
         continue
       }
     }
     // Full-source fallback when the card span cut the next-Q marker off.
-    if (atInSrc >= 0 && mathpixUrlGluedBeforeNextQuestion(src, atInSrc)) {
+    if (atInSrc >= 0 && mathpixUrlGluedBeforeNextQuestion(src, atInSrc, t)) {
       next = stripUrlFromStem(next, url)
       continue
     }
@@ -2892,6 +2930,8 @@ export function healUploadQuestionCard(q, source, map) {
     if (withoutOpts) q = { ...q, text: withoutOpts }
   }
   const textFixed = repairScanStructureCodes(restoreDroppedMsOnGivenLine(String(q.text ?? '')))
+    .replace(/\n[ \t]*\}[ \t]*\n/g, ' ')
+    .replace(/(?:^|\n)[ \t]*\}[ \t]*(?=\n|$)/g, '\n')
   const passageFixed = restoreDroppedMsOnGivenLine(String(q.passageText ?? ''))
   if (textFixed !== String(q.text ?? '') || (q.passageText != null && passageFixed !== String(q.passageText))) {
     q = {
@@ -2917,7 +2957,7 @@ export function healUploadQuestionCard(q, source, map) {
     const unnumbered = stripRepeatedQuestionNumberPrefix(storedText)
     const peeled = peelPrintedAnswerFromStem(unnumbered === storedText.trim() ? storedText : unnumbered)
     const base = peeled === storedText ? q : { ...q, text: peeled }
-    return healCardSolutionFigures(base, src, map)
+    return finishHealedCardOptions(healCardSolutionFigures(base, src, map))
   }
   const unglued = replaceConflictingStemFromOcr(
     { ...q, text: peelForeignComprehensionFromStem(String(q.text ?? ''), q) },
@@ -2977,8 +3017,14 @@ export function healUploadQuestionCard(q, source, map) {
   options = dropLoneMatchArrowDebris(options, text, src)
   options = dropSmilesFragmentsFromMatchOptions(options, text)
   options = options.map((o) => normalizeMatchAnswerKey(String(o ?? '')))
-  while (options.length < 4) options.push('')
-  options = options.slice(0, 4)
+  if (/^(?:integer|numerical|passage_integer)$/.test(String(q.questionType ?? ''))) {
+    options = []
+  } else {
+    while (options.length < 4) options.push('')
+    options = options.slice(0, 4)
+    const fixedOpts = repairInstituteCardOptions(options)
+    if (fixedOpts) options = fixedOpts
+  }
   const peeledCard = recoverOfficialPyqPassageFromSource(
     peelOfficialPyqCardForDisplay(
       {
@@ -3019,7 +3065,19 @@ export function healUploadQuestionCard(q, source, map) {
           passageId: peeledCard.passageId,
           passageGroup: peeledCard.passageGroup,
         }
-  return stampOneQuestionTypeFromSectionMap(healCardSolutionFigures(healed, src, map), src, map)
+  const shown = stampOneQuestionTypeFromSectionMap(healCardSolutionFigures(healed, src, map), src, map)
+  return finishHealedCardOptions(shown)
+}
+
+function finishHealedCardOptions(card) {
+  if (!card || typeof card !== 'object') return card
+  const shownType = String(card.questionType ?? '')
+  if (/^(?:integer|numerical|passage_integer)$/.test(shownType)) {
+    if (Array.isArray(card.options) && card.options.length) return { ...card, options: [] }
+    return card
+  }
+  const fixedShown = repairInstituteCardOptions(card.options)
+  return fixedShown ? { ...card, options: fixedShown } : card
 }
 
 /**

@@ -819,6 +819,12 @@ export default function OfficialPyqCardAdminTools({ paperId, index, card, onSave
           the scan can still correct it.{' '}
           {historyCount ? 'Undo last edit puts back the version before the fix.' : ''}
         </p>
+      ) : card.adminEdited && String(card.editSource || '').startsWith('auto_') ? (
+        <p className="form-hint official-pyq-admin-edited" data-testid="official-pyq-auto-fixed">
+          <span className="bank-review-badge">Fixed by an earlier automatic repair</span> Quality check can still
+          correct glued options, a swapped solution, or a lost drawing.{' '}
+          {historyCount ? 'Undo last edit puts back the version before that repair.' : ''}
+        </p>
       ) : card.adminEdited ? (
         <p className="form-hint official-pyq-admin-edited" data-testid="official-pyq-admin-edited">
           <span className="bank-review-badge">Edited by admin</span> Re-parse, quality fix, and auto-heal

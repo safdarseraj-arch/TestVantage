@@ -13,6 +13,8 @@
  * Call applyUploadQualityGuards(questions, sourceOcr) after any parse that builds cards.
  * persistQuestionForBank uses healUploadQuestionCard (no drop) so a 1550-question bank is not trimmed.
  */
+import { repairInstituteCardOptions } from './instituteSolutionsMatch.js'
+import { officialPyqCardIsMachineEdited } from './officialPyqPendingStore.js'
 import {
   applyUploadQualityGuards as applyBaseGuards,
   applyOfficialPyqQualityGuards as applyOfficialBase,
@@ -279,12 +281,23 @@ export function healUploadQuestionCard(q, rawSource, map) {
     // Still prefer OCR SMILES over clubbed Compare crops (S1 Q63) and restore
     // truncated Main Match Lists — same figure heals asShown already applies.
     const base = needsMatchHeal ? enrichMatchListsFromOcr(q, source) : q
-    return applyStoredOcrCardFixes(base, source)
+    const fixed = applyStoredOcrCardFixes(base, source)
+    // A cheap local repair mark is not a hand edit. Still unglue options the scan split.
+    if (!officialPyqCardIsMachineEdited(q)) return fixed
+    const unglued = repairInstituteCardOptions(fixed?.options)
+    return unglued ? { ...fixed, options: unglued } : fixed
   }
-  return applyStoredOcrCardFixes(
+  const healed = applyStoredOcrCardFixes(
     enrichMatchListsFromOcr(healBaseCard(q, source, map), source),
     source,
   )
+  const type = String(healed?.questionType ?? q?.questionType ?? '')
+  if (/^(?:integer|numerical|passage_integer)$/.test(type)) {
+    if (Array.isArray(healed?.options) && healed.options.length) return { ...healed, options: [] }
+    return healed
+  }
+  const fixed = repairInstituteCardOptions(healed?.options)
+  return fixed ? { ...healed, options: fixed } : healed
 }
 
 export function applyUploadQualityGuards(questions, rawSource, map) {

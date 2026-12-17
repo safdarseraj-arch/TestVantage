@@ -962,7 +962,6 @@ export function prepareTextForMathTextDisplay(text, opts = {}) {
     // Matrix / cases stems still need bare \\mathrm{mol} and leftover array/cases wrapped.
     out = wrapBareLatexRuns(out)
   }
-
   out = out.replace(/\bof\$\$/g, 'of $$').replace(/\bof\$/g, 'of $')
   out = fixCapacitorEnergyLatex(out)
   out = repairNestedMathrmUnits(out)

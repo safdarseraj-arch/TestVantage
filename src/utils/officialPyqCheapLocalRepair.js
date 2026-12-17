@@ -71,6 +71,11 @@ export function repairTruncatedSolutionTeX(q) {
   // Always clear when still broken: length alone must not preserve scrap that
   // cleanInstituteSolutionBody would keep rewriting (leftover → local display fail).
   if (openDisplay || truncTail || openAligned || stillBroken) {
+    // Keep a long printed institute working after local heal. Clearing it made Quality
+    // put the broken OCR back on the next booklet realign (2021 P2 Chem Q9).
+    if (String(q.solutionSource ?? '') === 'institute' && cleaned.trim().length > 40) {
+      return cleaned === raw || cleaned === raw.trim() ? q : { ...q, solution: cleaned }
+    }
     const next = { ...q, solution: keepLine }
     if (!keepLine) {
       delete next.solutionSource

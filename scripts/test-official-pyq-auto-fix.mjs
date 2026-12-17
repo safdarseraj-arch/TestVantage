@@ -214,6 +214,22 @@ await test('reject reason: number-answer correction with options, and wrong prin
   assert.equal(officialPyqAutoFixRejectReason(card, { text: 'Q.7 Find $n^2$.', passageText: '', options: [] }, { printedNumber: 7 }), '')
 })
 
+await test('reject reason: Compare must not turn printed vector arrows into bars', () => {
+  const card = {
+    text: 'Let O be the origin and $\\overrightarrow{\\mathrm{OA}}=2\\hat{\\mathrm{i}}$',
+    questionType: 'multiple_correct',
+    options: ['Projection of $\\overrightarrow{\\mathrm{OC}}$', 'b', 'c', 'd'],
+  }
+  assert.match(
+    officialPyqAutoFixRejectReason(card, {
+      text: 'Let O be the origin and $\\overline{\\mathrm{OA}}=2\\hat{\\mathrm{i}}$',
+      passageText: '',
+      options: ['Projection of $\\overline{\\mathrm{OC}}$', 'b', 'c', 'd'],
+    }),
+    /vector arrows/,
+  )
+})
+
 await test('reject reason: Compare correction that moves a Physics stem into a Chemistry slot', () => {
   const card = {
     text: 'The major product formed in the following reaction is',

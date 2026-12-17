@@ -161,6 +161,16 @@ export function officialPyqAutoFixRejectReason(card, draft, ctx = {}) {
   }
   const shown = drawnProblems(next)
   if (shown.length) return shown[0]
+  const beforeBlob = [card?.text, card?.passageText, ...(Array.isArray(card?.options) ? card.options : [])].join('\n')
+  const afterBlob = [next?.text, next?.passageText, ...(Array.isArray(next?.options) ? next.options : [])].join('\n')
+  const ocrBlob = String(ctx.ocr ?? '')
+  if (
+    (/\\overrightarrow\b/.test(beforeBlob) || /\\overrightarrow\b/.test(ocrBlob)) &&
+    /\\overline\{\\mathrm\{O[A-Za-z]/.test(afterBlob) &&
+    !/\\overrightarrow\b/.test(afterBlob)
+  ) {
+    return 'the correction turns printed vector arrows into bars'
+  }
   const n = Number(ctx.printedNumber)
   const printed = String(next.text).match(/^\s*Q\s*\.?\s*(\d{1,3})\b/)
   if (printed && Number.isFinite(n) && Number(printed[1]) !== n) return `the correction is for Q${printed[1]}, not Q${n}`

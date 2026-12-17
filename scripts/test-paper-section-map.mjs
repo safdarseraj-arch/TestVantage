@@ -204,6 +204,16 @@ assert.match(PROCESS_RAW, /SECTION 1|ONLY ONE/, 'step 1: raw still has section i
 const processMap = parsePaperSectionMap(PROCESS_RAW)
 assert.ok(processMap.passageRanges?.length, 'step 2: passage ranges come from RAW, before split')
 assert.equal(passageRangeContains(processMap, 3), false, 'Q3 is not in any paragraph child range')
+{
+  const bareMap = parsePaperSectionMap(
+    '\\section*{Paragraph}\n\nA special metal S conducts electricity without any resistance, as shown in the figure below.\n' +
+      '\\item[13.] When the dipole is placed at distance r\n(A) one\n(B) two\n(C) three\n(D) four\n' +
+      '\\item[14.] The work done in bringing the dipole\n(A) one\n(B) two\n(C) three\n(D) four\n',
+  )
+  assert.equal(passageRangeContains(bareMap, 13), true, 'bare Paragraph covers Q13')
+  assert.equal(passageRangeContains(bareMap, 14), true, 'bare Paragraph covers Q14')
+  assert.equal(passageRangeContains(bareMap, 12), false, 'bare Paragraph does not cover the question before it')
+}
 assert.equal(passageRangeContains(processMap, 14), true, 'Q14 is in Paragraph I range')
 assert.equal(passageRangeContains(processMap, 15), true, 'Q15 is in Paragraph I range')
 assert.equal(

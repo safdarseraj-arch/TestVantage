@@ -28,6 +28,7 @@ import { parsedBulkToPyqItems } from './pyqImport.js'
 import { buildPyqPaperIds } from './pyqPaperDefaults.js'
 import { splitStemAndGarbledOptions } from './splitStemAndGarbledOptions.js'
 import { padShortWideOptionFigureCrops, peelWideStackedOptionPanels } from './peelFigureMcqOptions.js'
+import { unlabeledFigureOptions } from './instituteSolutionsMatch.js'
 import {
   flattenPaperQuestionMap,
   parsePyqPaperContent,
@@ -1715,6 +1716,17 @@ export function fillMissingPyqMcqOptions(q, sourceText = '') {
   const hasDup = () => {
     const keys = options.map(optionBodyKey).filter(Boolean)
     return keys.length >= 2 && new Set(keys).size < keys.length
+  }
+  // Four unlabeled drawings under the ask are the options. Do not keep a later question's
+  // text choices on this card (2021 P2 Chem Q1 took Chem Q3).
+  try {
+    const figures = unlabeledFigureOptions(stem)
+    const haveUrls = options.join('\n')
+    if (figures && figures.options.some((opt) => !haveUrls.includes(opt.replace(/^\\includegraphics\{|\}$/g, '')))) {
+      return { ...q, text: figures.stem, options: figures.options }
+    }
+  } catch {
+    /* keep current */
   }
   if (filled() >= 4 && !hasDup()) return q
 

@@ -80,6 +80,8 @@ with tempfile.TemporaryDirectory() as tmp:
     check("local copy found for the institute link", opc.local_crop_for_mathpix(INSTITUTE_LINK) == cut["crops"][INSTITUTE_LINK])
 
     opc.save_original("opyq-inst", "paper.pdf", original_pdf)
+    raw_bytes, raw_name = opc.original_pdf_bytes("opyq-inst")
+    check("original PDF bytes available for Mathpix re-read", len(raw_bytes) > 100 and raw_name.endswith(".pdf"))
     again = opc.crops_for_mathpix_links("opyq-inst", [ORIGINAL_LINK, INSTITUTE_LINK])
     check("a cut from the original skips the institute's links",
           set(again["crops"]) == {ORIGINAL_LINK} and again["skipped"] == [INSTITUTE_LINK])
@@ -114,6 +116,16 @@ with tempfile.TemporaryDirectory() as tmp:
     res = client.post("/api/official-pyq/original/opyq-nothing/institute/mathpix-crops", json={"urls": [other]})
     check("crop route without an institute PDF says so",
           res.status_code == 404 and res.json()["detail"]["code"] == "institute_missing")
+    res = client.post(
+        "/api/official-pyq/original/opyq-orig-file",
+        files={"file": ("nta.pdf", original_pdf, "application/pdf")},
+    )
+    check("POST stores original for file download", res.status_code == 200 and res.json().get("available") is True)
+    res = client.get("/api/official-pyq/original/opyq-orig-file/file")
+    check("GET original file returns the stored PDF", res.status_code == 200 and res.content[:4] == b"%PDF")
+    res = client.get("/api/official-pyq/original/opyq-orig-missing/file")
+    check("GET original file without a PDF says so",
+          res.status_code == 404 and res.json()["detail"]["code"] == "original_missing")
 
     # Vector solution figure: short labels + drawings in a Sol. block (Mathpix often omits includegraphics).
     fig_doc = fitz.open()

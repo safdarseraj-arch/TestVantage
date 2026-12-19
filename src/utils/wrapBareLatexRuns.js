@@ -31,11 +31,49 @@ import {
   normalizeBrokenMathpixGraphics,
 } from './mathpixMedia.js'
 
-/** OCR sometimes stores `\\begin` / `\\in` (two backslashes). Collapse those, never row-breaks. */
+/** True when offset sits inside \substack{…} or a row-bearing math env (matrix/array/aligned…). */
+function offsetInsideStackOrMatrix(text, offset) {
+  const s = String(text ?? '')
+  const at = Math.max(0, Number(offset) || 0)
+  const before = s.slice(0, at)
+  const stackOpen = before.lastIndexOf('\\substack{')
+  if (stackOpen >= 0) {
+    let depth = 0
+    for (let i = stackOpen + '\\substack{'.length - 1; i < s.length; i += 1) {
+      if (s[i] === '{') depth += 1
+      else if (s[i] === '}') {
+        depth -= 1
+        if (depth === 0) {
+          if (at < i) return true
+          break
+        }
+      }
+    }
+  }
+  const envs = ['matrix', 'pmatrix', 'bmatrix', 'vmatrix', 'Vmatrix', 'smallmatrix', 'array', 'aligned', 'align', 'align*', 'cases', 'gather', 'gather*']
+  for (const env of envs) {
+    const openRe = new RegExp(`\\\\begin\\{${env.replace('*', '\\*')}\\}`, 'gi')
+    let m
+    while ((m = openRe.exec(before))) {
+      const closeAt = s.toLowerCase().indexOf(`\\end{${env.toLowerCase()}}`, m.index)
+      if (closeAt > at) return true
+    }
+  }
+  return false
+}
+
+/**
+ * OCR sometimes stores `\\begin` / `\\in` (two backslashes). Collapse those.
+ * Never eat a real row-break `\\` before \text/\mathrm inside \substack or a matrix
+ * (2023 P1 Q37: (iii) under the arrow).
+ */
 export function unescapeAccidentalDoubleBackslash(text) {
   return String(text ?? '').replace(
     /\\\\(begin|end|in|mathbb|mathbf|mathrm|quad|qquad|text|log|ln|frac|sqrt|neq|leq|geq|left|right|sin|cos|tan|cdot|times|infty|partial|sum|int|rightarrow|leftarrow)(?![a-zA-Z])/g,
-    '\\$1',
+    (full, cmd, offset, whole) => {
+      if (offsetInsideStackOrMatrix(whole, offset)) return full
+      return `\\${cmd}`
+    },
   )
 }
 
@@ -458,6 +496,34 @@ export function stripRepeatedQuestionNumberPrefix(text) {
 export function repairOrphanAlignedBody(text) {
   let s = unescapeAccidentalDoubleBackslash(text)
   if (!s) return s
+
+  // Display opened with $$ but closed with one $ before the next $$ (Phys Q3 2023 P2).
+  s = s.replace(/\$\$([^$\n]+)\$(?=\s*\$\$)/g, (_, inner) => `$$${inner}$$`)
+  // Glued close-dollar into following prose/math (array]$2a , hat{y}$begin , pi$(P).
+  s = s.replace(/(\\right\])\$(\d)/g, (_, a, b) => `${a}$$ ${b}`)
+  s = s.replace(/(\\hat\{[^}]+\})\$(?=\\begin)/g, (_, a) => `${a}$$`)
+  s = s.replace(/(\\pi)\$(\()/g, (_, a, b) => `${a}$ ${b}`)
+  // Stray $ glued before a display closer/opener (Phys Q3): `\hat{k}$$$` → `\hat{k}$$`.
+  // Do NOT strip a normal inline closer at EOL — that turns `$a^{2} I \hat{k}$` into
+  // `$a^{2} I \hat{k}` and later prep inserts `$` inside math (2012 P2 Q1 options).
+  s = s.replace(/(\\hat\{[^}]+\}|\\mathrm\{[^}]+\}|\\overrightarrow\{[^}]+\})\$(?=\$\$)/g, '$1')
+  // Given-line poison (2023 P2 Q25): `g = 10 m s^{-2} $$ ]` → single inline closer.
+  s = s.replace(/\$\$(\s*\])/g, '$$$1')
+  // Fill-in blank wrapped as math (`$____$`) — underscores are subscripts; KaTeX fails.
+  s = s.replace(/\$([_.]{2,})\$/g, '$1')
+  // Unit suffix closed too early: `$\mathrm{~N}$-s` (Newton-second) leaves prose in math
+  // after prep and trips draw failure on Q25 2023 P2.
+  s = s.replace(/(\\mathrm\{[^}]*\})\$(-\s*[A-Za-z]+)\b/g, '$1\\text{$2}$')
+
+  // `\end{aligned}$\begin{aligned}` — a single $ between display blocks poisons KaTeX
+  // ("Can't use function $ in math mode") and floods "math did not draw" flags.
+  s = s.replace(
+    /\\end\{(aligned|align\*?|eqnarray)\}(?:\s|\$)*\\begin\{(aligned|align\*?|eqnarray)\}/gi,
+    (_, envA, envB) => `\\end{${envA}}$$\n$$\\begin{${envB}}`,
+  )
+
+  // Any `$\begin{aligned}` that is not already `$$\begin{aligned}`
+    s = s.replace(/(^|[^$])\$(\\begin\{(?:aligned|align\*?|eqnarray)\})/gm, (_, a, b) => `${a}$$${b}`)
 
   // `$…6$$\begin{aligned}` is close+open glued. Split so $ parsers keep `\end{aligned}$$`.
   // Do not touch `=$$\begin{cases}` / prose `$$\begin`.
@@ -1095,6 +1161,19 @@ export function wrapBareLatexRuns(text) {
       if (smashed) {
         out += smashed.text
         i = smashed.end
+        continue
+      }
+      // Unclosed $$ with a single-$ line closer (`$$=3 \sqrt… .$`) — treat as one
+      // display. Otherwise the next pass wraps `\sqrt` as `$\sqrt$` inside the open
+      // display and leaves `$$=3 $\sqrt…$ .$$$` (2023 P2 Math Q3 sum line).
+      const lineEnd = t.indexOf('\n', i + 2)
+      const sliceEnd = lineEnd === -1 ? t.length : lineEnd
+      const lineBody = t.slice(i + 2, sliceEnd)
+      const singleClose = lineBody.search(/\$(?!\$)\s*$/)
+      if (singleClose !== -1) {
+        const closeAt = i + 2 + singleClose
+        out += `$$${t.slice(i + 2, closeAt)}$$`
+        i = closeAt + 1
         continue
       }
       // Unclosed $$ — keep the opener. Do not nibble it as an empty $...$ pair.

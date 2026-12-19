@@ -14,8 +14,14 @@ import {
 } from '../src/utils/mathpixCleanPipeline.js'
 import { expectedPyqTargetFromOcrLite } from '../src/utils/pyqOcrCountLite.js'
 import { paperItemsFromMathpixOcr, splitGluedPaperItemText, extractLatexTabularMcq, recoverOptionsFromStem } from '../src/utils/mathpixQuestionSplit.js'
-import { sanitizeStemForDisplay } from '../src/utils/sanitizeStemForDisplay.js'
-import { latexExtractionIncomplete, linearizeChemReactionAligned } from '../src/utils/healTruncatedLatex.js'
+import { sanitizeStemForDisplay, stemLooksIncompleteOnDisplay } from '../src/utils/sanitizeStemForDisplay.js'
+import {
+  foldOrphanedReactionIiiSteps,
+  foldStyreneSchemeToTwoLines,
+  latexExtractionIncomplete,
+  linearizeChemReactionAligned,
+  normalizeSmashedChemDollars,
+} from '../src/utils/healTruncatedLatex.js'
 import { stripLeakedOptionsFromStem } from '../src/utils/stripLeakedOptionsFromStem.js'
 import { stripTrailingOptionMarkerFromStem } from '../src/utils/optionStemLeak.js'
 import { wrapBareLatexRuns } from '../src/utils/wrapBareLatexRuns.js'
@@ -23,6 +29,7 @@ import { prepareTextForMathTextDisplay, commandLeftOutsideMathSegments } from '.
 import { extractLatexItemizeMcq } from '../src/utils/mathpixQuestionSplit.js'
 import { visibleLatexSourceHits } from '../src/utils/visibleLatexSource.js'
 import { renderSideBySideSheetConfigs, unwrapReactionStepTables } from '../src/utils/latexTabularDisplay.js'
+import { restoreReactionSchemeBodyFromSource } from '../src/utils/extendTruncatedStem.js'
 import { restoreMissingOptionGridGraphs } from '../src/utils/mathpixMedia.js'
 import {
   officialPyqCardAllowsPassage,
@@ -219,6 +226,20 @@ assert.match(tab.options[0], /First choice/)
 assert.doesNotMatch(tab.options[0], /^&/)
 const recovered = recoverOptionsFromStem(tabQ, ['', '', '', ''])
 assert.ok(recovered.options.filter((o) => String(o).trim()).length >= 4)
+
+// 8b) "The correct plot(s) representing…" with four unlabelled figures (2021 P1 Chem Q14)
+const plotStem = [
+  'An ideal gas expands isothermally then adiabatically. The correct plot(s) representing the changes is(are)',
+  '($p$ : pressure, $V$ : volume)',
+  '![](https://cdn.mathpix.com/cropped/a.jpg?height=100&width=100)',
+  '![](https://cdn.mathpix.com/cropped/b.jpg?height=100&width=100)',
+  '![](https://cdn.mathpix.com/cropped/c.jpg?height=100&width=100)',
+  '![](https://cdn.mathpix.com/cropped/d.jpg?height=100&width=100)',
+].join('\n')
+const plotRec = recoverOptionsFromStem(plotStem, [])
+assert.equal(plotRec.options.filter((o) => String(o).trim()).length, 4)
+assert.doesNotMatch(plotRec.stem, /!\[/)
+assert.match(plotRec.stem, /correct plot/)
 
 // 9) Subject + type metatags from the paper (headers + SECTION 1 cycles)
 const pcmOcr = [
@@ -802,6 +823,45 @@ const proseJoined = prepareTextForMathTextDisplay(
 )
 assert.doesNotMatch(proseJoined, /\n/, 'a normal sentence is not given extra reaction line breaks')
 
+const pandemicList = [
+  'In a study about a pandemic, data of 900 persons was collected. It was found that',
+  '190 persons had symptom of fever,',
+  '220 persons had symptom of cough,',
+  '220 persons had symptom of breathing problem,',
+  '330 persons had symptom of fever or cough or both,',
+  '350 persons had symptom of cough or breathing problem or both,',
+  '340 persons had symptom of fever or breathing problem or both,',
+  '30 persons had all three symptoms (fever, cough and breathing problem).',
+  'If a person is chosen randomly from these 900 persons, then the probability that the person has at most one symptom is ____.',
+].join('\n')
+const pandemicShown = prepareTextForMathTextDisplay(pandemicList)
+assert.match(pandemicShown, /\n190 persons had symptom of fever,/, 'pandemic count 190 stays on its own line')
+assert.match(pandemicShown, /\n220 persons had symptom of cough,/, 'pandemic count 220 stays on its own line')
+assert.match(pandemicShown, /\n30 persons had all three/, 'pandemic count 30 stays on its own line')
+const pandemicFlat = pandemicList.replace(/\n/g, ' ')
+const pandemicRestored = prepareTextForMathTextDisplay(pandemicFlat)
+assert.match(pandemicRestored, /\n190 persons had symptom of fever,/, 'flat OCR pandemic list is split back onto lines')
+assert.match(pandemicRestored, /\n220 persons had symptom of cough,/, 'flat OCR restores the cough line')
+
+const boxInventoryLined = [
+  'Suppose that Box-I contains 8 red, 3 blue and 5 green balls,',
+  'Box-II contains 24 red, 9 blue and 15 green balls,',
+  'Box-III contains 1 blue, 12 green and 3 yellow balls,',
+  'Box-IV contains 10 green, 16 orange and 6 white balls,',
+  'A ball is chosen randomly from Box-I; call that ball b.',
+].join('\n')
+const boxShown = prepareTextForMathTextDisplay(boxInventoryLined)
+assert.match(boxShown, /\nBox-II contains 24 red/, 'Box-II stays on its own line')
+assert.match(boxShown, /\nBox-III contains 1 blue/, 'Box-III stays on its own line')
+assert.match(boxShown, /\nBox-IV contains 10 green/, 'Box-IV stays on its own line')
+assert.match(boxShown, /\nA ball is chosen randomly/, 'sentence after Box-IV stays on its own line')
+const boxFlat = boxInventoryLined.replace(/\n/g, ' ')
+const boxRestored = prepareTextForMathTextDisplay(boxFlat)
+assert.match(boxRestored, /\nBox-II contains 24 red/, 'flat OCR Box inventory splits Box-II onto its line')
+assert.match(boxRestored, /\nBox-III contains 1 blue/, 'flat OCR restores Box-III line')
+assert.match(boxRestored, /\nBox-IV contains 10 green/, 'flat OCR restores Box-IV line')
+assert.match(boxRestored, /\nA ball is chosen randomly/, 'flat OCR puts the next sentence under Box-IV')
+
 const graphPage = 'https://cdn.mathpix.com/cropped/44b2be98-b84d-4b5e-b570-0805a68e7887-24.jpg'
 const graphTable = [
   'The correct graphical representation(s) for this reaction is(are)',
@@ -955,6 +1015,63 @@ assert.match(droppedShown, /\n\(1: 5 ratio\)\n/, 'the ratio note has no spare sp
 const equationAligned = '$$\\begin{aligned} x &= 1 \\\\ y &= 2 \\end{aligned}$$'
 assert.equal(linearizeChemReactionAligned(equationAligned), equationAligned, 'an equation block stays aligned')
 
+// 2023 P1 Q37: Mathpix dumps (iii) beside the scheme; fold into the (ii) arrow via substack.
+const orphanIii = [
+  'Consider the following reaction scheme and choose the correct option(s) for the major products Q, R and S.',
+  '$$\\text { Styrene } \\xrightarrow[\\text { (ii) } \\mathrm{NaOH}, \\mathrm{H}_{2} \\mathrm{O}_{2}, \\mathrm{H}_{2} \\mathrm{O}]{\\text { (i) } \\mathrm{B}_{2} \\mathrm{H}_{6}} \\quad P \\xrightarrow[\\text { (ii) } \\mathrm{Cl}_{2} \\text {, Red phosphorus }]{\\text { (i) } \\mathrm{CrO}_{3}, \\mathrm{H}_{2} \\mathrm{SO}_{4}} Q$$',
+  '',
+  '(iii) $\\mathrm{H}_{2} \\mathrm{O}$',
+  '$$\\mathbf{P} \\xrightarrow[\\text { (ii) } \\mathrm{NaCN}]{\\text { (i) } \\mathrm{SOCl}_{2}} \\mathbf{R} \\xrightarrow{\\text { conc. } \\mathrm{H}_{2} \\mathrm{SO}_{4}} \\mathbf{S}$$',
+  '(iii) $\\mathrm{H}_{3} \\mathrm{O}^{+}, \\Delta$',
+].join('\n')
+const foldedIii = normalizeSmashedChemDollars(orphanIii)
+assert.equal((foldedIii.match(/\\substack/g) || []).length, 2, 'both orphaned (iii) steps fold under their arrows')
+assert.doesNotMatch(foldedIii, /^\(iii\)/m, 'no bare (iii) line remains')
+assert.match(foldedIii, /Red phosphorus[\s\S]*\\text\{\(iii\) \}[\s\S]*H\}_\{2\}/, '(iii) H2O joins the P→Q arrow')
+assert.match(foldedIii, /NaCN[\s\S]*\\text\{\(iii\) \}[\s\S]*H\}_\{3\}/, '(iii) H3O+ joins the P→R arrow')
+assert.match(foldedIii, /\\xrightarrow\[\\substack/, 'uses xrightarrow+substack (not underset/matrix)')
+assert.equal(foldOrphanedReactionIiiSteps(foldedIii), foldedIii, 'folding twice does not invent more steps')
+const shownIii = prepareTextForMathTextDisplay(orphanIii)
+assert.equal((shownIii.match(/\\substack/g) || []).length, 2, 'display prep keeps both substack folds')
+assert.doesNotMatch(shownIii, /^\(iii\)/m, 'display prep leaves no bare (iii) line')
+assert.match(
+  shownIii,
+  /\\substack\{[\s\S]*?\\\\[\s\S]*?\\text\{\(iii\) \}/,
+  'display prep keeps the \\\\ row break so (iii) stacks under (ii), not left-wrap',
+)
+
+// 2023 P1 Q37: two-line styrene aligned stays aligned (do not explode into orphan rows).
+const styreneAligned = [
+  'Consider the following reaction scheme and choose the correct option(s) for the major products Q, R and S.',
+  '$$\\begin{aligned}',
+  '\\text{Styrene} & \\xrightarrow[(ii)]{(i)} P \\xrightarrow[(ii)]{(i)} Q \\\\',
+  '\\mathbf{P} & \\xrightarrow[(ii)]{(i)} \\mathbf{R} \\xrightarrow{\\mathrm{H}_{2}\\mathrm{SO}_{4}} \\mathbf{S}',
+  '\\end{aligned}$$',
+].join('\n')
+assert.equal(
+  linearizeChemReactionAligned(styreneAligned),
+  styreneAligned,
+  'two-line styrene scheme stays one aligned block (paper prints two lines)',
+)
+const styreneExploded = [
+  'Consider the following reaction scheme and choose the correct option(s) for the major products Q, R and S.',
+  '$$\\text{Styrene} \\xrightarrow{(i)} P \\xrightarrow{(i)} Q$$',
+  '$$\\mathbf{P} \\xrightarrow{(i)} \\mathbf{R}$$',
+  '$$\\mathbf{R} \\xrightarrow{\\mathrm{H}_{2}\\mathrm{SO}_{4}} \\mathbf{S}$$',
+].join('\n')
+const styreneFolded = foldStyreneSchemeToTwoLines(styreneExploded)
+assert.equal(
+  (styreneFolded.match(/\$\$/g) || []).length,
+  4,
+  'three orphan scheme rows fold back to two display lines',
+)
+assert.match(styreneFolded, /Styrene[\s\S]*Q\$\$\n\$\$\\mathbf\{P\}[\s\S]*\\mathbf\{S\}/, 'line1 Styrene→Q; line2 P→S')
+assert.equal(
+  foldStyreneSchemeToTwoLines('scheme\\includegraphics{/api/official-pyq/original/crops/x.png?page=29}'),
+  'scheme\\includegraphics{/api/official-pyq/original/crops/x.png?page=29}',
+  'page crops are not rewritten by the styrene fold',
+)
+
 const isotherm = [
   'Assume, the adsorption follows Freundlich isotherm,',
   '$$\\frac{x}{m}=k C^{1 / n}$$',
@@ -1088,7 +1205,6 @@ assert.match(greekShown, /\$\\alpha\$/, 'alpha renders as inline math')
 assert.match(greekShown, /\$\\beta\$/, 'beta renders as inline math')
 assert.match(greekShown, /\$\\sigma\^\{2\}\$/, 'sigma squared renders as inline math')
 assert.doesNotMatch(greekShown, /\$\$\\alpha\$\$/, 'alpha is not left as raw doubled dollars')
-const { stemLooksIncompleteOnDisplay } = await import('../src/utils/sanitizeStemForDisplay.js')
 const { officialPyqContentReviewMessages, reviewMarkSpans } = await import('../src/utils/officialPyqReviewFlags.js')
 assert.equal(stemLooksIncompleteOnDisplay(greekSentence), false, 'a symbol in $$ is not a cut-off fraction')
 assert.deepEqual(visibleLatexSourceHits(greekSentence), [], 'a symbol in $$ is not raw code')
@@ -1593,6 +1709,65 @@ assert.ok(tolueneLeft.indexOf('Toluene') < tolueneLeft.indexOf('CrO'), 'Toluene 
 assert.ok(tolueneLeft.indexOf('CrO') < tolueneLeft.indexOf('→'), 'both steps sit above the arrow')
 assert.equal(latexExtractionIncomplete(tolueneLeft), false, 'a drawn reaction arrow is not a cut-off fraction')
 assert.deepEqual(visibleLatexSourceHits(tolueneLeft), [], 'a drawn reaction arrow is not raw code')
+// 2023 P1 Q51-style Match List tabular: keep cells intact — reaction-align HTML
+// inside the table smashed dollars and flagged a false cut-off fraction.
+const matchListChemTabular = String.raw`Match List I with List II.
+
+\begin{tabular}{|l|l|}
+\hline
+\multicolumn{1}{|c|}{List-I} & \multicolumn{1}{c|}{List-II} \\
+\hline
+(P) Etard reaction & (1) Acetophenone $\xrightarrow{\mathrm{Zn}-\mathrm{Hg},\ \mathrm{HCl}}$ \\
+\hline
+(Q) Gattermann reaction & (2) Toluene $\xrightarrow[(\mathrm{ii})\ \mathrm{SOCl}_{2}]{(\mathrm{i})\ \mathrm{KMnO}_{4},\ \mathrm{KOH},\ \Delta}$ \\
+\hline
+(R) Gattermann Koch reaction & (3) Benzene $\xrightarrow[\text{anhyd. } \mathrm{AlCl}_{3}]{\mathrm{CH}_{3} \mathrm{Cl}}$ \\
+\hline
+(S) Rosenmund reduction & (4) Aniline $\xrightarrow[273-278 \mathrm{~K}]{\mathrm{NaNO}_{2} / \mathrm{HCl}}$ \\
+\hline
+& (5) Phenol $\xrightarrow{\mathrm{Zn},\ \Delta}$ \\
+\hline
+\end{tabular}`
+const keptMatchTabular = unwrapReactionStepTables(matchListChemTabular)
+assert.doesNotMatch(
+  keptMatchTabular,
+  /reaction-align/,
+  'Match List chem tabular must not get reaction-align HTML in cells',
+)
+assert.match(keptMatchTabular, /\\begin\{tabular\}/, 'Match List chem tabular stays a table')
+assert.equal(
+  latexExtractionIncomplete(keptMatchTabular),
+  false,
+  'Match List chem tabular is not a cut-off fraction before sanitize',
+)
+assert.equal(
+  stemLooksIncompleteOnDisplay(keptMatchTabular, [
+    'P → 2; Q → 4; R → 1; S → 3',
+    'P → 1; Q → 3; R → 5; S → 2',
+    'P → 3; Q → 2; R → 1; S → 4',
+    'P → 3; Q → 4; R → 5; S → 2',
+  ]),
+  false,
+  'Match List chem tabular must stay complete after display sanitize',
+)
+// 2023 P1 Q37: lead sentence alone must regain the OCR Styrene → P → Q / R → S scheme.
+const schemeLead =
+  'Consider the following reaction scheme and choose the correct option(s) for the major products Q, R and S.'
+const schemeOcr = `${schemeLead}
+$$\\text { Styrene } \\xrightarrow[\\text { (ii) } \\mathrm{H}_{2}\\mathrm{O}_{2}]{\\text { (i) } \\mathrm{B}_{2}\\mathrm{H}_{6}} P \\xrightarrow{\\mathrm{CrO}_{3}} Q$$
+$$\\mathbf{P} \\xrightarrow{\\mathrm{SOCl}_{2}} \\mathbf{R} \\xrightarrow{\\mathrm{H}_{2}\\mathrm{SO}_{4}} \\mathbf{S}$$
+<smiles>O=C(O)CCc1ccccc1</smiles>
+Sol.
+`
+const schemeRestored = restoreReactionSchemeBodyFromSource(schemeLead, schemeOcr)
+assert.match(schemeRestored, /Styrene/, 'reaction-scheme stem regains Styrene from OCR')
+assert.match(schemeRestored, /\\xrightarrow/, 'reaction-scheme stem regains arrows from OCR')
+assert.doesNotMatch(schemeRestored, /<smiles>/i, 'scheme restore stops before option SMILES')
+assert.equal(
+  restoreReactionSchemeBodyFromSource(schemeRestored, schemeOcr),
+  schemeRestored,
+  'a stem that already has the scheme is left alone',
+)
 const approvalSrc = readFileSync(new URL('../src/utils/officialPyqApproval.js', import.meta.url), 'utf8')
 const listSrc = readFileSync(new URL('../src/pages/OfficialPyqTabList.jsx', import.meta.url), 'utf8')
 const pendingSrc = readFileSync(new URL('../src/pages/OfficialPyqPending.jsx', import.meta.url), 'utf8')
@@ -1609,6 +1784,21 @@ assert.match(
   pendingSrc,
   /official-pyq-institute-mathpix-reread|Re-read institute with Mathpix/,
   'Mathpix institute re-read is a separate button, not the quality check',
+)
+assert.match(
+  pendingSrc,
+  /official-pyq-fix-from-saved-pdf|Fix gaps from saved PDF/,
+  'saved original PDF can be Mathpix-re-read to fill empty stems / figures only',
+)
+assert.match(
+  pendingSrc,
+  /maybeAutoHealOfficialPyqGapsFromSavedPdf/,
+  'empty stems / missing figures auto-heal from the saved PDF when safe',
+)
+assert.match(
+  pendingSrc,
+  /cannot invent Physics pages|Re-parse stored OCR/,
+  'UI explains Re-parse cannot invent Mathpix misses',
 )
 const qualityHandlerChunk = pendingSrc.match(/onQualityFix=\{\(summary\) => \{[\s\S]*?\}\s*\}/)?.[0] || ''
 assert.equal(

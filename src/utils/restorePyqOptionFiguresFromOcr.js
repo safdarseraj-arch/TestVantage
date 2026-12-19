@@ -5,7 +5,7 @@
  */
 
 import { isOriginalCropUrl } from './mathpixMedia.js'
-import { originalCropLooksClubbedOrWatermarkSlab } from './officialPyqCardTidy.js'
+import { originalOptionCropLooksClubbed } from './officialPyqCardTidy.js'
 import { normalizeNumberedStemSmiles } from './smilesDisplay.js'
 
 const SMILES_OPT_RE =
@@ -19,11 +19,8 @@ const RANK_OPT_RE =
 function looksLikeBadOptionCrop(url) {
   const u = String(url ?? '')
   if (!isOriginalCropUrl(u)) return false
-  if (originalCropLooksClubbedOrWatermarkSlab(u)) return true
-  const h = Number((u.match(/[?&]y0=([\d.]+)/i) || [])[1])
-  const h1 = Number((u.match(/[?&]y1=([\d.]+)/i) || [])[1])
-  if (Number.isFinite(h) && Number.isFinite(h1) && Math.abs(h1 - h) >= 0.12) return true
-  return false
+  // Wide short Fischer / multi-structure rows are good; only tall stacks are bad.
+  return originalOptionCropLooksClubbed(u)
 }
 
 /** Tall stem slab only — wide short rows are multi-structure drawings (Q78 A–D), not bad crops. */

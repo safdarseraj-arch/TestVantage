@@ -45,9 +45,24 @@ const INTEGER_ANS =
 /** "Answer: (A), (C) and (D)" / "Answer (C) and (D)" (2014) → "Answer: A, C, D". */
 const BRACKETED_LETTER_KEY = /((?:Ans(?:wer)?s?|Key)\s*[:\-=]?\s*)((?:\(\s*[A-D]\s*\)\s*(?:,|\band\b|&)?\s*)+)/gi
 
-/** A printed key at the end of a stem: "Answer: A", "Answer: 6", "Answer: [0.7 to 0.8]". */
+/**
+ * A printed key at the end of a stem: "Answer: A", "Answer: 6", "Answer: [0.7 to 0.8]".
+ * Never match the ask itself ("choose the correct option. [Atomic Number: …]").
+ */
 const PRINTED_ANSWER_TAIL =
-  /(?:^|\n|\s)((?:(?:Official\s+)?(?:Ans(?:wer)?s?\.?|Key)|Correct\s+(?:option|answer))\s*[:.\-=]\s*(?:is\s+)?(?!\s*the\b)([^\n]{1,80}))\s*$/i
+  /(?:^|\n|\s)((?:(?:Official\s+)?(?:Ans(?:wer)?s?\.?|Key)|Correct\s+(?:option|answer))\s*[:.\-=]\s*(?:is\s+)?(?!\s*(?:the|atomic)\b)([^\n]{1,80}))\s*$/i
+
+/** True when PRINTED_ANSWER_TAIL hit the match-list ask, not a printed key. */
+function printedAnswerTailIsAskWording(fullMatch, value, before) {
+  if (/atomic\s*numbers?/i.test(String(value ?? ''))) return true
+  if (
+    /(?:choose|select)\s+the\s*$/i.test(String(before ?? '')) &&
+    /correct\s+(?:option|answer)/i.test(String(fullMatch ?? ''))
+  ) {
+    return true
+  }
+  return false
+}
 
 /**
  * @param {string} key
@@ -175,8 +190,11 @@ export function detectAnswerFromPaper(block) {
  * @param {string} text
  */
 function printedAnswerTail(text) {
-  const m = String(text ?? '').match(PRINTED_ANSWER_TAIL)
-  if (!m) return null
+  const src = String(text ?? '')
+  const m = src.match(PRINTED_ANSWER_TAIL)
+  if (!m || m.index == null) return null
+  const before = src.slice(Math.max(0, m.index - 28), m.index)
+  if (printedAnswerTailIsAskWording(m[1], m[2], before)) return null
   let value = String(m[2] ?? '').trim()
   if (!value.includes('{')) value = value.replace(/\}+$/, '').trim()
   value = value.replace(/\.$/, '')
@@ -242,8 +260,15 @@ const ANS_MARK_SRC = String.raw`(?:Ans(?:wer)?s?|ANS(?:WER)?S?)\s*(?:[.:\-=]|\(\
 const SOL_MARK_SRC = String.raw`(?:Sol(?:ution)?|SOL(?:UTION)?|Explanation|EXPLANATION|Hints?|HINTS?)\s*[.:\-\u2013]`
 /** "Solution" / "\section*{Explanation}" alone on its line also opens a printed solution. */
 const SOL_LINE_ALONE_SRC = String.raw`(?:\\section\*?\{\s*)?(?:Sol(?:ution)?|SOL(?:UTION)?|Explanation|EXPLANATION|Hints?|HINTS?)\s*\}?[ \t]*(?=\n|$)`
-const TAIL_START_RE = new RegExp(String.raw`(^|[ \t]+|\n[ \t]*)(?=${ANS_MARK_SRC}|${SOL_MARK_SRC}|${SOL_LINE_ALONE_SRC})`, 'g')
-const SOL_START_RE = new RegExp(String.raw`(?:^|[ \t]|\n[ \t]*)(?:${SOL_MARK_SRC}|${SOL_LINE_ALONE_SRC})`)
+/** FIITJEE often prints "\\item[] Sol. A, D" / "\\item[] Ans. (B)" after the option list. */
+const ITEM_EMPTY_PREFIX = String.raw`(?:\\item\s*\[\s*\]\s*)?`
+const TAIL_START_RE = new RegExp(
+  String.raw`(^|[ \t]+|\n[ \t]*${ITEM_EMPTY_PREFIX})(?=${ANS_MARK_SRC}|${SOL_MARK_SRC}|${SOL_LINE_ALONE_SRC})`,
+  'g',
+)
+const SOL_START_RE = new RegExp(
+  String.raw`(?:^|[ \t]|\n[ \t]*${ITEM_EMPTY_PREFIX})(?:${SOL_MARK_SRC}|${SOL_LINE_ALONE_SRC})`,
+)
 const ANS_START_LINE_RE = new RegExp(String.raw`^(?:\\section\*?\{\s*)?${ANS_MARK_SRC}`)
 const SOL_START_LINE_RE = new RegExp(String.raw`^(?:${SOL_MARK_SRC}|${SOL_LINE_ALONE_SRC})`)
 
@@ -258,7 +283,8 @@ export function cutPrintedSolutionTail(block) {
   const text = String(block ?? '').replace(/\r\n/g, '\n')
   for (const m of text.matchAll(TAIL_START_RE)) {
     const at = m.index + m[1].length
-    if (!SOL_START_RE.test(text.slice(at - (at > 0 ? 1 : 0)))) return null
+    // Skip Ans./Answer false hits (or mid-prose "solution") and keep scanning for a real Sol.
+    if (!SOL_START_RE.test(text.slice(Math.max(0, at - 1)))) continue
     if (at === 0) continue
     return { head: text.slice(0, at).trimEnd(), tail: text.slice(at).trim() }
   }
@@ -266,11 +292,94 @@ export function cutPrintedSolutionTail(block) {
 }
 
 /**
+ * FIITJEE shared-paragraph Sol. often ends with "\item[14.] 1008" / "\item[15.] 0.25".
+ * @param {unknown} solution
+ * @returns {Map<number, string>}
+ */
+export function numberedAnswersFromPrintedSolution(solution) {
+  const map = new Map()
+  const text = String(solution ?? '')
+  const re =
+    /(?:\\item\s*\[\s*(\d{1,3})\s*\.?\]|\n\s*(\d{1,3})\s*\.\s+)[ \t]*(-?\d+(?:\.\d+)?|[A-D](?:\s*,\s*[A-D])*)\b/gi
+  for (const m of text.matchAll(re)) {
+    const n = Number(m[1] || m[2])
+    const value = String(m[3] || '').trim()
+    if (!(n > 0) || !value) continue
+    const asAns = detectAnswerFromPaper(`Answer: ${value}`)
+    if (asAns.answerSource === 'from_paper') map.set(n, value)
+  }
+  return map
+}
+
+/**
+ * When Sol. starts with prose / figures / SMILES and the key sits only at the end
+ * ("… $=\mathbf{6}$.", "Hence the answer is 24", final "C"), peel that conclusion.
+ * @param {unknown} solution
+ * @returns {string}
+ */
+export function peelTrailingPrintedSolConclusion(solution) {
+  const text = String(solution ?? '').replace(/\r\n/g, '\n').trim()
+  if (!text || text.length < 12) return ''
+
+  const numbered = numberedAnswersFromPrintedSolution(text)
+  if (numbered.size >= 2) return ''
+
+  const cleaned = text
+    .replace(/!\[[^\]]*\]\([^)\s]+\)/g, ' ')
+    .replace(/\\includegraphics(?:\[[^\]]*\])?\s*\{[^}]+\}/gi, ' ')
+    .replace(/<\/?smiles>[\s\S]*?<\/smiles>/gi, ' ')
+    .replace(/\\(?:begin|end)\{(?:itemize|enumerate|figure)\}/gi, ' ')
+    .replace(/\\item\s*\[[^\]]*\]/gi, ' ')
+    .replace(/\\caption\s*\{[^{}]*\}/gi, ' ')
+    .replace(/\$+/g, ' ')
+    .replace(/\\(?:mathbf|mathrm|textbf|bold|boldsymbol)\s*\{([^{}]*)\}/gi, ' $1 ')
+    .replace(/\\[A-Za-z]+/g, ' ')
+    .replace(/[{}]/g, ' ')
+    .replace(/[ \t]+\n/g, '\n')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim()
+  if (!cleaned) return ''
+
+  const lines = cleaned
+    .split('\n')
+    .map((l) => l.trim())
+    .filter(Boolean)
+  const tail = lines.slice(-6).join('\n')
+
+  const patterns = [
+    /(?:total|sum|value|answer|result|hence|therefore|thus|so|therefore)\b[^\n]{0,120}?=\s*(-?\d+(?:\.\d+)?)\s*\.?$/i,
+    /=\s*(-?\d+(?:\.\d+)?)\s*\.?\s*$/i,
+    /(?:answer|option)\s*(?:is|=)\s*\(?\s*([A-D](?:\s*,\s*[A-D])*)\s*\)?\s*\.?$/i,
+    /^(-?\d+(?:\.\d+)?|[A-D](?:\s*,\s*[A-D])*)\s*\.?$/i,
+  ]
+  for (const re of patterns) {
+    const m = tail.match(re) || cleaned.match(re)
+    if (!m) continue
+    const value = String(m[1] || '').trim()
+    if (!value) continue
+    // A lone tiny integer early in working (e.g. "= 2") is not a conclusion unless the Sol. is short
+    // or the match sits near the end.
+    if (/^-?\d+(?:\.\d+)?$/.test(value) && cleaned.length > 80) {
+      const at = cleaned.lastIndexOf(m[0])
+      if (at >= 0 && cleaned.length - at > 90) continue
+    }
+    const asAns = detectAnswerFromPaper(`Answer: ${value}`)
+    if (asAns.answerSource === 'from_paper') return value
+  }
+  return ''
+}
+
+/**
  * Answer and solution from the printed tail of one question.
  * @param {unknown} tail
- * @returns {{ answer: ReturnType<typeof detectAnswerFromPaper>, solution: string }}
+ * @param {{ printedNumber?: number }} [opts]
+ * @returns {{
+ *   answer: ReturnType<typeof detectAnswerFromPaper>,
+ *   solution: string,
+ *   numberedAnswers?: Map<number, string>,
+ * }}
  */
-export function readPrintedAnswerAndSolution(tail) {
+export function readPrintedAnswerAndSolution(tail, opts = {}) {
   const lines = String(tail ?? '')
     .replace(/\r\n/g, '\n')
     .replace(new RegExp(String.raw`[ \t]+(?=${SOL_MARK_SRC}|${ANS_MARK_SRC})`, 'g'), '\n')
@@ -294,17 +403,67 @@ export function readPrintedAnswerAndSolution(tail) {
         /^(?:\\section\*?\{\s*)?(?:Sol(?:ution)?|SOL(?:UTION)?|Explanation|EXPLANATION|Hints?|HINTS?)\s*[.:\-\u2013]?\s*\}?\s*/,
         '',
       )
+      // FIITJEE booklets often print only "Sol. C" / "Sol. B, C" / "Sol. 16" (no Ans. line).
+      // Take that leading key as the answer; leave "Sol. By Newton's…" as solution prose.
+      if (!answerLines.length && rest) {
+        const lead = rest.match(
+          /^(?:\(?\s*([A-D](?:\s*,\s*[A-D])*)\s*\)?|(-?\d+(?:\.\d+)?))\b[ \t]*(.*)$/i,
+        )
+        if (lead) {
+          const value = String(lead[1] || lead[2] || '').trim()
+          const leftover = String(lead[3] || '').trim()
+          const asAns = detectAnswerFromPaper(`Answer: ${value}`)
+          if (asAns.answerSource === 'from_paper') {
+            answerLines.push(`Answer: ${value}`)
+            if (leftover) solutionLines.push(leftover)
+            continue
+          }
+        }
+      }
       if (rest) solutionLines.push(rest)
       continue
     }
     if (inSolution) solutionLines.push(line.trimEnd())
   }
-  const solution = solutionLines
-    .join('\n')
+  // Bare "Sol." then "C, D" / "18" on the next line (FIITJEE often splits the key).
+  if (!answerLines.length && solutionLines.length) {
+    const first = String(solutionLines[0] ?? '').trim()
+    const lead = first.match(
+      /^(?:\(?\s*([A-D](?:\s*,\s*[A-D])*)\s*\)?|(-?\d+(?:\.\d+)?))\b[ \t]*(.*)$/i,
+    )
+    if (lead) {
+      const value = String(lead[1] || lead[2] || '').trim()
+      const leftover = String(lead[3] || '').trim()
+      const asAns = detectAnswerFromPaper(`Answer: ${value}`)
+      if (asAns.answerSource === 'from_paper') {
+        answerLines.push(`Answer: ${value}`)
+        if (leftover) solutionLines[0] = leftover
+        else solutionLines.shift()
+      }
+    }
+  }
+  const solutionRaw = solutionLines.join('\n')
+  const numberedAnswers = numberedAnswersFromPrintedSolution(solutionRaw)
+  if (!answerLines.length) {
+    const pn = Number(opts.printedNumber)
+    if (Number.isFinite(pn) && numberedAnswers.has(pn)) {
+      answerLines.push(`Answer: ${numberedAnswers.get(pn)}`)
+    } else if (numberedAnswers.size === 1) {
+      answerLines.push(`Answer: ${[...numberedAnswers.values()][0]}`)
+    } else {
+      const trailed = peelTrailingPrintedSolConclusion(solutionRaw)
+      if (trailed) answerLines.push(`Answer: ${trailed}`)
+    }
+  }
+  const solution = solutionRaw
     .replace(/\\(?:begin|end)\{(?:itemize|enumerate)\}/g, '')
     .replace(/\n{3,}/g, '\n\n')
     .trim()
-  return { answer: detectAnswerFromPaper(answerLines.join('\n')), solution }
+  return {
+    answer: detectAnswerFromPaper(answerLines.join('\n')),
+    solution,
+    ...(numberedAnswers.size ? { numberedAnswers } : {}),
+  }
 }
 
 /**
@@ -363,7 +522,11 @@ export function stripAnswerMetaLines(block) {
       if (BONUS_MARKS_TO_ALL_RE.test(t) || ZERO_MARKS_TO_ALL_RE.test(t)) return []
       if (PRINTED_ANSWER_TAIL.test(t)) {
         // 2025 P2: "Then the value of $r$ is \_\_\_\_. Answer: 6" — the question sentence stays.
-        const kept = line.replace(PRINTED_ANSWER_TAIL, '').trimEnd()
+        // Keep "choose the correct option. [Atomic Number: …]" (match-list ask, not a key).
+        const kept = line.replace(PRINTED_ANSWER_TAIL, (full, _line, value, offset, str) => {
+          const before = String(str).slice(Math.max(0, offset - 28), offset)
+          return printedAnswerTailIsAskWording(full, value, before) ? full : ''
+        }).trimEnd()
         return kept.trim() ? [kept] : []
       }
       if (ANSWER_PAREN.test(t) && t.length < 40) return []
@@ -376,11 +539,18 @@ export function stripAnswerMetaLines(block) {
 /**
  * Take a printed key off the question. The key can stay in the answer field.
  * Does not invent a key, and does not remove a sentence such as "the answer is a single number".
+ * Cuts at printed Sol./Ans. first so stripping a lone "Sol. 3" line cannot leave worked
+ * solution prose glued to the stem (2023 P1 Q13 after \\item[] chrome was rewritten).
  * @param {string} block
  */
 export function peelPrintedAnswerFromStem(block) {
-  let s = stripAnswerMetaLines(block)
-  s = s.replace(PRINTED_ANSWER_TAIL, '')
+  const cut = cutPrintedSolutionTail(block)
+  let s = stripAnswerMetaLines(cut?.head ?? block)
+  s = s.replace(/\n\s*\\item\s*\[\s*\]\s*$/i, '')
+  s = s.replace(PRINTED_ANSWER_TAIL, (full, _line, value, offset, str) => {
+    const before = String(str).slice(Math.max(0, offset - 28), offset)
+    return printedAnswerTailIsAskWording(full, value, before) ? full : ''
+  })
   s = s.replace(
     /\s+(?:(?:Official\s+)?(?:Ans(?:wer)?s?\.?|Key)|Correct\s+(?:option|answer))\s*[:.\-=]?\s*(?:is\s+)?\(?[A-D1-4](?:\s*[,;&/]\s*[A-D1-4])*\)?\.?\s*$/i,
     '',
@@ -390,6 +560,56 @@ export function peelPrintedAnswerFromStem(block) {
     '',
   )
   return s.trim()
+}
+
+const WORKED_SOL_CUE_RE =
+  /\n[ \t]*(?:General term of\b|for coefficient of\b|for coeff\. of\b|∴|\\therefore\b|Given\b[^\n]{0,80}?\\Rightarrow)/i
+
+/**
+ * Normalize stem/solution prose for overlap checks (markup drift only).
+ * @param {unknown} text
+ */
+function normSolutionOverlap(text) {
+  return String(text ?? '')
+    .replace(/\$+/g, '')
+    .replace(/\\(?:mathrm|mathbf|textbf|text|bold|boldsymbol)\s*/gi, '')
+    .replace(/[{}]/g, '')
+    .replace(/\\[A-Za-z]+/g, ' ')
+    .replace(/[^a-z0-9]+/gi, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .toLowerCase()
+}
+
+/**
+ * When Sol. chrome was stripped but worked steps still sit in the stem and match the
+ * saved solution, cut the stem back to the ask (2023 P1 Q13: "…2b is General term…").
+ * @param {unknown} text
+ * @param {unknown} solution
+ * @returns {string} cleaned stem, or '' when not this leak
+ */
+export function peelMatchingSolutionProseFromStem(text, solution) {
+  const t = String(text ?? '')
+  const sol = String(solution ?? '').trim()
+  if (t.length < 80 || sol.length < 40) return ''
+  const nt = normSolutionOverlap(t)
+  const ns = normSolutionOverlap(sol)
+  const probeLen = Math.min(100, Math.max(40, Math.floor(ns.length * 0.35)))
+  const probe = ns.slice(0, probeLen)
+  if (probe.length < 36 || !nt.includes(probe)) return ''
+  const cue = t.match(WORKED_SOL_CUE_RE)
+  if (!cue || cue.index == null || cue.index < 40) return ''
+  let head = t.slice(0, cue.index).trimEnd()
+  head = head.replace(/\n\s*\\item\s*\[\s*\]\s*$/i, '').trimEnd()
+  head = head.replace(/\n\s*(?:Ans(?:wer)?\.?|Sol(?:ution)?\.?)\b[^\n]*$/i, '').trimEnd()
+  if (head.length < 40 || head.length >= t.length - 24) return ''
+  // Keep only when the ask still reads like a finished stem, not a mid-working cut.
+  if (!/\bis\s*$/i.test(head) && !/(?:_{2,}|\.{3}|…|____|\\underline)\s*$/i.test(head)) {
+    // Fill-blank / integer asks often end with "is"; MCQ stems may end without that —
+    // still allow when the cue is clearly worked Sol. prose after a long ask.
+    if (head.length < 120) return ''
+  }
+  return head
 }
 
 /**

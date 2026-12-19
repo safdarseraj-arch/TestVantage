@@ -12,7 +12,16 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 import numpy as np  # noqa: E402
 
-from official_pyq_compare import figure_box_fraction, figure_place, snap_box_to_ink  # noqa: E402
+from official_pyq_compare import (  # noqa: E402
+    figure_box_fraction,
+    figure_place,
+    clamp_option_figure_to_letters,
+    fit_option_figure_box,
+    peel_option_letter_from_figure_box,
+    snap_box_to_ink,
+    tighten_option_figure_box,
+    tighten_stem_figure_box,
+)
 
 
 def check(name: str, ok: bool) -> None:
@@ -21,8 +30,8 @@ def check(name: str, ok: bool) -> None:
         raise SystemExit(1)
 
 
-check("place names", [figure_place(p) for p in ("text", "Question", "passage", "A", "(b)", "option C", "d.", "graph")]
-      == ["text", "text", "passage", "A", "B", "C", "D", ""])
+check("place names", [figure_place(p) for p in ("text", "Question", "passage", "solution", "A", "(b)", "option C", "d.", "graph")]
+      == ["text", "text", "passage", "solution", "A", "B", "C", "D", ""])
 
 check("0-1000 box becomes page fractions", figure_box_fraction([100, 200, 300, 600]) == (0.2, 0.1, 0.6, 0.3))
 check("swapped corners are sorted", figure_box_fraction([300, 600, 100, 200]) == (0.2, 0.1, 0.6, 0.3))
@@ -43,5 +52,115 @@ label = (130 / 800, 0.38, 150 / 800, 0.395)
 no_label = snap_box_to_ink(ink, (0.15, 0.29, 0.65, 0.41), [label])
 check("option letter on the left is kept out", no_label is not None and no_label[0] > 150 / 800)
 check("blank box rejected", snap_box_to_ink(ink, (0.7, 0.7, 0.9, 0.9)) is None)
+
+# Stem crop with ask-line + diagram + option scraps → keep the drawing only (2021 P1 Q12).
+stem_ink = np.zeros((1000, 800), dtype=bool)
+stem_ink[340:352, 280:560] = True  # ask-line text
+stem_ink[380:430, 290:550] = True  # diagram
+stem_ink[470:485, 300:580] = True  # option scrap
+stem_box = (0.35, 0.33, 0.72, 0.50)
+stem_tight = tighten_stem_figure_box(stem_ink, stem_box)
+check(
+    "stem figure peels ask-line and option scraps",
+    stem_tight is not None
+    and stem_tight[1] >= 0.36
+    and stem_tight[3] <= 0.45
+    and (stem_tight[3] - stem_tight[1]) >= 0.04,
+)
+
+# Option A with stem scrap "diol is" above a Newman / structure drawing.
+opt_ink = np.zeros((1000, 800), dtype=bool)
+opt_ink[680:690, 180:280] = True  # stem leftover words
+opt_ink[700:780, 170:290] = True  # Newman / structure
+opt_box = (0.20, 0.675, 0.36, 0.79)
+opt_tight = tighten_option_figure_box(opt_ink, opt_box)
+check(
+    "option figure peels stem scrap above the drawing",
+    opt_tight is not None
+    and opt_tight[1] >= 0.692
+    and (opt_tight[3] - opt_tight[1]) >= 0.05,
+)
+
+# Compact substituent labels above a ring must not be peeled as stem text (Q31 C MeS).
+mes_ink = np.zeros((1000, 800), dtype=bool)
+mes_ink[250:262, 190:230] = True  # MeS label
+mes_ink[272:340, 175:310] = True  # ring
+mes_box = (0.20, 0.24, 0.42, 0.36)
+mes_tight = tighten_option_figure_box(mes_ink, mes_box)
+check(
+    "option figure keeps compact MeS label above the ring",
+    mes_tight is not None and mes_tight[1] <= 0.252,
+)
+
+# 2-column grid: option A must drop MeS from the row below; option B drops lead-line text.
+grid = np.zeros((1000, 800), dtype=bool)
+grid[120:132, 180:420] = True  # lead line "The correct option"
+grid[160:220, 190:310] = True  # option A ring
+grid[250:262, 190:230] = True  # option C MeS leaking into A's box
+grid_a = fit_option_figure_box(grid, (0.20, 0.15, 0.42, 0.27))
+check(
+    "option A fit drops next-row MeS scrap",
+    grid_a is not None and grid_a[3] <= 0.235 and grid_a[1] >= 0.15,
+)
+grid_b = fit_option_figure_box(grid, (0.20, 0.115, 0.55, 0.23))
+check(
+    "option B fit drops wide lead-line scrap",
+    grid_b is not None and grid_b[1] >= 0.145,
+)
+letters = [
+    ("A", (0.18, 0.159, 0.205, 0.172)),
+    ("B", (0.545, 0.159, 0.568, 0.172)),
+    ("C", (0.18, 0.249, 0.205, 0.262)),
+    ("D", (0.545, 0.249, 0.568, 0.262)),
+]
+clamped_a = clamp_option_figure_to_letters((0.20, 0.15, 0.43, 0.26), letters, "A")
+check("option A letter clamp stops before row-2 MeS", clamped_a[3] <= 0.226)
+clamped_c = clamp_option_figure_to_letters((0.20, 0.20, 0.43, 0.32), letters, "C")
+check("option C letter clamp starts below row-1 NO2", clamped_c[1] >= 0.216)
+peeled_a = peel_option_letter_from_figure_box((0.175, 0.154, 0.430, 0.222), letters, "A")
+check("option A crop starts after printed (A)", peeled_a[0] >= 0.205)
+peeled_b = peel_option_letter_from_figure_box((0.535, 0.136, 0.760, 0.224), letters, "B")
+check("option B crop starts after printed (B)", peeled_b[0] >= 0.568)
+already = peel_option_letter_from_figure_box((0.220, 0.154, 0.430, 0.222), letters, "A")
+check("tight option crop already past the letter stays put", already[0] == 0.220)
+
+# Option A–D: tall stack rejected; wide short Fischer row kept (mirrors crop_suggested_figures).
+from official_pyq_compare import (  # noqa: E402
+    _OPTION_CLUBBED_H,
+    _OPTION_PAGE_SLAB_H,
+    _OPTION_PAGE_SLAB_W,
+)
+
+
+def option_clubbed(w: float, h: float) -> bool:
+    return h >= _OPTION_CLUBBED_H or (w >= _OPTION_PAGE_SLAB_W and h >= _OPTION_PAGE_SLAB_H)
+
+
+check("wide short Fischer option row is not clubbed", not option_clubbed(0.75, 0.11))
+check("tall stacked A+B option box is clubbed", option_clubbed(0.75, 0.22))
+check("near-page option slab is clubbed", option_clubbed(0.95, 0.14))
+
+from official_pyq_compare import (  # noqa: E402
+    find_reaction_scheme_box,
+    scheme_figure_looks_bad,
+    text_figure_looks_clubbed,
+)
+
+check("stacked P–S reaction schemes are not clubbed", not text_figure_looks_clubbed(0.35, 0.20))
+check("wide watermark band is clubbed", text_figure_looks_clubbed(0.50, 0.15))
+check("near-page stem slab is clubbed", text_figure_looks_clubbed(0.60, 0.18))
+
+# Wide short styrene / metal-halide strips are valid scheme crops (not watermark slabs).
+check("wide short scheme strip is allowed", not scheme_figure_looks_bad(0.80, 0.11))
+check("near-page tall scheme slab is rejected", scheme_figure_looks_bad(0.96, 0.22))
+
+# Auto scheme crop: topmost band under the lead (not lower option-structure ink).
+scheme_ink = np.zeros((1000, 800), dtype=bool)
+scheme_ink[120:210, 80:720] = True  # scheme under lead (~0.12–0.21)
+scheme_ink[250:310, 100:350] = True  # option structure drawings lower down
+scheme_box = find_reaction_scheme_box(scheme_ink, 0.105, 0.320)
+check("scheme box prefers the top band under the lead", scheme_box is not None and scheme_box[1] < 0.14 and scheme_box[3] < 0.25)
+check("scheme box pads below the ink (iii reagents)", scheme_box is not None and scheme_box[3] >= 0.21)
+check("blank scheme window rejected", find_reaction_scheme_box(np.zeros((1000, 800), dtype=bool), 0.10, 0.30) is None)
 
 print("\nAll figure box tests passed")

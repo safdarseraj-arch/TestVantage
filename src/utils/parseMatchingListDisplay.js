@@ -159,10 +159,78 @@ function promoteUnlabeledSetToMissingLetter(text) {
   return [intro2, nextList.trim(), tail.trim()].filter(Boolean).join('\n\n')
 }
 
+function separateInterleavedRomanLetters(src) {
+  const rows = ['I', 'II', 'III', 'IV']
+  const cols = ['P', 'Q', 'R', 'S', 'T']
+  const hits = []
+  for (const label of [...rows, ...cols]) {
+    const re = new RegExp(`(?:^|\\n)[ \\t]*\\(\\s*${label}\\s*\\)(?=[ \\t]*(?:\\n|$|\\S))`, 'g')
+    for (const m of src.matchAll(re)) {
+      if (m.index == null) continue
+      const leadLen = m[0].startsWith('\n') ? 1 : 0
+      const start = m.index + leadLen
+      const end = m.index + m[0].length
+      const before = src.slice(0, start)
+      if (((before.match(/\$/g) || []).length % 2) === 1) continue
+      const after = src.slice(end, end + 20)
+      if (/^\s*(?:\\rightarrow|→|->)/.test(after)) continue
+      hits.push({ letter: label, kind: rows.includes(label) ? 'row' : 'col', start, end })
+    }
+  }
+  hits.sort((a, b) => a.start - b.start)
+  const seen = new Set()
+  const uniq = []
+  for (const h of hits) {
+    if (seen.has(h.letter)) continue
+    seen.add(h.letter)
+    uniq.push(h)
+  }
+  const rowHits = uniq.filter((h) => h.kind === 'row')
+  const colHits = uniq.filter((h) => h.kind === 'col')
+  if (rowHits.length < 2 || colHits.length < 2) return null
+  const firstCol = Math.min(...colHits.map((h) => h.start))
+  const lastRow = Math.max(...rowHits.map((h) => h.start))
+  if (firstCol >= lastRow) return null
+  let gaps = 0
+  for (let i = 0; i < rowHits.length - 1; i += 1) {
+    if (colHits.some((c) => c.start > rowHits[i].start && c.start < rowHits[i + 1].start)) gaps += 1
+  }
+  if (gaps < 1) return null
+
+  const optAt = src.search(/(?:^|\n)[ \t]*(?:\\begin\{tabular\}|(?:\\item\s*\[\s*)?\(\s*A\s*\)\s*(?:\(?\s*I\b|P\b)|Which\s+one\s+of\s+the\s+following|The\s+correct\s+option)/i)
+  const limit = optAt > 40 ? optAt : src.length
+  const stream = uniq.filter((h) => h.start < limit).sort((a, b) => a.start - b.start)
+  if (stream.length < 4) return null
+
+  const items = stream.map((h, i) => {
+    const next = stream[i + 1]
+    const end = next && next.start < limit ? next.start : limit
+    const body = src.slice(h.end, end)
+      .replace(/(?:^|\n)[ \t]*(?:List|Column)[ \t]*[-–]?[ \t]*I{1,2}[ \t]*$/i, '')
+      .trim()
+    return { ...h, body }
+  })
+  const listI = items.filter((x) => x.kind === 'row' && x.body)
+  const listII = items.filter((x) => x.kind === 'col' && x.body)
+  if (listI.length < 2 || listII.length < 2) return null
+  const intro = src.slice(0, stream[0].start)
+    .replace(/(?:(?:^|\n)[ \t]*\**[ \t]*(?:List|Column)[ \t]*[-–]?[ \t]*I{1,2}[ \t]*\**[ \t]*)+$/i, '')
+    .trim()
+  const tail = src.slice(limit).trim()
+  return [
+    intro,
+    `List-I\n${listI.map((x) => `(${x.letter}) ${x.body}`).join('\n')}`,
+    `List-II\n${listII.map((x) => `(${x.letter}) ${x.body}`).join('\n')}`,
+    tail,
+  ].filter(Boolean).join('\n\n')
+}
+
 export function separateInterleavedMatchColumns(text) {
   const src = unwrapTextWrappedListNumbers(text)
   // Do not rebuild "(P) → (5), (Q) → (4)" into List-I (P)→(Q) and List-II (5)(4).
   if (looksLikeMatchAnswerKey(src)) return promoteUnlabeledSetToMissingLetter(src)
+  const romanSeparated = separateInterleavedRomanLetters(src)
+  if (romanSeparated) return promoteUnlabeledSetToMissingLetter(romanSeparated)
   const letters = ['P', 'Q', 'R', 'S']
   const nums = ['1', '2', '3', '4', '5']
   const hits = []
@@ -301,10 +369,19 @@ function splitTopLevelLatex(text, delimiter) {
       i = end
       continue
     }
-    if (t[i] === '\\' && (t[i + 1] === '{' || t[i + 1] === '}')) {
+    if (t[i] === '\\' && (t[i + 1] === '{' || t[i + 1] === '}' || t[i + 1] === '&')) {
       cur += t.slice(i, i + 2)
       i += 2
       continue
+    }
+    if (delimiter === '&' && t.startsWith('![', i)) {
+      const mid = t.indexOf('](', i + 2)
+      const close = mid > 0 ? t.indexOf(')', mid + 2) : -1
+      if (close > mid && !t.slice(i, close).includes('\n')) {
+        cur += t.slice(i, close + 1)
+        i = close + 1
+        continue
+      }
     }
     if (t[i] === '{') brace += 1
     else if (t[i] === '}') brace = Math.max(0, brace - 1)
@@ -558,8 +635,31 @@ export function flattenTabularMatchLists(text) {
     const afterM = rest.slice(endRel).match(TABULAR_END)
     after = rest.slice(endRel + (afterM?.[0]?.length ?? 0))
   }
-  const body = rest.slice(0, endRel)
+  let body = rest.slice(0, endRel)
   const intro = s.slice(0, beginAt).trim()
+
+  // Page breaks split one List-I/II table into two consecutive \begin{tabular} blocks (e.g. rows I-II then III-IV).
+  for (let extra = 0; extra < 3; extra += 1) {
+    const lead = after.match(/^(?:\s|---\s*page\s*---)*/i)?.[0] || ''
+    const nextRest = after.slice(lead.length)
+    const nextBegin = nextRest.match(new RegExp(`^${TABULAR_BEGIN.source}`, 'i'))
+    if (!nextBegin) break
+    const nextTail = nextRest.slice(nextBegin[0].length)
+    const nextEnd = nextTail.search(TABULAR_END)
+    if (nextEnd < 0) break
+    const nextBody = nextTail.slice(0, nextEnd)
+    const looksLikeContinuation =
+      /\(\s*(?:I{1,3}|IV|[PQRST]|[1-5])\s*\)/.test(nextBody) &&
+      !(
+        (nextBody.match(/\(\s*[A-D]\s*\)\s*&/gi) || []).length >= 2 &&
+        /(?:\\rightarrow|\\to\b|→|->)/.test(nextBody)
+      )
+    if (!looksLikeContinuation) break
+    const nextEndM = nextTail.slice(nextEnd).match(TABULAR_END)
+    body = `${body}\n\\\\\n${nextBody}`
+    after = nextTail.slice(nextEnd + (nextEndM?.[0]?.length ?? 0))
+  }
+  body = normalizeBrokenMathpixGraphics(body)
 
   // "Codes:" P/Q/R/S digit grids are the printed option key, not List-I/II columns.
   // Leave the tabular so peelGluedMcqOptions can drop the whole Codes block.
@@ -1105,6 +1205,35 @@ function includePrecedingFigure(text, head) {
   ) {
     return head
   }
+  // Row crop after "(IV) text…" / "(S) (single enantiomer)…" belongs on that List-I row,
+  // not pulled into List-II (2023 P1 Chem Q16). Do not treat \caption{(P)} as a row body
+  // (figure-only List-I/II cards still need the pull).
+  const beforeFig = before.slice(Math.max(0, at - 500))
+  if (!/\\caption\s*\{\s*\(\s*[PQRS]\s*\)\s*\}\s*$/i.test(beforeFig.replace(/\s+$/, ''))) {
+    const roman = [...beforeFig.matchAll(/\(\s*(I{1,3}|IV)\s*\)/gi)]
+    const lastRoman = roman[roman.length - 1]
+    if (lastRoman && lastRoman.index != null) {
+      const afterMark = beforeFig.slice(lastRoman.index + lastRoman[0].length)
+      const prose = afterMark
+        .replace(/\\includegraphics(?:\[[^\]]*\])?\{[^}]*\}/gi, '')
+        .replace(/!\[[^\]]*\]\([^)]*\)/g, '')
+        .replace(/\s+/g, ' ')
+        .trim()
+      if (prose.length >= 12) return head
+    }
+    const letter = [...beforeFig.matchAll(/\(\s*([PQRS])\s*\)/gi)]
+    const lastLetter = letter[letter.length - 1]
+    if (lastLetter && lastLetter.index != null) {
+      const afterMark = beforeFig.slice(lastLetter.index + lastLetter[0].length)
+      // Any non-empty List-I row body (even a short “single enantiomer” remnant) owns the crop.
+      const prose = afterMark
+        .replace(/\\includegraphics(?:\[[^\]]*\])?\{[^}]*\}/gi, '')
+        .replace(/!\[[^\]]*\]\([^)]*\)/g, '')
+        .replace(/\s+/g, ' ')
+        .trim()
+      if (prose.length >= 1) return head
+    }
+  }
   return { ...head, index: at }
 }
 
@@ -1497,6 +1626,346 @@ function preferRicherMatchParse(parsed, media) {
 const MATCH_OUTRO_RE =
   /\n\s*(?=Which (?:one )?of the following\b|Match (?:each|the)\b|\[?\s*Given\s*:|The correct (?:option|match)\b|Choose the correct\b)/i
 
+const AS_SHOWN_STEM_FIG_RE =
+  /\b(?:as shown in (?:the )?(?:figure|diagram)|shown in the figure)\b/i
+
+/** Plural cue: drawings belong inside List-I rows (2022 P1 Q34), not one stem figure. */
+const AS_SHOWN_LIST_ROW_FIGS_RE =
+  /\b(?:as shown in (?:the )?figures|indicated in the figures|shown in (?:the )?figures)\b/i
+
+const STEM_FIGURE_CHUNK_RE =
+  /(?:\\begin\{figure\}[\s\S]*?\\end\{figure\}|\\includegraphics(?:\[[^\]]*\])?\{[^}]+\}|!\[[^\]]*\]\([^)]+\))/gi
+
+/**
+ * “As shown in figures” / “indicated in the figures”: each List-I (I)–(IV) row
+ * gets its own OCR crop. Heal often dumps those crops after “Which one…”, and
+ * MatchListDisplay never shows that tail. Do not invent drawings; do not touch
+ * singular “as shown in the figure” stem cards (Q33).
+ * @param {unknown} text
+ */
+export function placeAsShownFiguresIntoListIRows(text) {
+  const s = String(text ?? '')
+  if (!AS_SHOWN_LIST_ROW_FIGS_RE.test(s) || !extractMathpixImageUrls(s).length) return s
+  const head = findStandaloneHeader(s, LIST_I_RE, /^\s*\(\s*[APQR]/)
+  if (!head) return s
+  const intro = s.slice(0, head.index)
+  if (!AS_SHOWN_LIST_ROW_FIGS_RE.test(intro)) return s
+
+  const after = s.slice(head.index)
+  const listIIHead = findStandaloneHeader(after, LIST_II_RE, /^\s*\(\s*[1-5PQRS]/)
+  const listIIAt =
+    listIIHead?.index ?? after.search(/(?:^|\n)\s*(?:List|Column)\s*[-–]?\s*II\b/i)
+  const listIBlock = listIIAt >= 0 ? after.slice(0, listIIAt) : after
+  const tail = listIIAt >= 0 ? after.slice(listIIAt) : ''
+
+  /** @type {{ label: string, start: number, end: number, bodyStart: number }[]} */
+  const rows = []
+  for (const m of listIBlock.matchAll(/\(\s*(I{1,3}|IV)\s*\)/gi)) {
+    if (m.index == null) continue
+    const label = String(m[1] || '').toUpperCase()
+    if (!['I', 'II', 'III', 'IV'].includes(label)) continue
+    const lineStart = listIBlock.lastIndexOf('\n', m.index - 1) + 1
+    if (m.index > lineStart && /[^\s]/.test(listIBlock.slice(lineStart, m.index))) continue
+    rows.push({
+      label,
+      start: m.index,
+      end: m.index + m[0].length,
+      bodyStart: m.index + m[0].length,
+    })
+  }
+  rows.sort((a, b) => a.start - b.start)
+  if (rows.length < 2) return s
+
+  const bodyOf = (i) => {
+    const next = rows[i + 1]
+    return listIBlock.slice(rows[i].bodyStart, next ? next.start : listIBlock.length)
+  }
+  const rowHasFig = (i) => /\\includegraphics|!\[[^\]]*\]\(/.test(bodyOf(i))
+  if (rows.filter((_, i) => rowHasFig(i)).length >= 2) return s
+
+  const inRowUrls = new Set(
+    rows.flatMap((_, i) => extractMathpixImageUrls(bodyOf(i))),
+  )
+  const seen = new Set()
+  const orphans = extractMathpixImageUrls(s).filter((url) => {
+    if (inRowUrls.has(url) || seen.has(url)) return false
+    seen.add(url)
+    return true
+  })
+  const needy = rows.map((_, i) => i).filter((i) => !rowHasFig(i))
+  if (needy.length < 2 || orphans.length < 2) return s
+
+  const orphanSet = new Set(orphans)
+  const stripOrphans = (chunk) =>
+    String(chunk ?? '')
+      .replace(STEM_FIGURE_CHUNK_RE, (block) => {
+        const urls = extractMathpixImageUrls(block)
+        if (urls.length && urls.every((u) => orphanSet.has(u))) return ''
+        return block
+      })
+      .replace(/\n{3,}/g, '\n\n')
+
+  let nextListI = stripOrphans(listIBlock)
+  // Re-find rows after strip (offsets shift when figures sat inside List-I text).
+  /** @type {{ label: string, start: number, end: number, bodyStart: number }[]} */
+  const nextRows = []
+  for (const m of nextListI.matchAll(/\(\s*(I{1,3}|IV)\s*\)/gi)) {
+    if (m.index == null) continue
+    const label = String(m[1] || '').toUpperCase()
+    if (!['I', 'II', 'III', 'IV'].includes(label)) continue
+    const lineStart = nextListI.lastIndexOf('\n', m.index - 1) + 1
+    if (m.index > lineStart && /[^\s]/.test(nextListI.slice(lineStart, m.index))) continue
+    nextRows.push({
+      label,
+      start: m.index,
+      end: m.index + m[0].length,
+      bodyStart: m.index + m[0].length,
+    })
+  }
+  nextRows.sort((a, b) => a.start - b.start)
+  if (nextRows.length < 2) return s
+
+  let ui = 0
+  /** @type {string[]} */
+  const parts = []
+  let cursor = 0
+  for (let i = 0; i < nextRows.length; i += 1) {
+    const row = nextRows[i]
+    const next = nextRows[i + 1]
+    const bodyEnd = next ? next.start : nextListI.length
+    parts.push(nextListI.slice(cursor, row.bodyStart))
+    let body = nextListI.slice(row.bodyStart, bodyEnd)
+    if (!/\\includegraphics|!\[[^\]]*\]\(/.test(body) && ui < orphans.length) {
+      const fig = `\\includegraphics{${orphans[ui++]}}`
+      body = `${body.replace(/\s+$/, '')}\n${fig}\n`
+    }
+    parts.push(body)
+    cursor = bodyEnd
+  }
+  parts.push(nextListI.slice(cursor))
+  if (ui < 2) return s
+
+  return [stripOrphans(intro).trim(), parts.join('').trim(), stripOrphans(tail).trim()]
+    .filter(Boolean)
+    .join('\n\n')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim()
+}
+
+/**
+ * True when a List-I row body is missing its structure drawing (empty, or only
+ * “(single enantiomer)” / an arrow left after Mathpix stole the figure into List-II).
+ * @param {unknown} body
+ */
+function listIRowNeedsFigure(body) {
+  const t = String(body ?? '')
+  if (/\\includegraphics|!\[[^\]]*\]\(/.test(t)) return false
+  const prose = t
+    .replace(/\$[^$]*\$/g, ' ')
+    .replace(/\\[a-zA-Z]+\s*\{[^{}]*\}/g, ' ')
+    .replace(/\\[a-zA-Z]+/g, ' ')
+    .replace(/[{}$]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+  if (!prose) return true
+  if (/^(?:single enantiomer)$/i.test(prose)) return true
+  if (prose.length <= 28 && /enantiomer/i.test(prose)) return true
+  return false
+}
+
+const LIST_II_PROSE_VALUE_RE =
+  /\b(?:Inversion|Retention|Mixture|configuration|enantiomers?|diastereomers?|structural isomers?)\b/i
+
+/**
+ * Trailing List-I figures that Mathpix left after List-II (or glued onto “Mixture of
+ * diastereomers”) go back onto thin List-I rows (2023 P1 Chem Q16 / paper Q50).
+ * Does not invent drawings — only moves figures already on the card.
+ * @param {unknown} text
+ */
+export function giveOrphanFiguresToThinListIRows(text) {
+  const s = String(text ?? '')
+  if (!extractMathpixImageUrls(s).length) return s
+  const listIHead = findStandaloneHeader(s, LIST_I_RE, /^\s*\(\s*[APQR]/)
+  if (!listIHead) return s
+  const afterI = s.slice(listIHead.index)
+  const listIIHead = findStandaloneHeader(afterI, LIST_II_RE, /^\s*\(\s*[1-5PQRS]/)
+  const listIIRel =
+    listIIHead?.index ?? afterI.search(/(?:^|\n)\s*(?:List|Column)\s*[-–]?\s*II\b/i)
+  if (listIIRel < 0) return s
+  const intro = s.slice(0, listIHead.index)
+  let listI = afterI.slice(0, listIIRel)
+  let listII = afterI.slice(listIIRel)
+
+  /** @type {string[]} */
+  const orphans = []
+  const takeFigChunk = (chunk) => {
+    for (const url of extractMathpixImageUrls(chunk)) {
+      if (!orphans.includes(url)) orphans.push(url)
+    }
+    return ''
+  }
+
+  // Figures glued after a prose List-II value (row 5 “Mixture of diastereomers” + crops).
+  listII = listII.replace(
+    /(\(\s*[1-5]\s*\)[^\n]*\n?[^\n]*?)((?:\s*(?:\\includegraphics(?:\[[^\]]*\])?\{[^}]+\}|!\[[^\]]*\]\([^)]+\)))+)/g,
+    (full, prose, figs) => {
+      if (!LIST_II_PROSE_VALUE_RE.test(prose)) return full
+      if (/\\includegraphics|!\[[^\]]*\]\(/.test(prose)) return full
+      takeFigChunk(figs)
+      return prose.replace(/\s+$/, '')
+    },
+  )
+
+  // Bare trailing figure block after the lists.
+  listII = listII.replace(
+    /(?:\n[ \t]*)((?:\\includegraphics(?:\[[^\]]*\])?\{[^}]+\}|!\[[^\]]*\]\([^)]+\))(?:[ \t]*\n[ \t]*(?:\\includegraphics(?:\[[^\]]*\])?\{[^}]+\}|!\[[^\]]*\]\([^)]+\)))*)[ \t]*$/i,
+    (_, figs) => {
+      takeFigChunk(figs)
+      return ''
+    },
+  )
+  if (!orphans.length) return s
+
+  /** @type {{ letter: string, start: number, end: number, bodyStart: number }[]} */
+  const rows = []
+  for (const m of listI.matchAll(/\(\s*([PQRS])\s*\)/gi)) {
+    if (m.index == null) continue
+    const lineStart = listI.lastIndexOf('\n', m.index - 1) + 1
+    if (m.index > lineStart && /[^\s]/.test(listI.slice(lineStart, m.index))) continue
+    rows.push({
+      letter: String(m[1] || '').toUpperCase(),
+      start: m.index,
+      end: m.index + m[0].length,
+      bodyStart: m.index + m[0].length,
+    })
+  }
+  rows.sort((a, b) => a.start - b.start)
+  if (rows.length < 2) return s
+
+  const bodyOf = (i) => {
+    const next = rows[i + 1]
+    return listI.slice(rows[i].bodyStart, next ? next.start : listI.length)
+  }
+  const reactionTextRow = (body) =>
+    !/\\includegraphics|!\[[^\]]*\]\(/.test(body) && /\\xrightarrow/i.test(body)
+
+  let needy = rows
+    .map((row, i) => (listIRowNeedsFigure(bodyOf(i)) ? i : -1))
+    .filter((i) => i >= 0)
+
+  // Three trailing Mathpix row crops are (Q)(R)(S) on the paper (2023 P1 Chem Q16).
+  // Prefer those bitmaps over KaTeX text so List-I arrows/structures stay aligned.
+  const qIdx = rows.findIndex((r) => r.letter === 'Q')
+  const rIdx = rows.findIndex((r) => r.letter === 'R')
+  const sIdx = rows.findIndex((r) => r.letter === 'S')
+  if (
+    orphans.length >= 3 &&
+    qIdx >= 0 &&
+    rIdx >= 0 &&
+    sIdx >= 0 &&
+    reactionTextRow(bodyOf(qIdx)) &&
+    reactionTextRow(bodyOf(rIdx)) &&
+    (listIRowNeedsFigure(bodyOf(sIdx)) || reactionTextRow(bodyOf(sIdx)))
+  ) {
+    needy = [qIdx, rIdx, sIdx]
+  }
+  if (!needy.length) return s
+
+  // (Q)(R)(S) crops stay in scan order; otherwise use the last N orphans for thin rows.
+  const assign =
+    needy.length === 3 && orphans.length >= 3 && needy[0] === qIdx
+      ? orphans.slice(0, 3)
+      : orphans.slice(Math.max(0, orphans.length - needy.length))
+  let ui = 0
+  /** @type {string[]} */
+  const parts = []
+  let cursor = 0
+  for (let i = 0; i < rows.length; i += 1) {
+    const row = rows[i]
+    const next = rows[i + 1]
+    const bodyEnd = next ? next.start : listI.length
+    parts.push(listI.slice(cursor, row.bodyStart))
+    let body = listI.slice(row.bodyStart, bodyEnd)
+    if (needy.includes(i) && ui < assign.length) {
+      // Row crop already holds name/structure + arrow; drop thin remnant text.
+      const fig = `\\includegraphics{${assign[ui++]}}`
+      body = `${fig}\n`
+    }
+    parts.push(body)
+    cursor = bodyEnd
+  }
+  parts.push(listI.slice(cursor))
+  if (ui < 1) return s
+
+  const used = new Set(assign.slice(0, ui))
+  const stripUsed = (chunk) =>
+    String(chunk ?? '')
+      .replace(/\\includegraphics(?:\[[^\]]*\])?\{[^}]+\}|!\[[^\]]*\]\([^)]+\)/gi, (block) => {
+        const urls = extractMathpixImageUrls(block)
+        if (urls.length && urls.every((u) => used.has(u))) return ''
+        return block
+      })
+      .replace(/\n{3,}/g, '\n\n')
+
+  return [intro.trim(), parts.join('').trim(), stripUsed(listII).trim()]
+    .filter(Boolean)
+    .join('\n\n')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim()
+}
+
+/**
+ * Paper order for “as shown in the figure” match lists is stem → figure → List-I/II.
+ * Heal sometimes appends the drawing after the lists / “Which one…”. Move those
+ * trailing stem drawings back above List-I. Leaves lists-only cards alone, and
+ * leaves a figure already above the lists alone. Does not invent drawings.
+ * @param {unknown} text
+ */
+export function placeAsShownStemFigureBeforeLists(text) {
+  const s = String(text ?? '')
+  if (!AS_SHOWN_STEM_FIG_RE.test(s) || !extractMathpixImageUrls(s).length) return s
+  const head = findStandaloneHeader(s, LIST_I_RE, /^\s*\(\s*[APQR]/)
+  if (!head) return s
+  const intro = s.slice(0, head.index)
+  if (!AS_SHOWN_STEM_FIG_RE.test(intro)) return s
+  if (extractMathpixImageUrls(intro).length) return s
+
+  const after = s.slice(head.index)
+  const cueAt = after.search(MATCH_OUTRO_RE)
+  /** @type {string[]} */
+  const moved = []
+  let lists = after
+  let outro = ''
+  if (cueAt >= 0) {
+    lists = after.slice(0, cueAt)
+    outro = after.slice(cueAt).replace(STEM_FIGURE_CHUNK_RE, (block) => {
+      moved.push(block.trim())
+      return ''
+    })
+    outro = outro.replace(/\n{3,}/g, '\n\n').trim()
+  } else {
+    // Heal append with no “Which one…” line: peel only a bare trailing figure
+    // after text list rows (not figure-row List-I/II cards).
+    if (/\(\s*(?:[PQRSTU1-5]|I{1,3}|IV)\s*\)\s*(?:\\includegraphics|!\[)/i.test(after)) return s
+    const trail = after.match(
+      /(?:\n[ \t]*)((?:\\includegraphics(?:\[[^\]]*\])?\{[^}]+\}|!\[[^\]]*\]\([^)]+\))(?:[ \t]*\n[ \t]*(?:\\includegraphics(?:\[[^\]]*\])?\{[^}]+\}|!\[[^\]]*\]\([^)]+\)))*)[ \t]*$/i,
+    )
+    if (!trail || trail.index == null) return s
+    moved.push(
+      ...(trail[1].match(/\\includegraphics(?:\[[^\]]*\])?\{[^}]+\}|!\[[^\]]*\]\([^)]+\)/gi) || []).map((b) =>
+        b.trim(),
+      ),
+    )
+    lists = after.slice(0, trail.index)
+  }
+  if (!moved.length) return s
+  return [intro.trim(), moved.join('\n'), lists.trim(), outro]
+    .filter(Boolean)
+    .join('\n\n')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim()
+}
+
 /** The question line printed under the lists, not part of the last row. */
 function peelRowOutro(rows) {
   const list = Array.isArray(rows) ? rows : []
@@ -1624,15 +2093,19 @@ function parseMatchingListForDisplayNoCache(text, options) {
 }
 
 function parseMatchingListForDisplayUnsafe(text, options) {
-  const combined = stripEmptyImageMarkdown(
-    stripEmptyFigureShells(stitchMatchListSource(String(text ?? '').replace(/\r\n/g, '\n'), options)),
+  const combined = placeAsShownStemFigureBeforeLists(
+    stripEmptyImageMarkdown(
+      stripEmptyFigureShells(stitchMatchListSource(String(text ?? '').replace(/\r\n/g, '\n'), options)),
+    ),
   )
   if (combined.length > MATCH_PARSE_MAX_CHARS) return null
-  const raw = separateInterleavedMatchColumns(
-    repairMatchListOcrGlitches(
-      rewriteLatexItemLabels(
-        flattenTabularMatchLists(
-          normalizeBrokenMathpixGraphics(stripLatexBold(stripMarkdownBoldOutsideMath(combined))),
+  const raw = placeAsShownStemFigureBeforeLists(
+    separateInterleavedMatchColumns(
+      repairMatchListOcrGlitches(
+        rewriteLatexItemLabels(
+          flattenTabularMatchLists(
+            normalizeBrokenMathpixGraphics(stripLatexBold(stripMarkdownBoldOutsideMath(combined))),
+          ),
         ),
       ),
     ),

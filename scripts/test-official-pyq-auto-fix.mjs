@@ -214,6 +214,47 @@ await test('reject reason: number-answer correction with options, and wrong prin
   assert.equal(officialPyqAutoFixRejectReason(card, { text: 'Q.7 Find $n^2$.', passageText: '', options: [] }, { printedNumber: 7 }), '')
 })
 
+await test('reject reason: Compare must not turn printed vector arrows into bars', () => {
+  const card = {
+    text: 'Let O be the origin and $\\overrightarrow{\\mathrm{OA}}=2\\hat{\\mathrm{i}}$',
+    questionType: 'multiple_correct',
+    options: ['Projection of $\\overrightarrow{\\mathrm{OC}}$', 'b', 'c', 'd'],
+  }
+  assert.match(
+    officialPyqAutoFixRejectReason(card, {
+      text: 'Let O be the origin and $\\overline{\\mathrm{OA}}=2\\hat{\\mathrm{i}}$',
+      passageText: '',
+      options: ['Projection of $\\overline{\\mathrm{OC}}$', 'b', 'c', 'd'],
+    }),
+    /vector arrows/,
+  )
+})
+
+await test('reject reason: Compare correction that moves a Physics stem into a Chemistry slot', () => {
+  const card = {
+    text: 'The major product formed in the following reaction is',
+    subject: 'chemistry',
+    questionType: 'single_correct',
+    options: ['a', 'b', 'c', 'd'],
+  }
+  assert.match(
+    officialPyqAutoFixRejectReason(card, {
+      text: 'A thin rod is free to rotate about a hollow spherical shell with angular momentum L.',
+      passageText: '',
+      options: ['a', 'b', 'c', 'd'],
+    }),
+    /Physics, not Chemistry/,
+  )
+  assert.equal(
+    officialPyqAutoFixRejectReason(card, {
+      text: 'The major product with phenol and the reagent is',
+      passageText: '',
+      options: ['a', 'b', 'c', 'd'],
+    }),
+    '',
+  )
+})
+
 await test('a card changed by an earlier auto-fix is tried again when flagged, not listed as edited by the admin', async () => {
   const paper = freshPaper(2089, {
     flagged: [3],
@@ -324,6 +365,86 @@ await test('a re-split that shifts card numbers keeps each fixed card on its own
     assert.equal(kept.filter((q) => q.text === fix45.text).length, 1)
   }
 })
+await test('cheap local repairs fill empty MCQ options and clear truncated solution TeX before Compare', async () => {
+  const {
+    applyCheapOfficialPyqCardRepairs,
+    repairTruncatedSolutionTeX,
+  } = await import('../src/utils/officialPyqCheapLocalRepair.js')
+  const { officialPyqCardHumanEdited } = await import('../src/utils/officialPyqAutoFix.js')
+
+  const ocr = [
+    'Q.1 A small object is placed at the center of a large evacuated hollow spherical container.',
+    '(A) $t_1 / t_2 = 1 / 2$',
+    '(B) $t_1 / t_2 = 2$',
+    '(C) $t_1 / t_2 = 4$',
+    '(D) $t_1 / t_2 = 1 / 4$',
+  ].join('\n')
+  const emptyOpts = {
+    text: 'A small object is placed at the center of a large evacuated hollow spherical container.',
+    options: ['', '', '', ''],
+    questionType: 'multiple_correct',
+    subject: 'physics',
+  }
+  const filled = applyCheapOfficialPyqCardRepairs(emptyOpts, ocr)
+  assert.ok(filled.sources.includes('auto_fill_options'), JSON.stringify(filled.sources))
+  assert.equal((filled.card.options || []).filter((o) => String(o || '').trim()).length, 4)
+
+  const trunc = repairTruncatedSolutionTeX({
+    solution: '$$\\begin{aligned}\n& S_{n}=\\sum_{k=1}^{n} \\cot ^',
+  })
+  assert.equal(String(trunc.solution || '').trim(), '')
+
+  assert.equal(officialPyqCardHumanEdited({ adminEdited: true, editSource: 'auto_fill_options' }), false)
+  assert.equal(officialPyqCardHumanEdited({ adminEdited: true, editSource: 'auto_scheme_crop' }), false)
+  assert.equal(officialPyqCardHumanEdited({ adminEdited: true }), true)
+
+  // Live Auto-fix path: empty options card is fixed locally without calling Compare.
+  const paper = freshPaper(2099, {
+    flagged: [1],
+    edit: {
+      0: {
+        text: emptyOpts.text,
+        options: ['', '', '', ''],
+        questionType: 'multiple_correct',
+      },
+    },
+  })
+  updateOfficialPyqPendingPaper(paper.id, { preparedText: ocr })
+  const { asked, compare } = stubCompare({})
+  const out = await autoFixFlaggedOfficialPyqCards(paper.id, { compare })
+  assert.equal(out.ok, true)
+  assert.deepEqual(asked, [], `Compare must not run when cheap fill works; asked=${JSON.stringify(asked)}`)
+  assert.ok(out.fixed.includes(1), JSON.stringify(out))
+  const card = getOfficialPyqPendingPaper(paper.id).questions[0]
+  assert.equal((card.options || []).filter((o) => String(o || '').trim()).length, 4)
+  assert.match(String(card.editSource || ''), /^auto_/)
+})
+
+await test('SMILES structure cards stay on the Auto-fix to-do after one miss', async () => {
+  const paper = freshPaper(2098, {
+    flagged: [2],
+    edit: {
+      1: {
+        text: 'The major product is <smiles>CCO</smiles>',
+        options: ['$1$', '$2$', '$3$', '$4$'],
+        autoFix: { tried: ['999:dead'], at: Date.now() - 1000, outcome: 'needs_admin', structureTries: 0 },
+        adminEdited: true,
+        editSource: 'auto_compare',
+      },
+    },
+  })
+  // Signature must match so alreadyTried would normally skip — structure retry overrides that.
+  const live = getOfficialPyqPendingPaper(paper.id)
+  const sig = (await import('../src/utils/officialPyqAutoFix.js')).officialPyqAutoFixSignature(live.questions[1])
+  updateOfficialPyqPendingPaper(paper.id, {
+    questions: live.questions.map((q, i) =>
+      i === 1 ? { ...q, autoFix: { ...q.autoFix, tried: [sig] } } : q,
+    ),
+  })
+  const todo = officialPyqAutoFixTodo(getOfficialPyqPendingPaper(paper.id))
+  assert.ok(todo.includes(2), `structure card must stay on to-do; todo=${JSON.stringify(todo)}`)
+})
+
 if (failed) {
   console.error(`\n${failed} auto-fix test(s) failed`)
   process.exit(1)

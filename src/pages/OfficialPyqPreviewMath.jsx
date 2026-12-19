@@ -11,6 +11,8 @@ import { officialPyqCardAsShown } from '../utils/officialPyqCardAsShown.js'
 import { formatOfficialPyqAnswerKey, officialPyqCardHasAnswerKey } from '../utils/officialPyqCardEdit.js'
 import { isMatrixGridCard } from '../utils/matrixGridPyq.js'
 import MatrixGridView from '../components/MatrixGridView.jsx'
+import { healInstituteSolutionMath } from '../utils/instituteSolutionsParse.js'
+import { wrapBareLatexRuns } from '../utils/wrapBareLatexRuns.js'
 
 export default function OfficialPyqPreviewMath({ q, sourceText = '', sourceTick = 0 }) {
   const { text, options, passage, questionImage, healed, healError } = useMemo(
@@ -18,14 +20,26 @@ export default function OfficialPyqPreviewMath({ q, sourceText = '', sourceTick 
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [q, sourceText, sourceTick],
   )
-  // Answer / solution live on the stored card (heal only touches stem + passage).
+  // Answer lives on the stored card; solution gets the same nested-$ / cases heal as Quality.
   const keyCard = healed || q
   const answerKey = officialPyqCardHasAnswerKey(keyCard)
     ? formatOfficialPyqAnswerKey(keyCard)
     : officialPyqCardHasAnswerKey(q)
       ? formatOfficialPyqAnswerKey(q)
       : ''
-  const solution = String(keyCard?.solution ?? q?.solution ?? '').trim()
+  const solution = useMemo(() => {
+    const raw = String(keyCard?.solution ?? q?.solution ?? '').trim()
+    if (!raw) return ''
+    try {
+      return healInstituteSolutionMath(wrapBareLatexRuns(healInstituteSolutionMath(raw))).trim()
+    } catch {
+      try {
+        return healInstituteSolutionMath(raw).trim()
+      } catch {
+        return raw
+      }
+    }
+  }, [keyCard?.solution, q?.solution])
   const flagProblems = q?.adminApproved !== true
   const grid = isMatrixGridCard(q)
   const hidePassageProps = looksLikeParagraphPropertyOptions(options, passage)

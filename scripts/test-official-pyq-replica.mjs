@@ -973,5 +973,21 @@ assert.ok(
 assert.equal(pendingPage.split('<OfficialPyqHybridFill').length, 2, 'no Hybrid AI fill on pending papers')
 assert.equal(pendingPage.includes('OfficialPyqPendingFill'), false)
 assert.equal(approveUi.includes('enrichQuestionsLightClient'), false)
+// After Reviewed — Approve, openedPaper must flip to Approved so Hybrid AI / Publish render
+// (storage-only approve left the Pending controls stuck on the Approved tab).
+const approveFn = pendingPage.slice(
+  pendingPage.indexOf('async function onApprove'),
+  pendingPage.indexOf('function onReserveMissingSlots'),
+)
+assert.match(approveFn, /setOpenedPaper\(officialPyqPaperToSummary/, 'Approve refreshes the open paper row')
+assert.match(approveFn, /filter:\s*['"]approved['"]/, 'Approve switches the list to the Approved tab')
+assert.match(
+  pendingPage.slice(
+    pendingPage.indexOf('const openOfficialPaper = useCallback'),
+    pendingPage.indexOf('useEffect(() => {\n    return () => resetOfficialPyqSplitWorker'),
+  ),
+  /lookupSavedPaperSummary\(id\)/,
+  'Re-opening the same paper refreshes status from the saved list',
+)
 
 console.log('official pyq replica ok')

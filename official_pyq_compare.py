@@ -47,7 +47,8 @@ _PROJECT_ROOT = Path(__file__).resolve().parent
 ORIGINALS_DIR = _PROJECT_ROOT / "data" / "official_pyq_originals"
 CROPS_DIR = _PROJECT_ROOT / "data" / "official_pyq_crops"
 CROP_URL_PREFIX = "/api/official-pyq/original/crops/"
-_CROP_DPI = 220
+# Newman / Fischer option crops need enough pixels to stay readable when scaled down in the UI.
+_CROP_DPI = 280
 _MIN_CROP_FRACTION = 0.01
 _CROP_NAME_RE = re.compile(r"[A-Za-z0-9_.-]{1,160}\.png")
 _LAYOUT_REVISION = 2
@@ -64,7 +65,9 @@ _INSTRUCTION_QUESTIONISH_RE = re.compile(
 )
 _OPTION_WORD_RE = re.compile(r"^\(([A-D])\)")
 
-ORIGINAL_MISSING_MESSAGE = "Original paper not available for this paper"
+ORIGINAL_MISSING_MESSAGE = (
+    "No original PDF attached yet (optional). Attach the official / source PDF when you have it for record and Compare"
+)
 GEMINI_KEY_MISSING_MESSAGE = "Gemini key missing"
 GEMINI_TIMEOUT_MESSAGE = "Gemini did not answer in time. Click Compare this question again."
 GEMINI_CONNECTION_MESSAGE = (
@@ -102,7 +105,7 @@ class CompareDifference(BaseModel):
 
 
 class CompareFigure(BaseModel):
-    place: str = Field(..., description="Where the drawing belongs on the card: text | passage | A | B | C | D")
+    place: str = Field(..., description="Where the drawing belongs on the card: text | passage | solution | A | B | C | D")
     page: int = Field(..., description="Page number of the image the drawing is printed on")
     box_2d: list[float] = Field(..., description="[ymin, xmin, ymax, xmax] of the drawing on that page, scaled 0-1000")
 
@@ -325,11 +328,15 @@ def _washed_document_bytes(data: bytes, *, is_pdf: bool) -> tuple[bytes, int, st
             out.close()
 
 
-def save_original(paper_id: str, filename: str, data: bytes) -> dict[str, Any]:
-    """Store the original paper for See original / crops, washed of hatch watermarks when possible.
+def save_original(paper_id: str, filename: str, data: bytes, *, wash: bool = True) -> dict[str, Any]:
+    """Store the original paper for See original / crops.
 
-    The raw upload is kept as ``{id}.raw.*`` so PDF text-layer page find still works; the file
-    used for viewing and cropping is the washed copy so future crops stay clean.
+    Writes the upload immediately so Attach does not hang on watermark wash.
+    When ``wash`` is True (default, tests / sync callers), hatch stamps are removed
+    before return. The API uses ``wash=False`` and finishes wash in the background.
+
+    The raw upload is kept as ``{id}.raw.*`` so PDF text-layer page find still works;
+    the view file used for cropping is washed when wash completes.
     """
     suffix = Path(filename or "").suffix.lower()
     is_pdf = suffix == ".pdf" or data[:5] == b"%PDF-"
@@ -351,27 +358,50 @@ def save_original(paper_id: str, filename: str, data: bytes) -> dict[str, Any]:
     _clear_paper_files(paper_id)
     raw_dest = ORIGINALS_DIR / f"{safe}.raw{suffix}"
     raw_dest.write_bytes(data)
-    washed = False
+    # Available immediately (as-is). Wash may replace this view file next.
+    (ORIGINALS_DIR / f"{safe}{suffix}").write_bytes(data)
     kind = "pdf" if is_pdf else "image"
-    dest_suffix = suffix
-    try:
-        washed_bytes, pages, kind = _washed_document_bytes(data, is_pdf=is_pdf)
-        dest_suffix = ".pdf" if kind == "pdf" else ".png"
-        (ORIGINALS_DIR / f"{safe}{dest_suffix}").write_bytes(washed_bytes)
-        washed = True
-    except Exception:
-        logger.exception("Original watermark wash failed; storing the upload as-is for %s", safe)
-        (ORIGINALS_DIR / f"{safe}{suffix}").write_bytes(data)
-        dest_suffix = suffix
     _write_meta(
         paper_id,
         {
             "file_name": filename,
             "kind": kind,
             "pages": pages,
-            "watermark_washed": washed,
+            "watermark_washed": False,
         },
     )
+    if wash:
+        return wash_stored_original(paper_id)
+    return original_status(paper_id)
+
+
+def wash_stored_original(paper_id: str) -> dict[str, Any]:
+    """Replace the view file with a hatch-washed copy from the raw upload when possible."""
+    safe = _safe_id(paper_id)
+    true_raw = None
+    for suffix in (".pdf", *_IMAGE_SUFFIXES.keys()):
+        candidate = ORIGINALS_DIR / f"{safe}.raw{suffix}"
+        if candidate.exists():
+            true_raw = candidate
+            break
+    if true_raw is None:
+        return original_status(paper_id)
+    data = true_raw.read_bytes()
+    is_pdf = true_raw.suffix.lower() == ".pdf" or data[:5] == b"%PDF-"
+    meta = _read_meta(paper_id)
+    try:
+        washed_bytes, pages, kind = _washed_document_bytes(data, is_pdf=is_pdf)
+        dest_suffix = ".pdf" if kind == "pdf" else ".png"
+        for suffix in (".pdf", *_IMAGE_SUFFIXES.keys()):
+            if suffix != dest_suffix:
+                (ORIGINALS_DIR / f"{safe}{suffix}").unlink(missing_ok=True)
+        (ORIGINALS_DIR / f"{safe}{dest_suffix}").write_bytes(washed_bytes)
+        meta.update({"kind": kind, "pages": pages, "watermark_washed": True})
+        _write_meta(paper_id, meta)
+    except Exception:
+        logger.exception("Original watermark wash failed; keeping as-is for %s", safe)
+        meta["watermark_washed"] = False
+        _write_meta(paper_id, meta)
     return original_status(paper_id)
 
 
@@ -532,6 +562,21 @@ def institute_pdf_bytes(paper_id: str) -> tuple[bytes, str]:
         raise OriginalMissingError(INSTITUTE_MISSING_MESSAGE)
     meta = _read_institute_meta(paper_id)
     name = str(meta.get("file_name") or f"{_safe_id(paper_id)}-institute.pdf")
+    if not name.lower().endswith(".pdf"):
+        name = f"{name}.pdf"
+    return path.read_bytes(), name
+
+
+def original_pdf_bytes(paper_id: str) -> tuple[bytes, str]:
+    """Raw stored original paper PDF (prefer unwashed upload) for a Mathpix re-read."""
+    path = _raw_original_file(paper_id) or _original_file(paper_id)
+    if path is None:
+        raise OriginalMissingError(ORIGINAL_MISSING_MESSAGE)
+    if path.suffix.lower() != ".pdf" and not path.name.lower().endswith(".pdf"):
+        # Single page images are not useful for a full-paper Mathpix re-read.
+        raise ValueError("The stored original is an image, not a PDF. Attach the full paper PDF first.")
+    meta = _read_meta(paper_id)
+    name = str(meta.get("file_name") or f"{_safe_id(paper_id)}-original.pdf")
     if not name.lower().endswith(".pdf"):
         name = f"{name}.pdf"
     return path.read_bytes(), name
@@ -932,8 +977,25 @@ def _lighten_crop_watermark(pix: fitz.Pixmap) -> None:
                 continue  # colour — leave alone
             if mn < 235:
                 cand[row + x] = 1
-            if mn < 190:
+            # FIITJEE scans print thin ring / double-bond lines as mid-gray (~190–205).
+            # A 190 cut treated those bonds as hatch and bleached them (2021 P1 Q31/Q37).
+            if mn < 208:
                 stroke[row + x] = 1
+    # Join 1px gaps so a broken scan line still counts as one stroke, not hatch dots.
+    stroke_join = bytearray(stroke)
+    for y in range(h):
+        for x in range(w):
+            if not stroke[y * w + x]:
+                continue
+            for dy in (-1, 0, 1):
+                yy = y + dy
+                if yy < 0 or yy >= h:
+                    continue
+                for dx in (-1, 0, 1):
+                    xx = x + dx
+                    if 0 <= xx < w:
+                        stroke_join[yy * w + xx] = 1
+    stroke = stroke_join
     # Connected components of stroke gray; keep only sizable ink / bond strokes.
     seen = bytearray(w * h)
     keep = bytearray(w * h)
@@ -974,21 +1036,112 @@ def _lighten_crop_watermark(pix: fitz.Pixmap) -> None:
                 span_x = max(xs) - min(xs) + 1
                 span_y = max(ys) - min(ys) + 1
                 long, short = max(span_x, span_y), min(span_x, span_y)
-                if long < 16 or long < short * 3:
+                thin = long >= 16 and long >= short * 3
+                # Closed ring / benzene outlines are mid-gray with a hollow centre
+                # (2021 P1 Chem Q37). Hatch grids fill the box, so they stay dropped.
+                hollow = False
+                if span_x >= 16 and span_y >= 16:
+                    cx0 = min(xs) + span_x // 4
+                    cx1 = max(xs) - span_x // 4
+                    cy0 = min(ys) + span_y // 4
+                    cy1 = max(ys) - span_y // 4
+                    inner = inner_ink = 0
+                    for yy in range(cy0, cy1 + 1):
+                        for xx in range(cx0, cx1 + 1):
+                            inner += 1
+                            inner_ink += 1 if stroke[yy * w + xx] else 0
+                    hollow = inner > 0 and (inner_ink / inner) < 0.28
+                if not thin and not hollow:
                     continue
             for p in comp:
                 keep[p] = 1
-    # Dilate kept strokes 1px so anti-aliased edges survive the pale bleach.
+    # Keep large compact mid-gray disks (shaded ion spheres X/Y on 2021 P1 Chem Q22).
+    # Hatch is sparse stipple; spheres are filled round blobs that the stroke pass misses.
+    seen_disk = bytearray(w * h)
+    for y0 in range(h):
+        base = y0 * w
+        for x0 in range(w):
+            start = base + x0
+            if not cand[start] or seen_disk[start] or keep[start]:
+                continue
+            stack = [start]
+            seen_disk[start] = 1
+            comp = [start]
+            while stack:
+                cur = stack.pop()
+                cy, cx = divmod(cur, w)
+                for dy, dx in ((0, 1), (0, -1), (1, 0), (-1, 0)):
+                    ny, nx = cy + dy, cx + dx
+                    if ny < 0 or ny >= h or nx < 0 or nx >= w:
+                        continue
+                    nxt = ny * w + nx
+                    if cand[nxt] and not seen_disk[nxt]:
+                        seen_disk[nxt] = 1
+                        stack.append(nxt)
+                        comp.append(nxt)
+            if len(comp) < 90:
+                continue
+            # Page-sized pale fog / hatch fill is not a sphere.
+            if len(comp) > int(0.42 * w * h):
+                continue
+            xs = [p % w for p in comp]
+            ys = [p // w for p in comp]
+            span_x = max(xs) - min(xs) + 1
+            span_y = max(ys) - min(ys) + 1
+            fill = len(comp) / max(span_x * span_y, 1)
+            aspect = max(span_x, span_y) / max(min(span_x, span_y), 1)
+            if fill < 0.32 or aspect > 2.4 or span_x < 14 or span_y < 14:
+                continue
+            avg = 0
+            for p in comp:
+                pi = p * n
+                avg += min(mv[pi], mv[pi + 1], mv[pi + 2])
+            avg /= max(len(comp), 1)
+            # Printed spheres are mid-gray; hatch backgrounds sit near white (≥215).
+            if avg >= 215:
+                continue
+            for p in comp:
+                keep[p] = 1
+            # Pale sphere highlights sit inside the disk but above the hatch cut (mn≥235).
+            # Grow keep into those enclosed pixels so Q22 highlights are not bleached.
+            x0d, x1d = min(xs), max(xs)
+            y0d, y1d = min(ys), max(ys)
+            changed = True
+            while changed:
+                changed = False
+                for yy in range(y0d, y1d + 1):
+                    for xx in range(x0d, x1d + 1):
+                        idx = yy * w + xx
+                        if keep[idx]:
+                            continue
+                        pi = idx * n
+                        mn = min(mv[pi], mv[pi + 1], mv[pi + 2])
+                        mx = max(mv[pi], mv[pi + 1], mv[pi + 2])
+                        if mx - mn > 36 or mn >= 250:
+                            continue
+                        near = False
+                        for dy in (-1, 0, 1):
+                            for dx in (-1, 0, 1):
+                                ny, nx = yy + dy, xx + dx
+                                if 0 <= ny < h and 0 <= nx < w and keep[ny * w + nx]:
+                                    near = True
+                                    break
+                            if near:
+                                break
+                        if near:
+                            keep[idx] = 1
+                            changed = True
+    # Dilate kept strokes 2px so gray bond bodies / anti-aliased edges survive bleach.
     keep2 = bytearray(keep)
     for y in range(h):
         for x in range(w):
             if not keep[y * w + x]:
                 continue
-            for dy in (-1, 0, 1):
+            for dy in (-2, -1, 0, 1, 2):
                 yy = y + dy
                 if yy < 0 or yy >= h:
                     continue
-                for dx in (-1, 0, 1):
+                for dx in (-2, -1, 0, 1, 2):
                     xx = x + dx
                     if 0 <= xx < w:
                         keep2[yy * w + xx] = 1
@@ -1001,11 +1154,9 @@ def _lighten_crop_watermark(pix: fitz.Pixmap) -> None:
             if mx - mn > 36:
                 continue
             idx = row + x
-            # Pale pixels in the stroke halo are hatch kissing the bond, not ink.
-            if keep2[idx] and mx - mn <= 36 and mn >= 185:
-                mv[i] = 255
-                mv[i + 1] = 255
-                mv[i + 2] = 255
+            # Never bleach kept stroke/disk pixels — shaded ion spheres (2021 P1 Chem Q22)
+            # have near-white highlights that looked like hatch film and got washed away.
+            if keep2[idx]:
                 continue
             # Pale hatch / leftover mid-gray stipple — wipe when not on a kept stroke halo.
             if cand[idx] and not keep2[idx] and mn >= 140:
@@ -1020,6 +1171,7 @@ def _lighten_crop_watermark(pix: fitz.Pixmap) -> None:
                 mv[i + 1] = 255
                 mv[i + 2] = 255
     # Final pass: mid-gray hatch islands not near real ink (Q34 empty corner grids).
+    # Skip kept disks/strokes — shaded spheres are mid-gray fills, not hatch islands.
     near_ink = bytearray(w * h)
     for y in range(h):
         row = y * w
@@ -1121,6 +1273,7 @@ def crops_for_mathpix_links(paper_id: str, urls: list[str], institute: bool = Fa
     keyed: dict[str, str] = {}
     skipped: list[str] = []
     seen_ids: set[str] = set()
+    letter_cache: dict[int, list[tuple[str, Box]]] = {}
     with fitz.open(str(path)) as doc:
         for url in list(dict.fromkeys(str(u or "") for u in urls))[:_MAX_MATHPIX_URLS]:
             box = _mathpix_box(url)
@@ -1145,6 +1298,19 @@ def crops_for_mathpix_links(paper_id: str, urls: list[str], institute: bool = Fa
                 (clip.x1 - rect.x0) / rect.width,
                 (clip.y1 - rect.y0) / rect.height,
             )
+            # Option-sized Mathpix cuts often keep the printed (A). The card already shows A.
+            if not institute and (box[3] - box[1]) <= _OPTION_LETTER_CROP_MAX_H:
+                if page not in letter_cache:
+                    letter_cache[page] = _page_option_letters(path, page)
+                peeled = peel_option_letter_from_figure_box(box, letter_cache[page], "")
+                if peeled[0] > box[0] + 0.001:
+                    box = peeled
+                    clip = fitz.Rect(
+                        rect.x0 + box[0] * rect.width,
+                        rect.y0 + box[1] * rect.height,
+                        rect.x0 + box[2] * rect.width,
+                        rect.y0 + box[3] * rect.height,
+                    ) & rect
             crop_id = f"{paper_id}-institute" if institute else paper_id
             out[url] = _save_crop(crop_id, page, pdf_page, clip, _CROP_DPI / 72.0, box)["url"]
             keyed[str(_mathpix_key(url))] = out[url]
@@ -1462,7 +1628,7 @@ def read_crop(name: str) -> bytes:
     return path.read_bytes()
 
 
-_MAX_FIGURE_BOXES = 12
+_MAX_FIGURE_BOXES = 20
 _MIN_FIGURE_W = 0.02
 _MIN_FIGURE_H = 0.015
 _MAX_FIGURE_AREA = 0.6
@@ -1471,21 +1637,48 @@ _INK_LEVEL = 200
 _INK_STEP = 0.004
 _INK_REACH = 0.05
 # Option boxes must not grow into the stem line above (Q63/Q71/Q79 hatch + prose leak).
-_INK_REACH_OPTION = 0.02
-_INK_MARGIN = 0.008
+# Slightly more than before so Fischer CHO / CH2OH edges are not left clipped.
+_INK_REACH_OPTION = 0.035
+# Stem/passage pad after ink trim. Slightly taller than before so three-line
+# reagent stacks under scheme arrows (2023 P1 Q37 (iii) H3O+/Δ) are not shaved.
+_INK_MARGIN = 0.012
+# Extra vertical pad after ink trim for option A–D (tall Fischer chains).
+_INK_MARGIN_OPTION_V = 0.014
+# Tall option stacks = two A–D rows in one Gemini box. Wide short Fischer rows are OK.
+_OPTION_CLUBBED_H = 0.16
+_OPTION_PAGE_SLAB_W = 0.92
+_OPTION_PAGE_SLAB_H = 0.12
+# Stem / passage: reject page-wide watermark slabs, but allow stacked reaction schemes
+# (2023 P1 Q36 P–S is ~0.35×0.20 — older 0.34 / 0.16 cuts dropped Gemini's usable crop).
+_TEXT_PAGE_SLAB_W = 0.55
+_TEXT_PAGE_SLAB_H = 0.32
+_TEXT_WIDE_BAND_W = 0.42
+_TEXT_WIDE_BAND_H = 0.14
+_TEXT_WIDE_ASPECT = 2.6
 _LABEL_WORD_RE = re.compile(r"^(?:\([A-Ha-h1-4]\)|Q\.?\d{1,3})$")
+
+
+def text_figure_looks_clubbed(sw: float, sh: float) -> bool:
+    """True when a stem/passage box is a page slab or wide watermark band — not a scheme stack."""
+    if sw >= _TEXT_PAGE_SLAB_W or sh >= _TEXT_PAGE_SLAB_H:
+        return True
+    if sw >= _TEXT_WIDE_BAND_W and sh >= _TEXT_WIDE_BAND_H and (sw / max(sh, 1e-6)) >= _TEXT_WIDE_ASPECT:
+        return True
+    return False
 
 Box = tuple[float, float, float, float]
 
 
 def figure_place(raw: Any) -> str:
-    """'text', 'passage', or an option letter 'A'-'H'; '' if Gemini named something else."""
+    """'text', 'passage', 'solution', or an option letter 'A'-'H'; '' if Gemini named something else."""
     s = re.sub(r"[\s()\[\]._:-]+", " ", str(raw or "")).strip().lower()
     s = re.sub(r"^option\s+", "", s)
     if s in ("text", "question", "question text", "stem"):
         return "text"
     if s in ("passage", "paragraph", "question stem"):
         return "passage"
+    if s in ("solution", "sol", "solution text", "working"):
+        return "solution"
     if re.fullmatch(r"[a-h]", s):
         return s.upper()
     return ""
@@ -1555,11 +1748,13 @@ def snap_box_to_ink(
         return None
     used_rows = region.any(axis=1).nonzero()[0]
     used_cols = region.any(axis=0).nonzero()[0]
+    is_option = bool(re.fullmatch(r"[A-H]", str(place or "")))
+    v_pad = _INK_MARGIN_OPTION_V if is_option else _INK_MARGIN
     snapped = (
         max(0.0, (c0 + used_cols[0]) / cols - _INK_MARGIN),
-        max(0.0, (r0 + used_rows[0]) / rows - _INK_MARGIN),
+        max(0.0, (r0 + used_rows[0]) / rows - v_pad),
         min(1.0, (c0 + used_cols[-1] + 1) / cols + _INK_MARGIN),
-        min(1.0, (r0 + used_rows[-1] + 1) / rows + _INK_MARGIN),
+        min(1.0, (r0 + used_rows[-1] + 1) / rows + v_pad),
     )
     for lx0, ly0, lx1, ly1 in labels or []:
         if lx1 > snapped[0] and lx0 < snapped[2] and ly1 > snapped[1] and ly0 < snapped[3]:
@@ -1568,6 +1763,269 @@ def snap_box_to_ink(
     if snapped[2] - snapped[0] < _MIN_CROP_FRACTION or snapped[3] - snapped[1] < _MIN_CROP_FRACTION:
         return None
     return tuple(float(v) for v in snapped)
+
+
+# Stem/passage Gemini boxes often include the ask line above and option scraps below
+# the diagram (2021 P1 Phys Q12). Keep the central drawing band; do not grow into neighbours.
+_STEM_TEXT_BAND_H = 0.016
+_STEM_FIG_GAP_ALLOW = 0.012
+_STEM_FIG_MIN_H = 0.020
+
+
+def tighten_stem_figure_box(ink: Any, box: Box) -> Box | None:
+    """Drop glued stem/option text from a stem figure box; keep the drawing core.
+
+    Runs on Gemini's box (before a loose snap can merge ask-line + figure + options into
+    equal-height bands). Picks the best mid-box ink band, then trims white only.
+    """
+    x0, y0, x1, y1 = (float(v) for v in box)
+    if x1 - x0 < _MIN_FIGURE_W or y1 - y0 < _MIN_FIGURE_H:
+        return None
+    rows, cols = ink.shape
+    if rows < 8 or cols < 8:
+        return box
+
+    r0 = max(0, min(rows - 1, int(round(y0 * rows))))
+    r1 = max(r0 + 1, min(rows, int(round(y1 * rows))))
+    c0 = max(0, min(cols - 1, int(round(x0 * cols))))
+    c1 = max(c0 + 1, min(cols, int(round(x1 * cols))))
+    thr = max(6, int((c1 - c0) * 0.03))
+    active = [y for y in range(r0, r1) if bool(ink[y, c0:c1].sum() >= thr)]
+    if not active:
+        return None
+    gap_px = max(2, int(round(_STEM_FIG_GAP_ALLOW * rows)))
+    bands: list[tuple[float, float]] = []
+    start = prev = active[0]
+    for y in active[1:]:
+        if y - prev <= gap_px:
+            prev = y
+            continue
+        bands.append((start / rows, (prev + 1) / rows))
+        start = prev = y
+    bands.append((start / rows, (prev + 1) / rows))
+
+    box_h = max(y1 - y0, 1e-6)
+    mid = (y0 + y1) / 2
+    scored: list[tuple[float, float, float]] = []
+    for a, b in bands:
+        h = b - a
+        if h < _STEM_TEXT_BAND_H:
+            continue
+        center = (a + b) / 2
+        # Prefer taller bands near the vertical middle — ask lines sit at the top,
+        # option scraps at the bottom (2021 P1 Q12).
+        edge = min(abs(center - mid) / (box_h * 0.5), 1.0)
+        score = h * (1.35 - edge)
+        scored.append((score, a, b))
+    if not scored:
+        # Only thin bands: keep the tallest raw band.
+        a, b = max(bands, key=lambda t: t[1] - t[0])
+        core_y0, core_y1 = a, b
+    else:
+        scored.sort(reverse=True)
+        _score, core_y0, core_y1 = scored[0]
+        # Absorb only the lower fringe of the band above (air / top interface labels),
+        # not the whole ask-line when ask + labels share one ink band.
+        for a, b in bands:
+            if b <= core_y0 and core_y0 - b <= 0.025:
+                # Keep ≤1.2% page above the band bottom — enough for "air", not the ask.
+                fringe = max(a, b - 0.012)
+                if b - fringe >= 0.004:
+                    core_y0 = min(core_y0, fringe)
+            if a >= core_y1 and a - core_y1 <= 0.025:
+                fringe = min(b, a + 0.012)
+                if fringe - a >= 0.004:
+                    core_y1 = max(core_y1, fringe)
+    if core_y1 - core_y0 < _STEM_FIG_MIN_H:
+        return box
+
+    pad_top, pad_bot = 0.004, 0.012
+    seed_y0 = max(y0, core_y0 - pad_top)
+    seed_y1 = min(y1, core_y1 + pad_bot)
+    # Trim white inside the seed only — never grow (grow re-grabs the ask line).
+    sr0 = max(0, min(rows - 1, int(round(seed_y0 * rows))))
+    sr1 = max(sr0 + 1, min(rows, int(round(seed_y1 * rows))))
+    sc0 = max(0, min(cols - 1, int(round(x0 * cols))))
+    sc1 = max(sc0 + 1, min(cols, int(round(x1 * cols))))
+    region = ink[sr0:sr1, sc0:sc1]
+    if region.size == 0 or not region.any():
+        return (x0, seed_y0, x1, seed_y1)
+    used_rows = region.any(axis=1).nonzero()[0]
+    used_cols = region.any(axis=0).nonzero()[0]
+    margin = 0.005
+    out_y0 = max(seed_y0, (sr0 + int(used_rows[0])) / rows - margin)
+    out_y1 = min(seed_y1, (sr0 + int(used_rows[-1]) + 1) / rows + margin)
+    return (
+        max(0.0, (sc0 + int(used_cols[0])) / cols - margin),
+        max(0.0, out_y0),
+        min(1.0, (sc0 + int(used_cols[-1]) + 1) / cols + margin),
+        min(1.0, out_y1),
+    )
+
+
+# Option A–D crops often grab the last stem words above the drawing
+# (2021 P1 Chem Q21: "diol is" over Newman A). Peel thin top text bands only.
+# Gap must stay small so a 1-line stem scrap does not merge into the Newman/Fischer.
+_OPTION_STEM_LEAK_H = 0.014
+_OPTION_FIG_GAP_ALLOW = 0.006
+_OPTION_FIG_MIN_H = 0.035
+
+
+def tighten_option_figure_box(ink: Any, box: Box) -> Box | None:
+    """Drop a thin stem-line scrap glued on top of an option drawing; keep the structure.
+
+    Prefer the Gemini/original box (before upward snap grow). Snap can pull more stem
+    prose into the box and merge it with the drawing.
+    """
+    x0, y0, x1, y1 = (float(v) for v in box)
+    if x1 - x0 < _MIN_FIGURE_W or y1 - y0 < _MIN_FIGURE_H:
+        return None
+    rows, cols = ink.shape
+    if rows < 8 or cols < 8:
+        return box
+
+    r0 = max(0, min(rows - 1, int(round(y0 * rows))))
+    r1 = max(r0 + 1, min(rows, int(round(y1 * rows))))
+    c0 = max(0, min(cols - 1, int(round(x0 * cols))))
+    c1 = max(c0 + 1, min(cols, int(round(x1 * cols))))
+    thr = max(4, int((c1 - c0) * 0.025))
+    active = [y for y in range(r0, r1) if bool(ink[y, c0:c1].sum() >= thr)]
+    if not active:
+        return None
+    gap_px = max(2, int(round(_OPTION_FIG_GAP_ALLOW * rows)))
+    bands: list[tuple[float, float]] = []
+    start = prev = active[0]
+    for y in active[1:]:
+        if y - prev <= gap_px:
+            prev = y
+            continue
+        bands.append((start / rows, (prev + 1) / rows))
+        start = prev = y
+    bands.append((start / rows, (prev + 1) / rows))
+
+    core_y0, core_y1 = y0, y1
+    def _band_span_frac(a: float, b: float) -> float:
+        ra = max(0, min(rows - 1, int(round(a * rows))))
+        rb = max(ra + 1, min(rows, int(round(b * rows))))
+        region = ink[ra:rb, c0:c1]
+        if region.size == 0 or not region.any():
+            return 0.0
+        used = region.any(axis=0).nonzero()[0]
+        return float(used[-1] - used[0] + 1) / max(c1 - c0, 1)
+
+    # Peel one or two thin top bands (stem leftovers) when a taller drawing remains.
+    # Only wide text scraps — compact labels such as MeS sit above the ring and must stay
+    # (2021 P1 Chem Q31 option C).
+    for _ in range(2):
+        if len(bands) < 2:
+            break
+        top_h = bands[0][1] - bands[0][0]
+        rest_h = bands[-1][1] - bands[1][0]
+        top_wide = _band_span_frac(*bands[0]) >= 0.42
+        if top_h <= _OPTION_STEM_LEAK_H and rest_h >= _OPTION_FIG_MIN_H and top_wide:
+            core_y0 = max(core_y0, bands[1][0] - 0.002)
+            bands = bands[1:]
+            continue
+        break
+    if core_y1 - core_y0 < _OPTION_FIG_MIN_H:
+        return box
+
+    seed_y0 = max(y0, core_y0)
+    seed_y1 = min(y1, core_y1)
+    # Never grow upward — only trim white inside the peeled seed.
+    sr0 = max(0, min(rows - 1, int(round(seed_y0 * rows))))
+    sr1 = max(sr0 + 1, min(rows, int(round(seed_y1 * rows))))
+    region = ink[sr0:sr1, c0:c1]
+    if region.size == 0 or not region.any():
+        return (x0, seed_y0, x1, seed_y1)
+    used_rows = region.any(axis=1).nonzero()[0]
+    used_cols = region.any(axis=0).nonzero()[0]
+    margin_x, margin_y = 0.006, 0.008
+    out_y0 = max(seed_y0, (sr0 + int(used_rows[0])) / rows - margin_y)
+    out_y1 = min(seed_y1, (sr0 + int(used_rows[-1]) + 1) / rows + margin_y)
+    return (
+        max(0.0, (c0 + int(used_cols[0])) / cols - margin_x),
+        max(0.0, out_y0),
+        min(1.0, (c0 + int(used_cols[-1]) + 1) / cols + margin_x),
+        min(1.0, out_y1),
+    )
+
+
+def fit_option_figure_box(ink: Any, box: Box) -> Box | None:
+    """Keep one option drawing: drop leftover stem text and the next-row scrap.
+
+    2-column option grids (2021 P1 Chem Q31) sit close together, so a snap that
+    grows downward grabs MeS from the option below, and a tall box keeps the lead
+    line ("The correct option") above option B.
+    """
+    x0, y0, x1, y1 = (float(v) for v in box)
+    if x1 - x0 < _MIN_FIGURE_W or y1 - y0 < _MIN_FIGURE_H:
+        return None
+    rows, cols = ink.shape
+    if rows < 8 or cols < 8:
+        return box
+    r0 = max(0, min(rows - 1, int(round(y0 * rows))))
+    r1 = max(r0 + 1, min(rows, int(round(y1 * rows))))
+    c0 = max(0, min(cols - 1, int(round(x0 * cols))))
+    c1 = max(c0 + 1, min(cols, int(round(x1 * cols))))
+    thr = max(4, int((c1 - c0) * 0.025))
+    active = [y for y in range(r0, r1) if bool(ink[y, c0:c1].sum() >= thr)]
+    if not active:
+        return None
+    # Substituent labels (MeS / NO2) sit a little off the ring; keep them with the drawing.
+    gap_px = max(2, int(round(0.016 * rows)))
+    bands: list[tuple[int, int]] = []
+    start = prev = active[0]
+    for y in active[1:]:
+        if y - prev <= gap_px:
+            prev = y
+            continue
+        bands.append((start, prev))
+        start = prev = y
+    bands.append((start, prev))
+
+    def band_ink(a: int, b: int) -> int:
+        return int(ink[a : b + 1, c0:c1].sum())
+
+    def band_span(a: int, b: int) -> float:
+        region = ink[a : b + 1, c0:c1]
+        if region.size == 0 or not region.any():
+            return 0.0
+        used = region.any(axis=0).nonzero()[0]
+        return float(used[-1] - used[0] + 1) / max(c1 - c0, 1)
+
+    # Drop a wide lead-line scrap glued above the structure.
+    while len(bands) >= 2:
+        a, b = bands[0]
+        h = (b - a + 1) / rows
+        rest = (bands[-1][1] - bands[1][0] + 1) / rows
+        if h <= 0.030 and rest >= _OPTION_FIG_MIN_H and band_span(a, b) >= 0.42:
+            bands = bands[1:]
+            continue
+        break
+
+    groups: list[list[tuple[int, int]]] = [[bands[0]]]
+    for band in bands[1:]:
+        prev_end = groups[-1][-1][1]
+        if band[0] - prev_end <= gap_px + 1:
+            groups[-1].append(band)
+        else:
+            groups.append([band])
+    best = max(groups, key=lambda g: sum(band_ink(a, b) for a, b in g))
+    top = best[0][0]
+    bot = best[-1][1]
+    region = ink[top : bot + 1, c0:c1]
+    if region.size == 0 or not region.any():
+        return box
+    used_rows = region.any(axis=1).nonzero()[0]
+    used_cols = region.any(axis=0).nonzero()[0]
+    margin_x, margin_y = 0.008, 0.010
+    return (
+        max(0.0, (c0 + int(used_cols[0])) / cols - margin_x),
+        max(0.0, (top + int(used_rows[0])) / rows - margin_y),
+        min(1.0, (c0 + int(used_cols[-1]) + 1) / cols + margin_x),
+        min(1.0, (top + int(used_rows[-1]) + 1) / rows + margin_y),
+    )
 
 
 def _page_ink_and_labels(path: Path, page: int) -> tuple[Any, list[Box]]:
@@ -1588,17 +2046,111 @@ def _page_ink_and_labels(path: Path, page: int) -> tuple[Any, list[Box]]:
     return gray < _INK_LEVEL, labels
 
 
+def _page_option_letters(path: Path, page: int) -> list[tuple[str, Box]]:
+    """Printed (A)–(H) letter boxes on a PDF page, used to keep 2-column option crops apart."""
+    out: list[tuple[str, Box]] = []
+    if path.suffix != ".pdf":
+        return out
+    with fitz.open(str(path)) as doc:
+        if not 1 <= page <= doc.page_count:
+            return out
+        pdf_page = doc[page - 1]
+        w, h = pdf_page.rect.width or 1.0, pdf_page.rect.height or 1.0
+        for word in pdf_page.get_text("words") or []:
+            token = str(word[4] or "").strip()
+            m = re.fullmatch(r"\(([A-Ha-h])\)", token)
+            if not m:
+                continue
+            out.append((m.group(1).upper(), (word[0] / w, word[1] / h, word[2] / w, word[3] / h)))
+    return out
+
+
+def clamp_option_figure_to_letters(box: Box, letters: list[tuple[str, Box]], place: str) -> Box:
+    """Stop a 2-column option crop at the next-row letter so neighbour scraps stay out."""
+    if not letters or not re.fullmatch(r"[A-H]", str(place or "")):
+        return box
+    x0, y0, x1, y1 = (float(v) for v in box)
+    mine = [lab for let, lab in letters if let == place]
+    if not mine:
+        return box
+    cx, cy = (x0 + x1) / 2, (y0 + y1) / 2
+    letter = min(mine, key=lambda lab: abs((lab[0] + lab[2]) / 2 - cx) + abs((lab[1] + lab[3]) / 2 - cy))
+    lx = (letter[0] + letter[2]) / 2
+    ly = (letter[1] + letter[3]) / 2
+    same_col = [
+        lab
+        for let, lab in letters
+        if abs(((lab[0] + lab[2]) / 2) - lx) <= 0.08
+    ]
+    below = [lab for lab in same_col if (lab[1] + lab[3]) / 2 > ly + 0.03]
+    above = [lab for lab in same_col if (lab[1] + lab[3]) / 2 < ly - 0.03]
+    if below:
+        nxt = min(below, key=lambda lab: lab[1])
+        y1 = min(y1, float(nxt[1]) - 0.024)
+    if above:
+        prv = max(above, key=lambda lab: lab[3])
+        # Keep this option's top substituent (MeS sits above the letter).
+        y0 = max(y0, float(prv[3]) + 0.046)
+    if y1 - y0 < _MIN_FIGURE_H or x1 - x0 < _MIN_FIGURE_W:
+        return box
+    return (x0, y0, x1, y1)
+
+
+# Gap after the printed (A) so the letter is gone but O2N / MeS on the left stay.
+_OPTION_LETTER_PEEL_PAD = 0.005
+_OPTION_LETTER_CROP_MAX_H = 0.18
+
+
+def peel_option_letter_from_figure_box(
+    box: Box, letters: list[tuple[str, Box]], place: str = ""
+) -> Box:
+    """Cut the printed (A)–(H) off the left of an option drawing.
+
+    The card already shows A./B./C./D., so the crop must start at the structure
+    (2021 P1 Chem Q31).
+    """
+    if not letters:
+        return box
+    x0, y0, x1, y1 = (float(v) for v in box)
+    want = str(place or "")
+    hits: list[Box] = []
+    for let, lab in letters:
+        if want and re.fullmatch(r"[A-H]", want) and let != want:
+            continue
+        lx0, ly0, lx1, ly1 = (float(v) for v in lab)
+        if ly1 <= y0 or ly0 >= y1:
+            continue
+        cx = (lx0 + lx1) / 2.0
+        if cx < x0 - 0.012 or cx > x0 + 0.40 * max(x1 - x0, 1e-6):
+            continue
+        if lx1 <= x0 + 0.001:
+            continue
+        hits.append((lx0, ly0, lx1, ly1))
+    if not hits and want and re.fullmatch(r"[A-H]", want):
+        return peel_option_letter_from_figure_box(box, letters, "")
+    if not hits:
+        return box
+    letter_right = max(lab[2] for lab in hits)
+    new_x0 = letter_right + _OPTION_LETTER_PEEL_PAD
+    if new_x0 <= x0 + 0.002 or x1 - new_x0 < _MIN_FIGURE_W:
+        return box
+    return (new_x0, y0, x1, y1)
+
+
 def crop_suggested_figures(paper_id: str, pages: list[int], figures: list[Any]) -> dict[str, Any]:
     """Cut Gemini's figure boxes out of the original page (pixels only), grouped by place.
     Boxes off the page, too small, too big, blank, or for an unknown place are skipped."""
     path = _original_file(paper_id)
-    out: dict[str, Any] = {"text": [], "passage": [], "options": []}
+    # Washed view pages are pictures; printed (A)–(D) live on the raw text layer.
+    letter_path = _raw_original_file(paper_id) or path
+    out: dict[str, Any] = {"text": [], "passage": [], "solution": [], "options": []}
     if path is None:
         return out
     with fitz.open(str(path)) as doc:
         page_count = doc.page_count
     allowed = [p for p in pages if 1 <= p <= page_count] or ([1] if path.suffix != ".pdf" else [])
     ink_cache: dict[int, tuple[Any, list[Box]]] = {}
+    letter_cache: dict[int, list[tuple[str, Box]]] = {}
     options: dict[int, list[str]] = {}
     for fig in figures[:_MAX_FIGURE_BOXES]:
         data = fig.model_dump() if hasattr(fig, "model_dump") else dict(fig or {})
@@ -1615,15 +2167,78 @@ def crop_suggested_figures(paper_id: str, pages: list[int], figures: list[Any]) 
             continue
         if page not in ink_cache:
             ink_cache[page] = _page_ink_and_labels(path, page)
+            letter_cache[page] = _page_option_letters(letter_path or path, page)
         ink, labels = ink_cache[page]
-        snapped = snap_box_to_ink(ink, box, labels, place=place)
+        # Stem/passage: tighten Gemini's box first so a loose snap cannot merge the ask
+        # line + diagram + option scraps into one crop (2021 P1 Phys Q12).
+        if place in ("text", "passage", "solution"):
+            tightened = tighten_stem_figure_box(ink, box)
+            snapped = tightened if tightened is not None else snap_box_to_ink(ink, box, labels, place=place)
+        elif re.fullmatch(r"[A-H]", place or ""):
+            # Peel stem scrap on Gemini's box first — upward snap grow merges "diol is" into the Newman.
+            tightened_opt = tighten_option_figure_box(ink, box)
+            seed = tightened_opt if tightened_opt is not None else box
+            # Snap sides/bottom only: mask ink above the seed so stem prose cannot return.
+            # Also clamp y0 — option V-margin alone can re-include the peeled stem line.
+            try:
+                import numpy as np
+
+                masked = np.array(ink, copy=True)
+                ink_rows = int(ink.shape[0])
+                r_top = max(0, min(ink_rows, int(round(seed[1] * ink_rows)) - 1))
+                masked[:r_top, :] = False
+                snapped = snap_box_to_ink(masked, seed, labels, place=place)
+            except Exception:
+                snapped = snap_box_to_ink(ink, seed, labels, place=place)
+            if snapped is None:
+                snapped = seed
+            else:
+                snapped = (
+                    snapped[0],
+                    max(float(snapped[1]), float(seed[1]) - 0.003),
+                    snapped[2],
+                    snapped[3],
+                )
+            fitted = fit_option_figure_box(ink, snapped)
+            if fitted is not None:
+                snapped = fitted
+            snapped = clamp_option_figure_to_letters(snapped, letter_cache.get(page) or [], place)
+            # Ink trim / snap can put the printed (A) back inside the box. Peel last.
+            peeled = peel_option_letter_from_figure_box(
+                snapped, letter_cache.get(page) or [], place
+            )
+            if peeled[0] > snapped[0] + 0.001:
+                fitted_letter = fit_option_figure_box(ink, peeled)
+                if fitted_letter is not None:
+                    snapped = (
+                        max(float(fitted_letter[0]), float(peeled[0])),
+                        float(fitted_letter[1]),
+                        float(fitted_letter[2]),
+                        float(fitted_letter[3]),
+                    )
+                else:
+                    snapped = peeled
+                snapped = clamp_option_figure_to_letters(
+                    snapped, letter_cache.get(page) or [], place
+                )
+            else:
+                snapped = peeled
+        else:
+            snapped = snap_box_to_ink(ink, box, labels, place=place)
         if snapped is None:
             logger.info("Compare figure box holds no drawing: %s", data)
             continue
-        # Reject option/stem boxes that ballooned into a watermark slab or two structures.
+        # Reject boxes that ballooned into a watermark slab or two structures.
+        # Option A–D: wide short Fischer / multi-structure rows are valid — only tall stacks
+        # (two options in one box) or near-page slabs are dropped.
         sx0, sy0, sx1, sy1 = snapped
-        if place in ("text", "passage") or re.fullmatch(r"[A-H]", place or ""):
-            if (sx1 - sx0) >= 0.34 or (sy1 - sy0) >= 0.16 or ((sx1 - sx0) / max(sy1 - sy0, 1e-6) >= 2.4):
+        sw, sh = sx1 - sx0, sy1 - sy0
+        if re.fullmatch(r"[A-H]", place or ""):
+            if sh >= _OPTION_CLUBBED_H or (sw >= _OPTION_PAGE_SLAB_W and sh >= _OPTION_PAGE_SLAB_H):
+                logger.info("Compare option figure box looks clubbed/page slab: %s", data)
+                continue
+        elif place in ("text", "passage", "solution"):
+            if text_figure_looks_clubbed(sw, sh):
                 logger.info("Compare figure box looks clubbed/watermark slab: %s", data)
                 continue
         try:
@@ -1631,13 +2246,349 @@ def crop_suggested_figures(paper_id: str, pages: list[int], figures: list[Any]) 
         except (ValueError, OriginalMissingError) as exc:
             logger.warning("Compare figure crop failed (%s): %s", exc, data)
             continue
-        if place in ("text", "passage"):
+        if place in ("text", "passage", "solution"):
             out[place].append(crop["url"])
         else:
             options.setdefault(ord(place) - 65, []).append(crop["url"])
     if options:
         out["options"] = [options.get(i, []) for i in range(max(options) + 1)]
     return out
+
+
+# Auto reaction-scheme crop (P0): printed pixels only — never invent chemistry.
+# Extra bottom pad keeps (iii) reagents under arrows (2023 P1 Q37 lesson).
+_SCHEME_BOTTOM_PAD = 0.018
+# Keep two scheme lines together, but do not bridge the white gap before option drawings
+# (2023 P1 Q37: scheme ~0.12–0.22, option structures ~0.24+).
+_SCHEME_GAP_ALLOW = 0.022
+_SCHEME_MIN_H = 0.040
+_SCHEME_MAX_H = 0.28
+_SCHEME_MIN_W = 0.32
+_SCHEME_SIDE_INSET = 0.08
+_SCHEME_CUE_RE = re.compile(
+    r"(?i)\b(?:reaction\s+scheme|reaction\s+sequence|following\s+reaction|multistep\s+reaction)\b"
+)
+_SCHEME_WORD_RE = re.compile(r"(?i)^(?:scheme|sequence|scheme:)$")
+
+
+def _page_words_frac(page: fitz.Page) -> list[tuple[float, float, float, float, str]]:
+    """(x0, y0, x1, y1, word) as page fractions."""
+    rect = page.rect
+    w, h = rect.width or 1.0, rect.height or 1.0
+    out: list[tuple[float, float, float, float, str]] = []
+    for word in page.get_text("words") or []:
+        try:
+            out.append((word[0] / w, word[1] / h, word[2] / w, word[3] / h, str(word[4])))
+        except (TypeError, ValueError, ZeroDivisionError, IndexError):
+            continue
+    return out
+
+
+def _is_marking_scheme_word(
+    words: list[tuple[float, float, float, float, str]], index: int
+) -> bool:
+    """True for the 'scheme' in 'marking scheme:' (instructions), not a reaction scheme."""
+    _x0, y0, _x1, _y1, text = words[index]
+    if not _SCHEME_WORD_RE.match(text):
+        return False
+    nearby = [
+        w[4].lower()
+        for w in words
+        if abs(w[1] - y0) < 0.012 and w[4]
+    ]
+    blob = " ".join(nearby)
+    if re.search(r"\bmarking\b", blob):
+        return True
+    if re.search(r"\bgiven\s+below\b|\breaction\b|\bfollowing\b", blob):
+        return False
+    return False
+
+
+def _scheme_window_on_page(
+    page: fitz.Page, printed_number: int = 0, card_text: str = ""
+) -> tuple[float, float] | None:
+    """(y_after_lead, y_before_options) for a reaction-scheme stem, or None if unsure."""
+    words = _page_words_frac(page)
+    if not words:
+        return None
+    q_starts: list[tuple[float, int]] = []
+    for x0, y0, _x1, _y1, text in words:
+        n = 0
+        m = _QUESTION_MARKER_RE.match(text)
+        if m and (x0 < 0.3 or 0.5 <= x0 < 0.8):
+            n = int(m.group(1))
+        else:
+            alt = re.match(r"^\*{0,2}(\d{1,3})\.?$", text)
+            if alt and x0 < 0.3:
+                n = int(alt.group(1))
+        if n > 0:
+            q_starts.append((y0, n))
+    q_starts.sort()
+
+    def region_for_number(num: int) -> tuple[float, float] | None:
+        hits = [i for i, (_y, n) in enumerate(q_starts) if n == num]
+        if not hits and num >= 10:
+            # FIITJEE text layer sometimes splits Q.37 → "Q.3" (seen on 2023 P1 p29).
+            prefix = num // 10
+            hits = [i for i, (_y, n) in enumerate(q_starts) if n == prefix]
+        if not hits:
+            return None
+        i = hits[0]
+        y0 = q_starts[i][0]
+        y1 = q_starts[i + 1][0] if i + 1 < len(q_starts) else 0.95
+        return y0, y1
+
+    region = region_for_number(int(printed_number)) if printed_number > 0 else None
+    # Slot numbers (37/38) often differ from subject-local print (Q.3 / Q.4). When the
+    # exact marker is missing, use a real reaction-scheme cue (never "marking scheme").
+    if region is None:
+        cue_y = None
+        for i, (_x0, y0, _x1, y1, text) in enumerate(words):
+            if not _SCHEME_WORD_RE.match(text):
+                continue
+            if _is_marking_scheme_word(words, i):
+                continue
+            cue_y = y1
+            break
+        if cue_y is None and _SCHEME_CUE_RE.search(card_text or ""):
+            for _x0, y0, _x1, y1, text in words:
+                if text.lower() in ("reaction", "sequence") and y0 < 0.9:
+                    cue_y = y1
+                    break
+        if cue_y is not None:
+            above = [y for y, _n in q_starts if y <= cue_y + 0.01]
+            below = [y for y, _n in q_starts if y > cue_y + 0.02]
+            region = (above[-1] if above else max(0.02, cue_y - 0.08), below[0] if below else 0.95)
+
+    if region is None:
+        return None
+    ry0, ry1 = region
+
+    lead_y = None
+    for i, (_x0, y0, _x1, y1, text) in enumerate(words):
+        if y0 < ry0 - 0.005 or y0 > min(ry1, ry0 + 0.22):
+            continue
+        if _SCHEME_WORD_RE.match(text) and not _is_marking_scheme_word(words, i):
+            lead_y = max(lead_y or 0.0, y1)
+        elif text.lower() in ("reaction", "following", "consider", "given", "below"):
+            lead_y = max(lead_y or 0.0, y1)
+    if lead_y is None:
+        # Lead line is often the first text row after the Q marker.
+        first_rows = [y1 for _x0, y0, _x1, y1, _t in words if ry0 - 0.005 <= y0 <= ry0 + 0.06]
+        lead_y = max(first_rows) if first_rows else ry0 + 0.02
+
+    opt_y = None
+    for _x0, y0, _x1, _y1, text in words:
+        if y0 <= lead_y + 0.015 or y0 >= ry1:
+            continue
+        if _OPTION_WORD_RE.match(text):
+            opt_y = y0 if opt_y is None else min(opt_y, y0)
+    if opt_y is None:
+        opt_y = min(ry1, lead_y + 0.22)
+    if opt_y - lead_y < 0.045:
+        return None
+    return float(lead_y), float(opt_y)
+
+
+def _ink_row_clusters(
+    ink: Any, y0: float, y1: float, *, gap_allow: float = _SCHEME_GAP_ALLOW
+) -> list[tuple[float, float]]:
+    """Merged vertical ink bands (page fractions) inside [y0, y1]."""
+    rows, cols = ink.shape
+    r0 = max(0, min(rows - 1, int(round(y0 * rows))))
+    r1 = max(r0 + 1, min(rows, int(round(y1 * rows))))
+    xs = int(cols * _SCHEME_SIDE_INSET)
+    xe = int(cols * (1.0 - _SCHEME_SIDE_INSET))
+    thr = max(18, int(cols * 0.022))
+    active = [y for y in range(r0, r1) if bool(ink[y, xs:xe].sum() >= thr)]
+    if not active:
+        return []
+    gap_px = max(2, int(round(gap_allow * rows)))
+    clusters: list[tuple[float, float]] = []
+    start = prev = active[0]
+    for y in active[1:]:
+        if y - prev <= gap_px:
+            prev = y
+            continue
+        clusters.append((start / rows, (prev + 1) / rows))
+        start = prev = y
+    clusters.append((start / rows, (prev + 1) / rows))
+    return clusters
+
+
+def scheme_figure_looks_bad(sw: float, sh: float) -> bool:
+    """True when a scheme crop is blank-sized or a near-page slab — not a printed scheme strip.
+
+    Wide short strips (2023 P1 Q37/Q38 ~0.8×0.11) are valid; ``text_figure_looks_clubbed``
+    would reject them as page-wide watermark bands.
+    """
+    if sw < _SCHEME_MIN_W or sh < _SCHEME_MIN_H or sh > _SCHEME_MAX_H:
+        return True
+    if sw >= 0.95 and sh >= 0.20:
+        return True
+    if sh >= _TEXT_PAGE_SLAB_H:
+        return True
+    return False
+
+
+def find_reaction_scheme_box(
+    ink: Any,
+    y_lead: float,
+    y_options: float,
+    labels: list[Box] | None = None,
+    *,
+    bottom_pad: float = _SCHEME_BOTTOM_PAD,
+) -> Box | None:
+    """Ink-box the printed scheme between the lead sentence and the options.
+
+    Prefers the topmost substantial band (scheme sits under the lead; option
+    structure drawings sit lower). Pads the bottom so (iii) reagents are not clipped.
+    """
+    y0 = max(0.0, float(y_lead) + 0.002)
+    y1 = min(1.0, float(y_options) - 0.006)
+    if y1 - y0 < _SCHEME_MIN_H:
+        return None
+    clusters = _ink_row_clusters(ink, y0, y1)
+    scored: list[tuple[float, float, float, float]] = []
+    for a, b in clusters:
+        h = b - a
+        if h < _SCHEME_MIN_H or h > _SCHEME_MAX_H:
+            continue
+        dist = max(0.0, a - y0)
+        scored.append((dist, -h, a, b))
+    if not scored:
+        # Soft fallback: whole window ink trim (still refuses blank / page slabs).
+        seed = (_SCHEME_SIDE_INSET, y0, 1.0 - _SCHEME_SIDE_INSET, min(1.0, y1 + bottom_pad))
+        snapped = snap_box_to_ink(ink, seed, labels, place="text")
+        if snapped is None:
+            return None
+        sw, sh = snapped[2] - snapped[0], snapped[3] - snapped[1]
+        if scheme_figure_looks_bad(sw, sh):
+            return None
+        return snapped
+    scored.sort()
+    _dist, _neg_h, a, b = scored[0]
+    # Keep only the near-lead cluster when a later option-structure band also scores.
+    near = [(d, nh, aa, bb) for d, nh, aa, bb in scored if d <= 0.055]
+    if near:
+        near.sort()
+        _dist, _neg_h, a, b = near[0]
+    # Hard ceiling: never grow into option drawings under the scheme (snap reach is 0.05).
+    cap_y1 = min(float(y_options) - 0.010, b + max(0.0, float(bottom_pad)))
+    box_y0 = max(y0, a - 0.008)
+    seed = (0.06, box_y0, 0.94, cap_y1)
+    # Mask ink below the scheme so snap cannot expand into A–D structure plates.
+    rows = int(getattr(ink, "shape", (0, 0))[0] or 0)
+    ink_for_snap = ink
+    if rows > 0:
+        try:
+            import numpy as np
+
+            ink_for_snap = np.array(ink, copy=True)
+            r_cap = max(0, min(rows, int(round(cap_y1 * rows)) + 1))
+            ink_for_snap[r_cap:, :] = False
+            r_top = max(0, min(rows, int(round(max(0.0, float(y_lead)) * rows))))
+            ink_for_snap[:r_top, :] = False
+        except Exception:
+            ink_for_snap = ink
+    # Only keep Q-number labels above the scheme — option (A) labels sit lower and
+    # would shove the left edge into "Styrene" if snap first grew downward.
+    scheme_labels = [lab for lab in (labels or []) if lab[3] <= float(y_lead) + 0.025]
+    snapped = snap_box_to_ink(ink_for_snap, seed, scheme_labels, place="text")
+    if snapped is None:
+        return None
+    # Keep a generous left margin for lead words / boxed schemes; clamp bottom hard.
+    x0 = min(float(snapped[0]), 0.12)
+    x1 = max(float(snapped[2]), x0 + _SCHEME_MIN_W)
+    y_top = max(float(y_lead) + 0.001, min(float(snapped[1]), box_y0))
+    y_bot = min(cap_y1, max(float(snapped[3]), b + bottom_pad * 0.65))
+    padded = (max(0.0, x0), max(0.0, y_top), min(1.0, x1), min(1.0, y_bot))
+    sw, sh = padded[2] - padded[0], padded[3] - padded[1]
+    if scheme_figure_looks_bad(sw, sh):
+        return None
+    return tuple(float(v) for v in padded)
+
+
+def auto_crop_reaction_scheme(
+    paper_id: str,
+    *,
+    page: int | None = None,
+    pages: list[int] | None = None,
+    printed_number: int = 0,
+    card_text: str = "",
+    occurrence: int = 0,
+    same_number_count: int = 1,
+) -> dict[str, Any]:
+    """Find the printed reaction scheme on the attached PDF and crop it (pixels only).
+
+    Tries locate pages when ``page`` / ``pages`` are omitted. Never invents chemistry.
+    """
+    path = _raw_original_file(paper_id) or _original_file(paper_id)
+    if path is None:
+        raise OriginalMissingError(ORIGINAL_MISSING_MESSAGE)
+    if path.suffix != ".pdf":
+        return {"ok": False, "reason": "not_pdf", "url": ""}
+
+    try_pages: list[int] = []
+    if page and int(page) > 0:
+        try_pages.append(int(page))
+    for p in pages or []:
+        try:
+            n = int(p)
+        except (TypeError, ValueError):
+            continue
+        if n > 0 and n not in try_pages:
+            try_pages.append(n)
+    if not try_pages:
+        located = locate_question_local(
+            paper_id, int(printed_number or 0), card_text or "", occurrence, same_number_count
+        )
+        for p in located.get("pages") or []:
+            try:
+                n = int(p)
+            except (TypeError, ValueError):
+                continue
+            if n > 0 and n not in try_pages:
+                try_pages.append(n)
+    if not try_pages:
+        return {"ok": False, "reason": "page_not_found", "url": ""}
+
+    last_reason = "no_scheme_ink"
+    with fitz.open(str(path)) as doc:
+        page_count = doc.page_count
+    for pno in try_pages:
+        if not 1 <= pno <= page_count:
+            last_reason = "bad_page"
+            continue
+        # Window from the raw text layer (washed view often has no words).
+        with fitz.open(str(path)) as doc:
+            window = _scheme_window_on_page(doc[pno - 1], int(printed_number or 0), card_text or "")
+        if window is None:
+            last_reason = "no_scheme_window"
+            continue
+        y_lead, y_options = window
+        ink, labels = _page_ink_and_labels(path, pno)
+        box = find_reaction_scheme_box(ink, y_lead, y_options, labels)
+        if box is None:
+            last_reason = "no_scheme_ink"
+            continue
+        try:
+            crop = crop_original_page(
+                paper_id, pno, {"x0": box[0], "y0": box[1], "x1": box[2], "y1": box[3]}
+            )
+        except (ValueError, OriginalMissingError) as exc:
+            last_reason = str(exc)[:120]
+            continue
+        return {
+            "ok": True,
+            "reason": "cropped",
+            "page": pno,
+            "box": {"x0": box[0], "y0": box[1], "x1": box[2], "y1": box[3]},
+            "y_lead": y_lead,
+            "y_options": y_options,
+            **crop,
+        }
+    return {"ok": False, "reason": last_reason, "url": ""}
 
 
 _OPTION_LABEL_RE = re.compile(r"^\s*(?:\(\s*[A-Za-z1-9]\s*\)|[A-Da-d][.)])\s*")
@@ -1695,9 +2646,11 @@ def _screen_problems(body: dict[str, Any]) -> list[str]:
     and options cut off after "and"."""
     found = [str(p).strip() for p in body.get("screen_problems") or [] if str(p or "").strip()][:4]
     drawn = "\n".join(
-        [str(body.get("drawn_passage") or ""), str(body.get("drawn_text") or "")]
+        [str(body.get("drawn_passage") or ""), str(body.get("drawn_text") or ""), str(body.get("drawn_solution") or "")]
         + [str(o or "") for o in body.get("drawn_options") or []]
     )
+    if _SMILES_RE.search(str(body.get("card_solution") or body.get("drawn_solution") or "")):
+        found.append("the solution still draws structures from scan codes (SMILES)")
     drawn = _SMILES_RE.sub(" ", drawn)
     if not found and _RAW_PICTURE_RE.search(drawn):
         found.append("a picture line is broken, so the card shows \\includegraphics code instead of the picture")
@@ -1776,6 +2729,7 @@ def _compare_prompt(body: dict[str, Any], pages: list[int]) -> str:
         f"{passage_block}"
         f"--- question text ---\n{body.get('card_text') or ''}\n"
         f"--- options ---\n{opts}\n"
+        f"--- solution on card ---\n{str(body.get('card_solution') or '').strip() or '(none on card)'}\n"
         f"--- answer key on card ---\n{answer}\n"
         f"--- card has a figure --- {figure}\n"
         f"{drawn_block}"
@@ -1808,16 +2762,19 @@ def _compare_prompt(body: dict[str, Any], pages: list[int]) -> str:
         "- figures: only when a difference is about drawings (a figure, chemical structure, graph, "
         "circuit or reaction scheme that the card is missing, draws broken or as wrong/incomplete "
         "SMILES, or splits into broken text). For each part that needs it - place 'text' (question), "
-        "'passage', or option letter 'A'-'D' - box EVERY drawing of that part; the app cuts the boxes "
+        "'passage', 'solution', or option letter 'A'-'D' - box EVERY drawing of that part; the app cuts the boxes "
         "out of the page and they replace that part's old pictures and SMILES. page = the page number "
         "of the image it is on. box_2d = [ymin, xmin, ymax, xmax] scaled 0-1000, around the whole "
         "drawing with its printed labels (e.g. Q, R, S under structures) but never the option letter "
-        "(A) or the question number. A reaction scheme (arrows, reagents, structures) is ONE box. "
-        "Drawings side by side in one option may be one box. Order boxes as read. Leave figures empty "
-        "if the card already draws every picture right.\n"
+        "(A) or the question number. Leave a small margin so CHO / CH2OH / bond tips are not clipped. "
+        "A reaction scheme (arrows, reagents, structures) is ONE box. "
+        "Drawings side by side in one option (Fischer projections with 'and') are ONE wide box for "
+        "that option letter — never one box for A+B+C+D stacked. Order boxes as read. Leave figures "
+        "empty if the card already draws every picture right.\n"
         "- If the problems above say a structure is drawn from the scan's structure code (SMILES), "
         "verdict 'differs' (kind missing_figure) and give figure boxes for EVERY printed structure "
-        "drawing of each part that has <smiles> on the card (each option on its own, place 'A'-'D'), "
+        "drawing of each part that has <smiles> on the card (each option on its own, place 'A'-'D'; "
+        "solution structures use place 'solution'), "
         "even when the code looks right: the printed drawing (stereo, wedges, Newman / sawhorse "
         "projections, condensed formulas) is what students must see.\n"
         "- With figure boxes for the question text or passage, write [figure] in suggested_text / "
@@ -1886,6 +2843,15 @@ async def compare_question(body: dict[str, Any]) -> dict[str, Any]:
             int(body.get("occurrence") or 0),
             int(body.get("same_number_count") or 1),
         )
+        # Solution structures often sit on the next page of a solutions booklet.
+        if pages and re.search(r"<smiles\b", str(body.get("card_solution") or ""), re.I):
+            try:
+                with fitz.open(str(path)) as doc:
+                    extra = int(pages[-1]) + 1
+                    if 1 <= extra <= doc.page_count and extra not in pages:
+                        pages = list(pages) + [extra]
+            except Exception:
+                pass
         if not pages:
             return {
                 "verdict": "not_found",
@@ -1915,7 +2881,7 @@ async def compare_question(body: dict[str, Any]) -> dict[str, Any]:
         differences = [
             {"kind": "card_problem", "detail": f"The words match the original, but {p}."} for p in problems
         ]
-    figures: dict[str, Any] = {"text": [], "passage": [], "options": []}
+    figures: dict[str, Any] = {"text": [], "passage": [], "solution": [], "options": []}
     if kind == "differs" and verdict.figures:
         figures = await asyncio.to_thread(crop_suggested_figures, paper_id, pages, verdict.figures)
     return {

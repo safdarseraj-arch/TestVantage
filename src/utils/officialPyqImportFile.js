@@ -21,7 +21,7 @@ import {
 import { ocrIsHindiOnly } from './stripHindiOcr.js'
 
 /** Max PDFs for one paper or one 3-part subject-wise solutions set. */
-export const OFFICIAL_PYQ_MULTI_UPLOAD_MAX = 3
+export const OFFICIAL_PYQ_MULTI_UPLOAD_MAX = 6
 
 function isSupportedOfficialPyqUpload(file) {
   const name = String(file?.name || '').toLowerCase()
@@ -54,7 +54,10 @@ function isSupportedOfficialPyqUpload(file) {
  *   paperLabel: string
  *   paperKind?: 'other' | 'book'
  *   paperName?: string
- * }} meta paperKind 'other': a named paper from "Upload any paper"; 'book': one exercise of a book range
+ *   expectedQuestionCount?: number
+ *   uploadConfirmedExpected?: number
+ * }} meta paperKind 'other': a named paper from "Upload any paper"; 'book': one exercise of a book range.
+ * Confirm expectedQuestionCount / uploadConfirmedExpected before OCR so trim uses that target.
  * @param {{
  *   onProgress?: (pct: number, label?: string) => void
  *   signal?: AbortSignal
@@ -95,13 +98,22 @@ export async function importFilesToPending(files, meta, io = {}) {
     }
     const extracted = await extractPyqFileWithGemini(file, io.onProgress, {
       signal: io.signal,
-      timeoutMs: io.timeoutMs ?? 400_000,
+      // Advanced PDFs are often 36–42 pages; Mathpix under-count triggers Gemini page rescue.
+      timeoutMs: io.timeoutMs ?? (meta.exam === 'jee-advanced' ? 720_000 : 400_000),
       exam: meta.exam,
       year: meta.year,
       session: meta.session,
       paperLabel: other ? label : meta.paperLabel,
+      expectedQuestionCount: meta.expectedQuestionCount,
+      uploadConfirmedExpected: meta.uploadConfirmedExpected,
     })
-    return finalizePendingImport(pendingPaperFromExtract(extracted, meta, file.name), meta)
+    const { buildOfficialPyqUploadManifest } = await import('./uploadPipelineManifest.js')
+    const uploadManifest = buildOfficialPyqUploadManifest([file], [extracted], meta.uploadServerHints || [])
+    const finalized = await finalizePendingImport(
+      pendingPaperFromExtract(extracted, meta, file.name),
+      { ...meta, uploadManifest },
+    )
+    return { ...finalized, manifest: uploadManifest }
   }
 
   const { other, label } = pendingPaperLabel(meta)
@@ -127,28 +139,29 @@ export async function importFilesToPending(files, meta, io = {}) {
       },
       {
         signal: io.signal,
-        timeoutMs: io.timeoutMs ?? 400_000,
+        timeoutMs: io.timeoutMs ?? (meta.exam === 'jee-advanced' ? 720_000 : 400_000),
         exam: meta.exam,
         year: meta.year,
         session: meta.session,
         paperLabel: other ? label : meta.paperLabel,
+        expectedQuestionCount: meta.expectedQuestionCount,
+        uploadConfirmedExpected: meta.uploadConfirmedExpected,
       },
     )
     extracts.push(extracted)
   }
-  const combined = {
-    ...extracts[0],
-    visionText: combinePyqPreparedOcrText(...extracts.map((e) => e?.visionText)),
-    pdfText: combinePyqPreparedOcrText(...extracts.map((e) => e?.pdfText || e?.localOcrText)),
-    localOcrText: combinePyqPreparedOcrText(...extracts.map((e) => e?.localOcrText || e?.pdfText)),
-    text: combinePyqPreparedOcrText(...extracts.map((e) => e?.text || e?.visionText || e?.pdfText)),
-    cloudNote: extracts
-      .map((e) => String(e?.cloudNote || '').trim())
-      .filter(Boolean)
-      .join(' '),
-  }
+  const {
+    buildOfficialPyqUploadManifest,
+    mergeExtractsForUpload,
+  } = await import('./uploadPipelineManifest.js')
+  const draftManifest = buildOfficialPyqUploadManifest(list, extracts, meta.uploadServerHints || [])
+  const { extract: combined, manifest: uploadManifest } = mergeExtractsForUpload(extracts, draftManifest)
   const names = list.map((f) => f.name).join(' + ')
-  return finalizePendingImport(pendingPaperFromExtract(combined, meta, names), meta)
+  const finalized = await finalizePendingImport(
+    pendingPaperFromExtract(combined, meta, names),
+    { ...meta, uploadManifest },
+  )
+  return { ...finalized, manifest: uploadManifest }
 }
 
 /**
@@ -160,8 +173,14 @@ export async function importFilesToPending(files, meta, io = {}) {
 async function finalizePendingImport(result, meta) {
   const paper = result?.paper
   if (!paper?.id) return result
+  let current = paper
   try {
-    const { maybeRebuildPendingFromSolutionsOcr } = await import('./officialPyqInstituteSolutions.js')
+    const { maybeRebuildPendingFromSolutionsOcr, repairOfficialPyqBookletFromMathpixNotes } = await import(
+      './officialPyqInstituteSolutions.js'
+    )
+    repairOfficialPyqBookletFromMathpixNotes(paper.id, {
+      institute: meta?.sourceLabel || paper.instituteSolutions?.institute || 'Institute',
+    })
     const rebuilt = maybeRebuildPendingFromSolutionsOcr(paper.id, {
       institute: meta?.sourceLabel || paper.instituteSolutions?.institute || 'Institute',
     })
@@ -173,9 +192,10 @@ async function finalizePendingImport(result, meta) {
         pictures?.ok && pictures.saved
           ? ` Kept ${pictures.saved} solution picture(s) from the booklet PDF.`
           : ''
-      return {
+      current = getOfficialPyqPendingPaper(paper.id) || rebuilt.paper
+      result = {
         ...result,
-        paper: getOfficialPyqPendingPaper(paper.id) || rebuilt.paper,
+        paper: current,
         cloudNote: [
           String(result.cloudNote || '').trim(),
           `Detected institute solutions booklet — rebuilt ${rebuilt.built} question(s) with ${rebuilt.withAns} answers and ${rebuilt.withSol} solutions.${picNote}`,
@@ -186,6 +206,48 @@ async function finalizePendingImport(result, meta) {
     }
   } catch {
     /* keep the normal split */
+  }
+  if (meta?.uploadManifest?.solutionsText) {
+    try {
+      const { applyUploadManifestSidecars } = await import('./uploadPipelineManifest.js')
+      const { getOfficialPyqPendingPaper } = await import('./officialPyqPendingStore.js')
+      const side = applyUploadManifestSidecars(paper.id, meta.uploadManifest, {
+        institute: meta?.sourceLabel,
+      })
+      if (side.ok && side.applied) {
+        current = getOfficialPyqPendingPaper(paper.id) || current
+        result = {
+          ...result,
+          paper: current,
+          cloudNote: [
+            String(result.cloudNote || '').trim(),
+            side.kind === 'institute_attached'
+              ? `Attached institute answers (${side.answers || 0}) and solutions (${side.solutions || 0}) from the uploaded solutions PDF.`
+              : side.kind === 'institute'
+                ? 'Merged solutions PDF from upload and applied institute booklet rebuild.'
+                : 'Merged separate answer/solutions PDF from upload onto the cards.',
+          ]
+            .filter(Boolean)
+            .join(' '),
+        }
+      }
+    } catch {
+      /* sidecar optional */
+    }
+  }
+  // Same Quality check + Auto-fix as Official PYQ — runs for PYQ, any paper, and book ranges.
+  try {
+    const { persistOfficialPyqQualityRun } = await import('./officialPyqLocalQuality.js')
+    const { getOfficialPyqPendingPaper } = await import('./officialPyqPendingStore.js')
+    const fresh = getOfficialPyqPendingPaper(paper.id) || current
+    if (fresh && String(fresh.status || '') === 'pending_review') {
+      const checked = persistOfficialPyqQualityRun(fresh)
+      if (checked) {
+        result = { ...result, paper: checked }
+      }
+    }
+  } catch {
+    /* quality runs again from the Pending list if this fails */
   }
   return result
 }
@@ -221,6 +283,8 @@ export function pendingPaperFromExtract(extracted, meta, fileName) {
     pyqShift: meta.pyqShift,
     paperLabel: label,
     sourceLabel: meta.sourceLabel || (other ? label : undefined),
+    expectedQuestionCount: meta.expectedQuestionCount,
+    uploadConfirmedExpected: meta.uploadConfirmedExpected,
   })
   const visionText = String(extracted?.visionText ?? '')
   const pdfText = String(extracted?.pdfText ?? extracted?.localOcrText ?? '')
@@ -282,6 +346,7 @@ export function pendingPaperFromExtract(extracted, meta, fileName) {
 function savePendingPaper(meta, { questions, preparedText, notes }) {
   const { other, label } = pendingPaperLabel(meta)
   const book = meta.paperKind === 'book'
+  const uploadConfirmed = Math.floor(Number(meta.uploadConfirmedExpected ?? meta.expectedQuestionCount) || 0)
   return importQuestionsToOfficialPyqPending({
     ...(other ? { paperKind: book ? 'book' : 'other', paperName: label } : {}),
     ...(book
@@ -290,6 +355,7 @@ function savePendingPaper(meta, { questions, preparedText, notes }) {
           bookName: meta.bookName,
           bookChapter: meta.bookChapter,
           bookExercise: meta.bookExercise,
+          bookExerciseKey: meta.bookExerciseKey,
           bookPartKind: meta.bookPartKind,
           bookPageStart: meta.bookPageStart,
           bookPageEnd: meta.bookPageEnd,
@@ -306,6 +372,9 @@ function savePendingPaper(meta, { questions, preparedText, notes }) {
     sourceLabel: meta.sourceLabel || (other ? label : 'Official source (uploaded)'),
     preparedText,
     notes,
+    ...(uploadConfirmed >= 8
+      ? { expectedQuestionCount: uploadConfirmed, uploadConfirmedExpected: uploadConfirmed }
+      : {}),
     questions: questions.map((q) => ({
       ...(book && meta.bookNoOptions ? openAnswerCard(q) : q),
       answerSource: q.answerSource || (q.correctIndex != null ? 'from_paper' : 'unknown'),

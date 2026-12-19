@@ -6,11 +6,13 @@
  */
 
 import {
+  countFilledOfficialPyqQuestions,
   getOfficialPyqPendingOcrText,
   getOfficialPyqPendingPaper,
   officialPyqCardIsAdminEdited,
   updateOfficialPyqPendingPaper,
 } from './officialPyqPendingStore.js'
+import { isOfficialPyqPlaceholder } from './officialPyqMissingSlots.js'
 import {
   LOCAL_QUALITY_REVISION,
   localOfficialPyqQualityCheck,
@@ -34,6 +36,7 @@ import {
   parseNumericAnswerChoices,
 } from './answerAlternatives.js'
 import { detectAnswerFromPaper } from './answerProvenance.js'
+import { normalizeInstituteAnswer } from './instituteSolutionsParse.js'
 import { dropOptionFigureRepeatingStem } from './optionRepeatsStemFigure.js'
 
 export const OFFICIAL_PYQ_CARD_CHANGED_EVENT = 'testvantage:official-pyq-card-changed'
@@ -157,6 +160,7 @@ export function officialPyqDraftFigureProblem(draft) {
   const parts = [
     ['Question text', draft?.text],
     ['Passage', draft?.passageText],
+    ['Solution', draft?.solution],
     ...(Array.isArray(draft?.options) ? draft.options : []).map((o, i) => [`Option ${LETTERS[i] ?? i + 1}`, o]),
   ]
   for (const [where, value] of parts) {
@@ -167,10 +171,56 @@ export function officialPyqDraftFigureProblem(draft) {
 }
 
 /**
+ * Put a picture on one List-I / List-II row in the stem (replaces that row's body).
+ * Targets: `listI-I`…`listI-IV`, `listII-P`…`listII-T` (or 1–5).
+ * @param {string} text
+ * @param {string} target
+ * @param {string} fig
+ */
+export function insertOfficialPyqMatchListRowFigure(text, target, fig) {
+  const m = String(target ?? '').match(/^list(I{1,2})-(.+)$/i)
+  if (!m) return null
+  const which = m[1].toUpperCase() === 'II' ? 'II' : 'I'
+  const letter = String(m[2] || '').trim().toUpperCase()
+  if (!letter) return null
+  const letterRe =
+    which === 'II'
+      ? /^[PQRSTU1-5]$/.test(letter)
+        ? letter.replace(/[1-5]/, (d) => d)
+        : null
+      : /^(?:I{1,3}|IV|[APQRS])$/.test(letter)
+        ? letter
+        : null
+  if (!letterRe) return null
+  const esc = letterRe.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+  const src = String(text ?? '').replace(/\r\n/g, '\n')
+  const rowRe = new RegExp(
+    `(\\(\\s*${esc}\\s*\\)\\s*)([\\s\\S]*?)(?=(?:\\n\\s*\\(\\s*(?:[PQRSTUABCD1-5]|I{1,3}|IV)\\s*\\)|\\n\\s*(?:List|Column)\\s*[-–]?\\s*I{0,2}\\b|\\n\\s*\\(\\s*[A-D]\\s*\\)|$))`,
+    'i',
+  )
+  if (!rowRe.test(src)) {
+    // Row missing: append under the matching List header when present.
+    const headerRe =
+      which === 'II'
+        ? /((?:^|\n)\s*(?:List|Column)\s*[-–]?\s*II\b[^\n]*\n?)/i
+        : /((?:^|\n)\s*(?:List|Column)\s*[-–]?\s*I(?!I)\b[^\n]*\n?)/i
+    const h = src.match(headerRe)
+    if (!h || h.index == null) {
+      throw new Error(`This card has no (${letterRe}) row to put the picture on.`)
+    }
+    const at = h.index + h[0].length
+    return `${src.slice(0, at)}(${letterRe}) ${fig}\n${src.slice(at)}`.replace(/\n{3,}/g, '\n\n').trim()
+  }
+  return src.replace(rowRe, `$1${fig}\n`).replace(/\n{3,}/g, '\n\n').trim()
+}
+
+/**
  * Put a picture cropped from the original page into the draft. An option picture
- * replaces that option; question / passage pictures go on a new line at the end.
- * @param {{ text: string, passageText: string, options: string[] }} draft
- * @param {string} target 'text' | 'passage' | option index
+ * replaces that option; question / passage / solution pictures go on a new line
+ * (solution prefers an empty math hole when Mathpix left one).
+ * Match-list targets `listI-*` / `listII-*` replace that row's body in the stem.
+ * @param {{ text: string, passageText: string, options: string[], solution?: string }} draft
+ * @param {string} target 'text' | 'passage' | 'solution' | option index | listI-* | listII-*
  * @param {string} url
  */
 export function insertOfficialPyqCropFigure(draft, target, url) {
@@ -180,6 +230,28 @@ export function insertOfficialPyqCropFigure(draft, target, url) {
   if (target === 'text') return { ...draft, text: `${String(draft.text ?? '').trimEnd()}\n${fig}`.trim() }
   if (target === 'passage') {
     return { ...draft, passageText: `${String(draft.passageText ?? '').trimEnd()}\n${fig}`.trim() }
+  }
+  if (target === 'solution') {
+    let s = String(draft.solution ?? '')
+    if (/\\includegraphics|!\[[^\]]*\]\([^)]+\)/i.test(s)) {
+      return { ...draft, solution: `${s.trimEnd()}\n${fig}`.trim() }
+    }
+    const withHole = s.replace(/(?:\$\s+){2,}(?=\$\$)/, `\n\n${fig}\n\n`)
+    if (withHole !== s) return { ...draft, solution: withHole.trim() }
+    const display = s.match(/\$\$[\s\S]*?\$\$/)
+    if (display && display.index != null) {
+      const at = display.index + display[0].length
+      return {
+        ...draft,
+        solution: `${s.slice(0, at).trim()}\n\n${fig}\n\n${s.slice(at).trim()}`.trim(),
+      }
+    }
+    return { ...draft, solution: `${s.trim()}\n\n${fig}`.trim() }
+  }
+  if (/^listI{1,2}-/i.test(String(target ?? ''))) {
+    const next = insertOfficialPyqMatchListRowFigure(String(draft.text ?? ''), target, fig)
+    if (next == null) throw new Error('Unknown List-I / List-II crop target.')
+    return { ...draft, text: next }
   }
   const options = (draft.options || []).slice()
   options[Number(target)] = fig
@@ -238,17 +310,22 @@ function cropUrls(urls) {
 /**
  * Pictures Compare cut out of the original page, by place. Only crop addresses are kept.
  * @param {any} raw
- * @returns {{ text: string[], passage: string[], options: string[][] }}
+ * @returns {{ text: string[], passage: string[], solution: string[], options: string[][] }}
  */
 export function officialPyqSuggestedFigures(raw) {
   const options = (Array.isArray(raw?.options) ? raw.options : []).map(cropUrls)
   while (options.length && !options[options.length - 1].length) options.pop()
-  return { text: cropUrls(raw?.text), passage: cropUrls(raw?.passage), options }
+  return { text: cropUrls(raw?.text), passage: cropUrls(raw?.passage), solution: cropUrls(raw?.solution), options }
 }
 
-/** @param {{ text: string[], passage: string[], options: string[][] }} figures */
+/** @param {{ text: string[], passage: string[], solution?: string[], options: string[][] }} figures */
 function figureCount(figures) {
-  return figures.text.length + figures.passage.length + figures.options.reduce((n, o) => n + o.length, 0)
+  return (
+    figures.text.length +
+    figures.passage.length +
+    (Array.isArray(figures.solution) ? figures.solution.length : 0) +
+    figures.options.reduce((n, o) => n + o.length, 0)
+  )
 }
 
 /**
@@ -256,11 +333,23 @@ function figureCount(figures) {
  * @param {any} compare card.originalCompare
  */
 export function officialPyqCompareHasSuggestion(compare) {
+  const figures = officialPyqSuggestedFigures(compare?.suggestedFigures)
+  const hasFigs = figureCount(figures) > 0
+  const diffs = Array.isArray(compare?.differences) ? compare.differences : []
+  const needsFig = diffs.some((d) => /missing_figure/i.test(String(d?.kind ?? '')))
+  // 2022 P1 Q42: Compare said missing figure but only suggested plain wording — Fix it now
+  // must not save that as "fixed" with the reaction still gone.
+  if (needsFig && !hasFigs) {
+    return (
+      Boolean(withoutFigurePlaceholders(compare?.suggestedPassage)) ||
+      (Array.isArray(compare?.suggestedOptions) ? compare.suggestedOptions : []).some(officialPyqOptionHasContent)
+    )
+  }
   return (
     Boolean(withoutFigurePlaceholders(compare?.suggestedText)) ||
     Boolean(withoutFigurePlaceholders(compare?.suggestedPassage)) ||
     (Array.isArray(compare?.suggestedOptions) ? compare.suggestedOptions : []).some(officialPyqOptionHasContent) ||
-    figureCount(officialPyqSuggestedFigures(compare?.suggestedFigures)) > 0
+    hasFigs
   )
 }
 
@@ -270,6 +359,7 @@ export function officialPyqDraftFromCard(card) {
     text: String(card?.text ?? card?.stem ?? ''),
     passageText: String(card?.passageText ?? ''),
     options: Array.isArray(card?.options) ? card.options.map((o) => String(o ?? '')) : [],
+    solution: String(card?.solution ?? ''),
     answerKey: formatOfficialPyqAnswerKey(card),
     removeFigure: false,
   }
@@ -438,6 +528,14 @@ export function officialPyqDraftFromSuggestion(card, compare) {
     return withoutFigurePlaceholders(suggested) ? keepCardFigures(before, suggested) : before
   }
   let nextText = fix(base.text, text, figures.text)
+  let nextSolution = base.solution
+  if (figures.solution.length) {
+    nextSolution = fix(base.solution, '', figures.solution)
+    if (/<smiles>/i.test(nextSolution) && /\\includegraphics\{[^}]*original\/crops/i.test(nextSolution)) {
+      const stripped = withoutLeftoverSmiles(nextSolution)
+      if (stripped && !/<smiles>/i.test(stripped)) nextSolution = stripped
+    }
+  }
   // Strip leftover SMILES only when every code was replaced by a crop (never leave empty (1)(2)(3)(4) holes).
   if (/<smiles>/i.test(nextText) && /\\includegraphics\{[^}]*original\/crops/i.test(nextText)) {
     const stripped = withoutLeftoverSmiles(nextText)
@@ -453,6 +551,7 @@ export function officialPyqDraftFromSuggestion(card, compare) {
     ...base,
     text: nextText,
     passageText: fix(base.passageText, passage, figures.passage),
+    solution: nextSolution,
     options,
     ...(printed ? { answerKey: formatOfficialPyqAnswerKey(printed), answerFromPage: true } : {}),
   })
@@ -476,8 +575,20 @@ const PRINTED_ANSWER_FIELDS = [
  * @param {unknown} printed
  * @param {any} [card]
  */
+/** Strip outer answer parens: "(C)" → "C", "(C, D)" → "C, D" (Gemini often quotes keys that way). */
+function normalizePrintedAnswerRaw(raw) {
+  const s = String(raw ?? '').trim()
+  const multi = s.match(/^\(\s*([A-H](?:\s*,\s*[A-H])+)\s*\)$/i)
+  if (multi) return multi[1].replace(/\s*,\s*/g, ', ')
+  const one = s.match(/^\(\s*([A-H])\s*\)$/i)
+  if (one) return one[1]
+  return s.replace(/^\(?([A-H])\)?$/i, '$1')
+}
+
 export function officialPyqPrintedAnswerFields(printed, card) {
-  const raw = String(printed ?? '').trim().replace(/^(?:ANSWER|Ans(?:wer)?|Key)\s*[:.\-=]?\s*/i, '').replace(/[.;]\s*$/, '')
+  const raw = normalizePrintedAnswerRaw(
+    String(printed ?? '').trim().replace(/^(?:ANSWER|Ans(?:wer)?|Key)\s*[:.\-=]?\s*/i, '').replace(/[.;]\s*$/, ''),
+  )
   if (!raw) return null
   const type = String(card?.questionType ?? '')
   const multi = /multiple/i.test(type) || Array.isArray(card?.correctIndices)
@@ -488,7 +599,7 @@ export function officialPyqPrintedAnswerFields(printed, card) {
     : /integer/i.test(type) || card?.correctInteger != null
       ? { correctInteger: 0 }
       : card
-  const typed = parseOfficialPyqAnswerKey(raw.replace(/^\(?([A-H])\)?$/i, '$1'), hint)
+  const typed = parseOfficialPyqAnswerKey(raw, hint)
   /** @type {Record<string, unknown>} */
   const fields = {}
   const read = typed.ok ? typed.patch : detectAnswerFromPaper(`ANSWER : ${raw}`)
@@ -566,7 +677,9 @@ export function formatOfficialPyqAnswerKey(q) {
  * @returns {{ ok: true, patch: Record<string, unknown> } | { ok: false, error: string }}
  */
 export function parseOfficialPyqAnswerKey(raw, card) {
-  const text = String(raw ?? '').trim()
+  let text = String(raw ?? '').trim()
+  const instituteKey = normalizeInstituteAnswer(text)
+  if (instituteKey) text = instituteKey
   const cleared = {
     correctIndex: undefined,
     correctIndices: undefined,
@@ -669,6 +782,17 @@ export function applyOfficialPyqCardDraft(card, draft) {
     const passage = draft.passageText.trim()
     if (passage) next.passageText = passage
     else delete next.passageText
+  }
+  if (typeof draft.solution === 'string') {
+    const solution = draft.solution.trim()
+    const before = String(base.solution ?? '').trim()
+    if (solution) {
+      next.solution = solution
+      if (solution !== before) next.solutionSource = 'admin_edit'
+    } else {
+      delete next.solution
+      delete next.solutionSource
+    }
   }
   return next
 }
@@ -1025,8 +1149,14 @@ export function recheckOfficialPyqCardQuality(paperId, index) {
     )
   }
   let prior = full.localQuality
+  const filledNow = countFilledOfficialPyqQuestions(questions)
+  const priorFilled = Number(prior?.filledCount)
   // A check made on a different card list (a question lost or added since) cannot be patched one card at a time.
-  const countMoved = Number.isFinite(Number(prior?.questionCount)) && Number(prior.questionCount) !== questions.length
+  // Slot padding keeps questions.length stable while a placeholder replaces a lost stem — compare filled counts too.
+  const countMoved =
+    (Number.isFinite(Number(prior?.questionCount)) && Number(prior.questionCount) !== questions.length) ||
+    (Number.isFinite(priorFilled) && priorFilled !== filledNow) ||
+    questions.some((q) => isOfficialPyqPlaceholder(q))
   if (!prior || prior.revision !== LOCAL_QUALITY_REVISION || countMoved) {
     prior = localOfficialPyqQualityCheck({ ...full, preparedText: paperOcr })
     const failed = new Set(prior.failedGoTo)
@@ -1060,6 +1190,7 @@ export function recheckOfficialPyqCardQuality(paperId, index) {
       lines,
       checkedAt: Date.now(),
       questionCount: questions.length,
+      filledCount: filledNow,
     },
   })
 }

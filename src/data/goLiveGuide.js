@@ -29,7 +29,7 @@ export const GO_LIVE_PARTS = [
         lines: [
           'Upload questions (single, PDF crop, bulk, etc.).',
           'Open Review & publish → fix Untagged items.',
-          'Official PYQ: import NTA / Advanced / NEET PDFs under Approve official papers — do not use fake dated catalog.',
+          'PYQ: import NTA / Advanced / NEET PDFs under Approve PYQ papers — do not use fake dated catalog. Attach an official PDF later for Compare when available.',
           'Publish questions when they show Ready.',
         ],
       },

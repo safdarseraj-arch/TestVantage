@@ -14,7 +14,7 @@ export default function BankFamilyBadge({ question }) {
         badge.kind === 'original'
           ? 'Parent question — similar drafts use this ID plus C1, C2… (PYQ parents keep A/J/N + year, then C1)'
           : badge.kind === 'replica'
-            ? 'AI replica paper question (draft until published). Not Official PYQ.'
+            ? 'AI replica paper question (draft until published). Not a PYQ paper.'
             : 'Similar child of a parent question. Never pair with its original in the same paper.'
       }
     >

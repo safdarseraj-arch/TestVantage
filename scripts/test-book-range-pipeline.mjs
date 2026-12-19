@@ -108,6 +108,50 @@ await test('question numbers 1, 2, 3 become "Q. N"; a list inside a question doe
   assert.match(out.text, /\n1\. not a question/)
 })
 
+await test('answer-key / hints lines after an exercise are not counted as questions', () => {
+  const mixed = `1. First MCQ
+(A) 1
+(B) 2
+(C) 3
+(D) 4
+2. Second MCQ
+(A) 1
+(B) 2
+(C) 3
+(D) 4
+
+ANSWER KEY
+1. (C)
+2. (B)
+3. (A)
+HINTS & SOLUTIONS
+1. Use energy.
+2. Use momentum.`
+  const out = markBookQuestionNumbers(mixed)
+  assert.equal(out.count, 2, 'only exercise questions counted')
+  assert.match(out.text, /ANSWER KEY\n1\. \(C\)/)
+  assert.doesNotMatch(out.text, /Q\. 3/)
+  const glued = splitBookRangeText(`\\section*{Chapter 1}
+\\section*{EXERCISE 1.1}
+1. Alpha
+(A) 1
+(B) 2
+(C) 3
+(D) 4
+2. Beta
+(A) 1
+(B) 2
+(C) 3
+(D) 4
+\\section*{Answers}
+1. (B)
+2. (C)
+`)
+  assert.equal(glued.parts.length, 1)
+  assert.equal(glued.parts[0].questionCount, 2)
+  assert.match(glued.parts[0].text, /ANSWER KEY|Answers/i)
+})
+
 await test('options (1)–(4) read as (A)–(D); "equation (1)" in the stem stays', () => {
   const out = letterBookNumericOptions('Q. 1 From equation (1) the speed is\n(1) 2\n(2) 4\n(3) 6\n(4) 8')
   assert.match(out, /equation \(1\) the speed/)

@@ -472,21 +472,31 @@ export function getAnswerableQuestions(questions) {
 const PYQ_QUESTION_STEM_HEADER =
   '(?:\\\\section\\*?\\{\\s*)?Question\\s+Stem\\s+for\\s+Question\\s+Nos?\\.?\\s*\\d{1,3}(?:\\s*(?:,|and)\\s*\\d{1,3})*\\}?'
 
+/** Bare booklet heading: "\\section*{Paragraph}" or a line that is only "Paragraph". Not PARAGRAPH "II". */
+const PYQ_BARE_PARAGRAPH_HEADER = '(?:\\\\section\\*?\\{\\s*Paragraph\\s*\\}|Paragraph(?!\\s+for)\\s*(?=\\n|$))'
+
 export const PYQ_PARAGRAPH_HEADER_RE =
   new RegExp(
-    `(?:^|\\n)\\s*(?:\\\\section\\*?\\{[^}]*PARAGRAPH|[“"'"]*PARAGRAPH\\s*[“"'"]?(?:XII|XI|VIII|VII|VI|IV|IX|III|II|I|V|X|\\d+)|Paragraph\\s+for\\s+(?:Questions?|Q\\.?)\\s*\\d|(?:Passage|Comprehension)\\s*:)|${PYQ_QUESTION_STEM_HEADER}`,
+    `(?:^|\\n)\\s*(?:\\\\section\\*?\\{[^}]*PARAGRAPH|[“"'"]*PARAGRAPH\\s*[“"'"]?(?:XII|XI|VIII|VII|VI|IV|IX|III|II|I|V|X|\\d+)|Paragraph\\s+for\\s+(?:Questions?|Q\\.?)\\s*\\d|${PYQ_BARE_PARAGRAPH_HEADER}|(?:Passage|Comprehension)\\s*:)|${PYQ_QUESTION_STEM_HEADER}`,
     'i',
   )
 
 const PYQ_PARAGRAPH_HEADER_LINE_RE = new RegExp(
-  `^\\s*(?:(?:\\\\item\\s*\\[\\s*Q[^\\]]*\\]\\s*|Q\\s*\\.?\\s*)\\d{1,3}\\s+)?(?:\\\\section\\*?\\{[^}]*PARAGRAPH[^}]*\\}|[“"'"]*PARAGRAPH\\s*[“"'"]?(?:XII|XI|VIII|VII|VI|IV|IX|III|II|I|V|X|\\d+)[”"']?|Paragraph\\s+for\\s+(?:Questions?|Q\\.?)\\s*([\\d,\\s]+(?:and\\s+\\d+)?)|(?:Passage|Comprehension)\\s*:|${PYQ_QUESTION_STEM_HEADER})`,
+  `^\\s*(?:(?:\\\\item\\s*\\[\\s*Q[^\\]]*\\]\\s*|Q\\s*\\.?\\s*)\\d{1,3}\\s+)?(?:\\\\section\\*?\\{[^}]*PARAGRAPH[^}]*\\}|[“"'"]*PARAGRAPH\\s*[“"'"]?(?:XII|XI|VIII|VII|VI|IV|IX|III|II|I|V|X|\\d+)[”"']?|Paragraph\\s+for\\s+(?:Questions?|Q\\.?)\\s*([\\d,\\s]+(?:and\\s+\\d+)?)|${PYQ_BARE_PARAGRAPH_HEADER}|(?:Passage|Comprehension)\\s*:|${PYQ_QUESTION_STEM_HEADER})`,
   'i',
 )
 
 const PYQ_PARAGRAPH_CUT_RE = new RegExp(
-  `(?:\\n)\\s*(?:\\\\section\\*?\\{[^}]*PARAGRAPH|[“"'"]*PARAGRAPH\\s*[“"'"]?(?:XII|XI|VIII|VII|VI|IV|IX|III|II|I|V|X|\\d+)|Paragraph\\s+for\\s+(?:Questions?|Q\\.?)\\s*\\d|(?:Passage|Comprehension)\\s*:)|${PYQ_QUESTION_STEM_HEADER}`,
+  `(?:\\n)\\s*(?:\\\\section\\*?\\{[^}]*PARAGRAPH|[“"'"]*PARAGRAPH\\s*[“"'"]?(?:XII|XI|VIII|VII|VI|IV|IX|III|II|I|V|X|\\d+)|Paragraph\\s+for\\s+(?:Questions?|Q\\.?)\\s*\\d|${PYQ_BARE_PARAGRAPH_HEADER}|(?:Passage|Comprehension)\\s*:)|${PYQ_QUESTION_STEM_HEADER}`,
   'i',
 )
+
+const PYQ_CHILD_MARKER_RE =
+  /(?:\\item\s*\[\s*(\d{1,2})\s*\.?\s*\]|\\item\s*\[\s*\]\s*\*?\s*(\d{1,2})|(?<![A-Za-z\\])\*?Q\s*\.?\s*\]?\s*(\d{1,2}))\s*\.?/gi
+
+function childMarkerNumber(match) {
+  return Number(match?.[1] || match?.[2] || match?.[3])
+}
 
 /** JEE Advanced 2024 Paper 2 comprehension pairs (printed numbers). */
 export const OFFICIAL_PYQ_PASSAGE_PAIRS = [
@@ -522,8 +532,8 @@ function questionMarkerIndex(text, n) {
 }
 
 function firstTwoQuestionNums(text) {
-  const found = [...String(text ?? '').matchAll(/(?:\\item\s*\[\s*Q[^\]]*\]\s*|Q\s*\.?\s*)(\d{1,3})\b/gi)]
-    .map((x) => Number(x[1]))
+  const found = [...String(text ?? '').matchAll(new RegExp(PYQ_CHILD_MARKER_RE.source, 'gi'))]
+    .map((x) => childMarkerNumber(x))
     .filter((n) => Number.isFinite(n) && n > 0 && n < 200)
   const uniq = []
   for (const n of found) {
@@ -571,7 +581,7 @@ export function officialPyqPassageRanges(source, map) {
       if (!nums.length) return null
       const from = Math.min(...nums)
       const to = Math.max(...nums)
-      if (!isTightChildRange(from, to)) return null
+      if (!isTightChildRange(from, to) || to <= from) return null
       return { from, to, source: '' }
     })
     .filter(Boolean)
@@ -592,11 +602,28 @@ function printedNumberInPassageRange(n, source, map) {
 /** True when the paper itself prints "Paragraph for Questions X and Y" covering n. */
 function passageHeadingNamesNumber(n, source) {
   if (!n) return false
+  const src = String(source ?? '')
   const re = /Paragraph\s+for\s+Q(?:uestions?|\.)?\s*(?:Nos?\.?\s*)?(\d{1,3})\s*(?:and|&|\\&|,|to|-|–)\s*(?:Q\.?\s*)?(\d{1,3})/gi
-  for (const m of String(source ?? '').matchAll(re)) {
+  for (const m of src.matchAll(re)) {
     const from = Number(m[1])
     const to = Number(m[2])
     if (to >= from && to - from <= 3 && n >= from && n <= to) return true
+  }
+  const bare = /(?:^|\n)\s*(?:\\section\*?\s*\{\s*Paragraph\s*\}|Paragraph(?!\s+for)\s*(?=\n|$))/gi
+  let hit
+  while ((hit = bare.exec(src))) {
+    const from = hit.index + (hit[0].startsWith('\n') ? 1 : 0)
+    const rest = src.slice(from, from + 2800)
+    const next = rest.search(/\n\s*(?:\\section\*?\s*\{\s*Paragraph\s*\}|Paragraph(?!\s+for)\s*(?=\n|$))/i)
+    const window = next > 8 ? rest.slice(0, next) : rest
+    const nums = []
+    for (const m of window.matchAll(new RegExp(PYQ_CHILD_MARKER_RE.source, 'gi'))) {
+      const num = childMarkerNumber(m)
+      if (!(num > 0 && num < 80) || nums.includes(num)) continue
+      nums.push(num)
+      if (nums.length >= 2) break
+    }
+    if (nums.includes(n)) return true
   }
   return false
 }
@@ -622,6 +649,36 @@ function looksLikeStandaloneMcqOnChildSlot(text, options) {
   return false
 }
 
+/** Card stem is the question the scan prints under this number, not a different MCQ that reused the slot. */
+function cardStemMatchesPrintedQuestion(q, source) {
+  const n = officialPyqPrintedNumber(q)
+  const src = String(source ?? '')
+  if (!n || src.length < 40) return false
+  const re = new RegExp(PYQ_CHILD_MARKER_RE.source, 'gi')
+  let at = -1
+  let hit
+  while ((hit = re.exec(src))) {
+    if (childMarkerNumber(hit) === n) {
+      at = hit.index + hit[0].length
+      break
+    }
+  }
+  if (at < 0) return false
+  const words = (value) =>
+    String(value ?? '')
+      .toLowerCase()
+      .replace(/\$[^$]*\$/g, ' ')
+      .replace(/\\[a-zA-Z]+/g, ' ')
+      .replace(/[^a-z0-9]+/g, ' ')
+      .trim()
+      .split(/\s+/)
+      .filter((w) => w.length > 3)
+  const printed = words(src.slice(at, at + 220)).slice(0, 8)
+  if (printed.length < 3) return false
+  const stem = new Set(words(q?.text ?? q?.stem ?? ''))
+  return printed.filter((w) => stem.has(w)).length >= Math.min(3, printed.length)
+}
+
 /**
  * A passage attaches only when the printed number is in a parsed child range.
  * Default is no. Leftover passageId / passageText is not permission — a full
@@ -636,8 +693,16 @@ export function officialPyqCardAllowsPassage(q, source = '', map) {
   const n = officialPyqPrintedNumber(q)
   if (!n) return false
   if (!printedNumberInPassageRange(n, source, map)) return false
-  if (passageHeadingNamesNumber(n, source)) return true
-  if (looksLikeStandaloneMcqOnChildSlot(q.text ?? q.stem, q.options)) return false
+  // A parsed child range already names this printed number. A long paragraph
+  // MCQ keeps its shared text only when the stem is the question printed there.
+  // A different MCQ that reused the slot number must not keep that paragraph.
+  if (passageHeadingNamesNumber(n, source) && cardStemMatchesPrintedQuestion(q, source)) return true
+  if (
+    looksLikeStandaloneMcqOnChildSlot(q.text ?? q.stem, q.options) &&
+    !cardStemMatchesPrintedQuestion(q, source)
+  ) {
+    return false
+  }
   return true
 }
 
@@ -722,10 +787,8 @@ export function extractOfficialPyqParagraphsFromOcr(raw) {
         /\b(?:the question given below is one of them|answer the following questions?)\b/i,
       )
       const from = cue >= 0 ? chunk.slice(cue) : chunk
-      const found = [
-        ...String(from).matchAll(/(?:\\item\s*\[\s*Q[^\]]*\]\s*|Q\s*\.?\s*)(\d{1,2})\b/gi),
-      ]
-        .map((x) => Number(x[1]))
+      const found = [...String(from).matchAll(new RegExp(PYQ_CHILD_MARKER_RE.source, 'gi'))]
+        .map((x) => childMarkerNumber(x))
         .filter((n) => Number.isFinite(n) && n > 0 && n < 80)
       const uniq = []
       for (const n of found) {
@@ -735,7 +798,7 @@ export function extractOfficialPyqParagraphsFromOcr(raw) {
       const inferred = uniq.length ? uniq : firstTwoQuestionNums(from).slice(0, childN)
       const bodyOf = (n) => {
         const re = new RegExp(
-          `(?:\\\\item\\s*\\[\\s*Q[^\\]]*\\]\\s*|Q\\s*\\.?\\s*)${n}\\b`,
+          `(?:\\\\item\\s*\\[\\s*${n}\\s*\\.?\\s*\\]|\\\\item\\s*\\[\\s*\\]\\s*\\*?\\s*${n}|(?<![A-Za-z\\\\])\\*?Q\\s*\\.?\\s*\\]?\\s*${n})\\b`,
           'i',
         )
         const hit = chunk.match(re)
@@ -749,7 +812,16 @@ export function extractOfficialPyqParagraphsFromOcr(raw) {
       // Keep the short child list when any child is a fill-blank, or when the
       // paragraph cue itself says the answers are numerical values.
       const sectionSaysNumerical = /\bNUMERICAL\s+VALUE\b/i.test(chunk.slice(0, 900))
-      nums = fillOk || sectionSaysNumerical || kept.length === childN ? kept.slice(0, childN) : []
+      const bareHeading = /^(?:\\section\*?\s*\{\s*Paragraph\s*\}|Paragraph(?!\s+for)\s*(?:\n|$))/i.test(
+        chunk.trimStart(),
+      )
+      // Bare "Paragraph" / "\section*{Paragraph}" has no printed number list.
+      // The next two questions belong to it even when they are MCQs (2021 P2).
+      nums = bareHeading
+        ? inferred.slice(0, childN)
+        : fillOk || sectionSaysNumerical || kept.length === childN
+          ? kept.slice(0, childN)
+          : []
       if (nums.length >= 2 && nums[nums.length - 1] - nums[0] > 3) {
         nums = nums.slice(0, 1)
       }
@@ -999,7 +1071,10 @@ function foldPassageCompare(text) {
   return String(text ?? '')
     .replace(/\\includegraphics(?:\[[^\]]*\])?\{[^}]+\}/gi, ' ')
     .replace(/!\[[^\]]*\]\([^)]+\)/g, ' ')
+    .replace(/\\(?:mathrm|mathbf|text|operatorname|mathsf|textbf)\s*\{([^{}]*)\}/gi, '$1')
     .replace(/\$+/g, '')
+    .replace(/\\[a-zA-Z]+/g, ' ')
+    .replace(/[{}]/g, '')
     .replace(/\s+/g, ' ')
     .trim()
     .toLowerCase()

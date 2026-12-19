@@ -16,6 +16,8 @@ import GoLiveReadiness from '../components/GoLiveReadiness.jsx'
 import LaunchChecklist from '../components/LaunchChecklist.jsx'
 import PortalPage from '../components/PortalPage.jsx'
 import TeacherManager from '../components/TeacherManager'
+import AppErrorLogPanel from '../components/AppErrorLogPanel.jsx'
+import { countOpenAppErrors } from '../utils/appErrorLog.js'
 
 export default function AdminPanel() {
   const { session, logout } = useAuth()
@@ -27,6 +29,14 @@ export default function AdminPanel() {
   const [newPassword, setNewPassword] = useState('')
   const [newEmail, setNewEmail] = useState(admin.email)
   const [msg, setMsg] = useState({ type: '', text: '' })
+  const [errorLogOpen, setErrorLogOpen] = useState(false)
+  const openErrors = (() => {
+    try {
+      return countOpenAppErrors()
+    } catch {
+      return 0
+    }
+  })()
 
   const handleCredentials = (e) => {
     e.preventDefault()
@@ -84,9 +94,18 @@ export default function AdminPanel() {
           <Link to="/question-bank/reports" className="btn btn-ghost btn-sm">
             Question reports
           </Link>
+          <button
+            type="button"
+            className="btn btn-ghost btn-sm"
+            data-testid="admin-error-log"
+            onClick={() => setErrorLogOpen(true)}
+          >
+            Error log{openErrors > 0 ? ` (${openErrors})` : ''}
+          </button>
         </>
       }
     >
+      <AppErrorLogPanel open={errorLogOpen} onClose={() => setErrorLogOpen(false)} />
       <div className="admin-stats-bar card">
         <div className="admin-stat">
           <strong>{questionCount}</strong>

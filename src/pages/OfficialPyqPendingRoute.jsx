@@ -8,7 +8,7 @@ import OfficialPyqPending from './OfficialPyqPending.jsx'
 /** @param {{ kind?: 'official' | 'other' }} props */
 export default function OfficialPyqPendingRoute({ kind = 'official' } = {}) {
   return (
-    <ErrorBoundary title={kind === 'other' ? 'Upload any paper crashed' : 'Approve official papers crashed'}>
+    <ErrorBoundary title={kind === 'other' ? 'Upload any paper crashed' : 'Approve PYQ papers crashed'}>
       <OfficialPyqPending key={kind} kind={kind} />
     </ErrorBoundary>
   )

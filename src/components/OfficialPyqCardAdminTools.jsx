@@ -5,7 +5,7 @@
  * - Compare this question with the original paper page (Gemini vision).
  * - Show original page: the original PDF page picture beside
  *   the card, drawn locally on the server. No Gemini.
- * - Crop a picture from that page into the question, passage, or an option
+ * - Crop a picture from that page into the question, passage, solution, or an option
  *   (the server copies the pixels; nothing is redrawn).
  * Never shown on published papers. Never publishes.
  */
@@ -490,6 +490,7 @@ export default function OfficialPyqCardAdminTools({ paperId, index, card, onSave
   const [error, setError] = useState('')
   const [note, setNote] = useState('')
   const [compareBusy, setCompareBusy] = useState(false)
+  const [solutionCompareBusy, setSolutionCompareBusy] = useState(false)
   const [showPage, setShowPage] = useState(false)
 
   const previewCard = useMemo(
@@ -560,10 +561,28 @@ export default function OfficialPyqCardAdminTools({ paperId, index, card, onSave
 
   const adminCard = showPage && !editing ? officialPyqCardForAdmin(paperId, card) : null
   const optionCount = editing ? draft.options.length : (adminCard?.options || []).length
+  const stemForLists = String((editing ? draft.text : adminCard?.text || card?.text) ?? '')
+  const matchListCropTargets = (() => {
+    /** @type {{ id: string, label: string }[]} */
+    const out = []
+    const listI = [...stemForLists.matchAll(/(?:^|\n)\s*\(\s*(I{1,3}|IV)\s*\)/gi)].map((m) =>
+      String(m[1] || '').toUpperCase(),
+    )
+    const uniqI = [...new Set(listI)].filter((L) => ['I', 'II', 'III', 'IV'].includes(L))
+    for (const L of uniqI) out.push({ id: `listI-${L}`, label: `List-I (${L})` })
+    const listII = [...stemForLists.matchAll(/(?:^|\n)\s*\(\s*([PQRSTU1-5])\s*\)/gi)].map((m) =>
+      String(m[1] || '').toUpperCase(),
+    )
+    const uniqII = [...new Set(listII)].filter((L) => /^[PQRSTU1-5]$/.test(L))
+    for (const L of uniqII) out.push({ id: `listII-${L}`, label: `List-II (${L})` })
+    return out
+  })()
   const cropTargets = [
     { id: 'text', label: 'Question text' },
     ...(hasPassage ? [{ id: 'passage', label: 'Passage' }] : []),
+    ...matchListCropTargets,
     ...Array.from({ length: optionCount }, (_, i) => ({ id: String(i), label: `Option ${String.fromCharCode(65 + i)}` })),
+    { id: 'solution', label: 'Solution' },
   ]
 
   function onCropPicked(target, url) {
@@ -746,7 +765,7 @@ export default function OfficialPyqCardAdminTools({ paperId, index, card, onSave
             : `Compare finished at ${at}: Q${goTo} differs from the original — see the list above.${
                 officialPyqCompareHasSuggestion(out.card?.originalCompare)
                   ? ' Click Fix it now to save the corrected version, or Edit question to check it first.'
-                  : ''
+                  : ' No Fix it now — Compare did not return pictures/text to apply. Use Show original page + Edit question, or Compare again.'
               }`
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Compare failed.')
@@ -755,6 +774,36 @@ export default function OfficialPyqCardAdminTools({ paperId, index, card, onSave
       setNote(doneNote)
       setCompareBusy(false)
     }
+  }
+
+  function onCompareSolution() {
+    if (solutionCompareBusy) return
+    setSolutionCompareBusy(true)
+    setError('')
+    setNote(`Comparing Q${goTo} solution…`)
+    // Local compare: same-PDF printed Sol. or institute / answer-file reference (no Gemini wait).
+    void import('../utils/solutionCompareLocal.js')
+      .then(({ compareOfficialPyqCardSolution }) => {
+        const out = compareOfficialPyqCardSolution(paperId, index)
+        if (!out.ok) {
+          setError(out.error || 'Solution compare failed.')
+          return
+        }
+        if (out.card) onSaved?.(out.card)
+        const v = String(out.result?.verdict ?? '')
+        const detail = String(out.result?.detail ?? '').trim()
+        setNote(
+          v === 'matches'
+            ? `Solution compare: Q${goTo} matches the printed / institute reference.${detail ? ` ${detail}` : ''}`
+            : v === 'missing'
+              ? `Solution compare: Q${goTo} — ${detail || 'no solution to compare.'}`
+              : `Solution compare: Q${goTo} differs or needs a look.${detail ? ` ${detail}` : ''}`,
+        )
+      })
+      .catch((err) => {
+        setError(err instanceof Error ? err.message : 'Solution compare failed.')
+      })
+      .finally(() => setSolutionCompareBusy(false))
   }
 
   return (
@@ -770,12 +819,40 @@ export default function OfficialPyqCardAdminTools({ paperId, index, card, onSave
           the scan can still correct it.{' '}
           {historyCount ? 'Undo last edit puts back the version before the fix.' : ''}
         </p>
+      ) : card.adminEdited && String(card.editSource || '').startsWith('auto_') ? (
+        <p className="form-hint official-pyq-admin-edited" data-testid="official-pyq-auto-fixed">
+          <span className="bank-review-badge">Fixed by an earlier automatic repair</span> Quality check can still
+          correct glued options, a swapped solution, or a lost drawing.{' '}
+          {historyCount ? 'Undo last edit puts back the version before that repair.' : ''}
+        </p>
       ) : card.adminEdited ? (
         <p className="form-hint official-pyq-admin-edited" data-testid="official-pyq-admin-edited">
           <span className="bank-review-badge">Edited by admin</span> Re-parse, quality fix, and auto-heal
           will not change this card.{' '}
           {historyCount ? 'Undo last edit puts back the version before your last save.' : 'Go back to the scanned version undoes your edits.'}
         </p>
+      ) : null}
+
+      {card.solutionCompare ? (
+        <div
+          className={
+            card.solutionCompare.verdict === 'differs' || card.solutionCompare.verdict === 'missing'
+              ? 'upload-error'
+              : 'form-hint'
+          }
+          data-testid="official-pyq-solution-compare-result"
+          role="status"
+        >
+          <strong>Solution compare:</strong>{' '}
+          {card.solutionCompare.verdict === 'matches'
+            ? `matches the ${card.solutionCompare.source === 'institute' ? 'institute' : 'printed'} reference.`
+            : card.solutionCompare.verdict === 'missing'
+              ? card.solutionCompare.detail || 'no solution to compare.'
+              : card.solutionCompare.detail || 'differs — check by hand.'}
+          {Array.isArray(card.solutionCompare.qualityErrors) && card.solutionCompare.qualityErrors.length
+            ? ` Quality: ${card.solutionCompare.qualityErrors.slice(0, 2).join('; ')}.`
+            : ''}
+        </div>
       ) : null}
 
       {compare ? (
@@ -818,6 +895,12 @@ export default function OfficialPyqCardAdminTools({ paperId, index, card, onSave
               {hasSuggestion ? (
                 <p data-testid="official-pyq-open-suggestion">
                   Click Fix it now to save the corrected version (you can Undo), or Edit question to check it first.
+                </p>
+              ) : compare.verdict === 'differs' ? (
+                <p data-testid="official-pyq-no-suggestion" className="form-hint">
+                  {(compare.differences || []).some((d) => /missing_figure/i.test(String(d?.kind ?? '')))
+                    ? 'Compare flagged a missing or broken figure, but did not cut usable pictures from the page — Fix it now is not available. Press Show original page, then Edit question to place the schemes, or press Compare this question again.'
+                    : 'Compare found a difference but has no corrected text or pictures to apply — Fix it now is not available. Press Show original page and Edit question, or Compare this question again.'}
                 </p>
               ) : null}
             </>
@@ -940,11 +1023,22 @@ export default function OfficialPyqCardAdminTools({ paperId, index, card, onSave
             type="button"
             className="btn btn-ghost btn-sm"
             data-testid="official-pyq-compare-question"
-            disabled={compareBusy}
+            disabled={compareBusy || solutionCompareBusy}
             aria-busy={compareBusy}
             onClick={() => void onCompare()}
           >
             {compareBusy ? 'Comparing…' : 'Compare this question'}
+          </button>
+          <button
+            type="button"
+            className="btn btn-ghost btn-sm"
+            data-testid="official-pyq-compare-solution"
+            disabled={compareBusy || solutionCompareBusy}
+            aria-busy={solutionCompareBusy}
+            title="Compare the card solution with the printed Sol. on the same PDF or the institute / answer-file solution."
+            onClick={() => onCompareSolution()}
+          >
+            {solutionCompareBusy ? 'Comparing solution…' : 'Compare this solution'}
           </button>
           <button
             type="button"
@@ -1021,6 +1115,22 @@ export default function OfficialPyqCardAdminTools({ paperId, index, card, onSave
                 data-testid="official-pyq-edit-answer"
                 onChange={(e) => setDraft((d) => ({ ...d, answerKey: e.target.value }))}
               />
+            </label>
+          ) : null}
+          {!draft.grid ? (
+            <label className="official-pyq-edit-field" style={FIELD_STYLE}>
+              Solution (text + optional cropped figure)
+              <textarea
+                style={{ ...INPUT_STYLE, minHeight: '7rem', fontFamily: 'inherit' }}
+                value={draft.solution ?? ''}
+                data-testid="official-pyq-edit-solution"
+                placeholder="Worked solution. If a figure is missing, use Crop → Solution."
+                onChange={(e) => setDraft((d) => ({ ...d, solution: e.target.value }))}
+              />
+              <span className="form-hint" style={{ marginTop: '0.35rem' }}>
+                Same crop tool as Question / Options: crop on the original page, then choose{' '}
+                <strong>Solution</strong>.
+              </span>
             </label>
           ) : null}
           {hasFigure ? (

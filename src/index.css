@@ -1132,6 +1132,8 @@ h3 {
   border: 1px solid #e2e8f0;
   border-radius: 8px;
   background: #fff;
+  /* Default object-fit is fill; keep aspect for wide Fischer / multi-structure rows. */
+  object-fit: contain;
 }
 
 .match-list-item-body .mathpix-paper-figure,
@@ -1139,6 +1141,43 @@ h3 {
 .official-pyq-options .mathpix-paper-figure,
 .option-text .mathpix-paper-figure {
   max-width: 100%;
+}
+
+/* Match-list reaction rows: Mathpix row crops (name/structure + arrow) stay one band
+   like the paper table — left-aligned under the (P)–(S) label, no card padding crush. */
+.match-list-item-body:has(.mathpix-paper-figure),
+.match-list-item-body:has(img[src*="cdn.mathpix.com"]) {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 0.25rem;
+  width: 100%;
+  min-width: 0;
+}
+
+.match-list-item-body .mathpix-paper-figure,
+.match-list-item-body img[src*='cdn.mathpix.com'] {
+  display: block;
+  width: auto;
+  max-width: 100%;
+  height: auto;
+  margin: 0.15rem 0;
+  border: none;
+  border-radius: 0;
+  background: transparent;
+  object-fit: contain;
+  object-position: left center;
+}
+
+/* Text + \\xrightarrow rows: keep the arrow on one line with the reactant when space allows. */
+.match-list-item-body {
+  flex: 1 1 auto;
+  min-width: 0;
+  line-height: 1.45;
+}
+
+.match-list-columns .match-list-cell {
+  align-items: center;
 }
 
 .smiles-structure {
@@ -4828,6 +4867,10 @@ h3 {
   white-space: normal;
 }
 
+.form-preview .math-prose-chunk--lines {
+  white-space: normal;
+}
+
 .form-preview .math-inline {
   display: inline;
   vertical-align: baseline;
@@ -5472,6 +5515,12 @@ h3 {
 }
 
 .saved-viewer-math .math-prose-chunk {
+  white-space: normal;
+  word-spacing: normal;
+}
+
+/* Newlines already turned into <br>; keep normal so math spacing stays intact */
+.saved-viewer-math .math-prose-chunk--lines {
   white-space: normal;
   word-spacing: normal;
 }
@@ -8353,6 +8402,37 @@ th.teacher-batch-subject-head.teacher-batch-sub--maths {
   pointer-events: auto;
 }
 
+.official-pyq-upload-facts {
+  margin: 0.75rem 0;
+  padding: 0.85rem 1rem;
+  border: 1px solid rgba(30, 58, 138, 0.28);
+  border-radius: 8px;
+  background: linear-gradient(180deg, #f8fbff 0%, #eef4ff 100%);
+  position: relative;
+  z-index: 8;
+}
+
+.official-pyq-upload-facts-title {
+  margin: 0 0 0.35rem;
+  font-weight: 700;
+  color: #1e3a8a;
+}
+
+.official-pyq-upload-facts label {
+  display: flex;
+  flex-direction: column;
+  gap: 0.25rem;
+  max-width: 16rem;
+  font-weight: 600;
+}
+
+.official-pyq-upload-facts input[type='number'] {
+  font: inherit;
+  padding: 0.35rem 0.5rem;
+  border: 1px solid rgba(30, 58, 138, 0.35);
+  border-radius: 6px;
+}
+
 .official-pyq-paper-actions .metadata-field {
   min-width: 7.5rem;
   margin: 0;
@@ -8660,6 +8740,17 @@ th.teacher-batch-subject-head.teacher-batch-sub--maths {
 .official-pyq-preview {
   margin-top: 0.65rem;
   pointer-events: auto;
+}
+
+/* Wide Fischer / multi-structure / Q–R–S chem option rows need more than 120–220px. */
+.official-pyq-preview .option-content-img,
+.official-pyq-preview .math-figure img,
+.official-pyq-preview .math-content img,
+.official-pyq-preview .official-pyq-options .mathpix-paper-figure,
+.official-pyq-options .mathpix-paper-figure {
+  max-height: 340px;
+  height: auto;
+  object-fit: contain;
 }
 
 .official-pyq-plain-stem {

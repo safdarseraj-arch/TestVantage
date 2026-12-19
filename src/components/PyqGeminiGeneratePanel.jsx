@@ -133,8 +133,8 @@ export default function PyqGeminiGeneratePanel({ onImported }) {
       <p className="form-hint">
         Pick <strong>JEE Main</strong>, <strong>JEE Advanced</strong>, or <strong>NEET</strong>, then
         the paper identity. <strong>Hybrid AI</strong> queues PYQ-style practice items (AI sub_bank).
-        It cannot legally paste a copyrighted NTA PDF as Official PYQ. For real papers use{' '}
-        <Link to="/official-pyq">Import official PYQ</Link>, then Approve.
+        It cannot legally paste a copyrighted NTA PDF as a PYQ paper. For real papers use{' '}
+        <Link to="/official-pyq">Approve PYQ papers</Link>, then Approve.
       </p>
       <div className="gemini-scq-trial-row">
         <label className="metadata-field">
@@ -219,7 +219,7 @@ export default function PyqGeminiGeneratePanel({ onImported }) {
       </div>
       <div className="gemini-scq-trial-row gemini-pyq-actions">
         <Link to="/official-pyq" className="btn btn-ghost">
-          Import official PYQ
+          Approve PYQ papers
         </Link>
         <button
           type="button"
@@ -248,7 +248,7 @@ export default function PyqGeminiGeneratePanel({ onImported }) {
       {paperGroups.filter((g) => g.questions.some(isOfficialPyq)).length ? (
         <div className="pyq-replica-section">
           <label className="metadata-field pyq-make-similar-seed">
-            <span className="metadata-label">Official PYQ paper for replicas</span>
+            <span className="metadata-label">PYQ paper for replicas</span>
             <select
               value={seedQuestion ? String(paperGroups.find((g) => g.questions.includes(seedQuestion))?.key ?? '') : ''}
               disabled={busy}
@@ -313,8 +313,8 @@ export default function PyqGeminiGeneratePanel({ onImported }) {
           </>
         ) : (
           <p className="form-hint">
-            No PYQ in this year yet. Import and approve an official paper first, or open a question
-            on Approve official papers.
+            No PYQ in this year yet. Import and approve a PYQ paper first, or open a question on
+            Approve PYQ papers.
           </p>
         )}
       </div>

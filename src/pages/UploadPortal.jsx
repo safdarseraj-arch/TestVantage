@@ -1,29 +1,32 @@
 /**
  * /upload — one place to upload a PDF. Pick what the document is:
- *   PYQ            — a previous-year paper from NTA / JEE Advanced (admin only)
- *   Any paper      — class test, mock, another institute's paper
+ *   PYQ            — previous-year paper (NTA official or institute PYQ booklet with solutions)
+ *   Any paper      — class test, mock, school / other non-PYQ paper
  *   Book / Q-bank  — a whole book or question bank, read one page range at a time
  * All three use the same pipeline and review screen (upload → Quality check → Auto-fix →
  * Compare → Approve → Hybrid AI → Publish), so an improvement to one reaches all three.
  */
-import { useSearchParams } from 'react-router-dom'
+import { useState } from 'react'
+import { Link, useSearchParams } from 'react-router-dom'
+import AppErrorLogPanel from '../components/AppErrorLogPanel.jsx'
 import ErrorBoundary from '../components/ErrorBoundary.jsx'
 import OfficialPyqPending from './OfficialPyqPending.jsx'
 import { isAdminLoggedIn } from '../utils/auth.js'
+import { countOpenAppErrors } from '../utils/appErrorLog.js'
 
 export const UPLOAD_PORTAL_TYPES = [
   {
     id: 'official',
     kind: 'official',
     label: 'PYQ',
-    hint: 'JEE Main / JEE Advanced / NEET previous-year paper from the official archive. Goes to the PYQ Bank and the Question Bank.',
+    hint: 'Previous-year paper — NTA / JEE Advanced official, or an institute PYQ booklet with solutions. Goes to the PYQ Bank and Question Bank. You can attach an official PDF later for record / Compare when you have it.',
     adminOnly: true,
   },
   {
     id: 'paper',
     kind: 'other',
     label: 'Any test paper',
-    hint: 'Class test, mock, school paper or another institute’s paper. At Publish you choose whether students see the whole paper.',
+    hint: 'Class test, mock, or school paper that is not a previous-year (PYQ) paper. At Publish you choose whether students see the whole paper.',
   },
   {
     id: 'book',
@@ -39,6 +42,14 @@ export default function UploadPortal() {
   const types = UPLOAD_PORTAL_TYPES.filter((t) => admin || !t.adminOnly)
   const asked = String(params.get('type') || '')
   const current = types.find((t) => t.id === asked) || types.find((t) => t.id === 'paper') || types[0]
+  const [errorLogOpen, setErrorLogOpen] = useState(false)
+  const [openErrors, setOpenErrors] = useState(() => {
+    try {
+      return countOpenAppErrors()
+    } catch {
+      return 0
+    }
+  })
 
   return (
     <div className="page upload-portal-page" data-testid="upload-portal">
@@ -50,7 +61,38 @@ export default function UploadPortal() {
           <strong>Approve</strong>, let <strong>Hybrid AI</strong> fill tags, answers and solutions, then{' '}
           <strong>Publish</strong>.
         </p>
+        <p>
+          <button
+            type="button"
+            className="btn btn-ghost btn-sm"
+            data-testid="upload-portal-error-log"
+            onClick={() => {
+              try {
+                setOpenErrors(countOpenAppErrors())
+              } catch {
+                /* ignore */
+              }
+              setErrorLogOpen(true)
+            }}
+          >
+            Error log{openErrors > 0 ? ` (${openErrors} open)` : ''}
+          </button>{' '}
+          <Link to="/admin/error-log" className="btn btn-ghost btn-sm">
+            Open full Error log page
+          </Link>
+        </p>
       </header>
+      <AppErrorLogPanel
+        open={errorLogOpen}
+        onClose={() => {
+          setErrorLogOpen(false)
+          try {
+            setOpenErrors(countOpenAppErrors())
+          } catch {
+            /* ignore */
+          }
+        }}
+      />
       <section className="card upload-portal-types" role="radiogroup" aria-label="Document type">
         <h2>Document type</h2>
         <div className="upload-portal-type-list">

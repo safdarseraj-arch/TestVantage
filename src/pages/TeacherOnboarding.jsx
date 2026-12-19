@@ -131,7 +131,7 @@ export default function TeacherOnboarding() {
           <h2>Faculty onboarding</h2>
           <p className="auth-brand-lead">
             School-invited or independent — finish this once to open your Personal Vault, lecture
-            plan, and paper tools. Official PYQ approve stays with the founder admin.
+            plan, and paper tools. PYQ approve stays with the founder admin.
           </p>
           <ul className="auth-feature-list">
             <li>Path A: school invite → campus + school bank</li>

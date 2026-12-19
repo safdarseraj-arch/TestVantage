@@ -7,15 +7,21 @@
  */
 import { numericChoiceFields, parseNumericAnswer, parseNumericAnswerChoices } from './answerAlternatives.js'
 
-const HEADING_SRC = String.raw`^[ \t]*(?:\\section\*?\{\s*)?((?:ANSWER\s*KEYS?|ANSWERS)(?:\s*(?:&|\\&|AND|WITH)\s*(?:SOLUTIONS|EXPLANATIONS|HINTS))?|HINTS?\s*(?:&|\\&|AND)\s*SOLUTIONS|SOLUTIONS|EXPLANATIONS)[ \t]*(?:\}[ \t]*)?$`
+// FIITJEE Word OCR often glues the heading, subject and keys on one line:
+ // "ANSWER KEY MATHEMATICS 1. 2.35 or 2.36 2. 0.5 … PHYSICS 1. …"
+// ANSWER KEY / HINTS AND SOLUTIONS = end-of-paper. Bare ANSWERS must not match
+// 2017 "Answers for the above questions" boxes. SOLUTIONS must not match
+// FIITJEE cover titles ("SOLUTIONS TO JEE (ADVANCED) - 2022").
+const HEADING_SRC = String.raw`^[ \t]*(?:\\section\*?\{\s*)?((?:ANSWER\s*KEYS?(?:\s*(?:&|\\&|AND|WITH)\s*(?:SOLUTIONS|EXPLANATIONS|HINTS))?|ANSWERS(?!\s+for\b)(?:\s*(?:&|\\&|AND|WITH)\s*(?:SOLUTIONS|EXPLANATIONS|HINTS))?|HINTS?\s*(?:&|\\&|AND)\s*SOLUTIONS|SOLUTIONS(?!\s+TO\b)|EXPLANATIONS))(?:[ \t]*(?:\\\\[ \t]*)?(PHYSICS|CHEMISTRY|MATHEMATICS|MATHS?|BIOLOGY))?[ \t]*(?:\}[ \t]*)?(?=\s*$|\s+\d|\s)`
 const headingRe = () => new RegExp(HEADING_SRC, 'gim')
 const SUBJECT_LINE_RE =
   /^[ \t]*(?:\\section\*?\{\s*)?(?:PART\s*[-\u2013\u2014]?\s*(?:IV|I{1,3}|[A-D1-4])\s*[:\-\u2013\u2014]?\s*)?(PHYSICS|CHEMISTRY|MATHEMATICS|MATHS?|BIOLOGY)[ \t]*(?:\}[ \t]*)?$/i
 const QUESTION_MARK_RE =
-  /\\item\s*\[\s*Q|(?:^|\n)[ \t]*(?:\\section\*?\{\s*)?Q\s*\.?\s*\d{1,3}\b|(?:^|\n)[ \t]*(?:\\item\s*\[\s*)?\d{1,3}\s*\.(?:\s*\])?[ \t]+\S/g
+  /\\item\s*\[\s*(?:\*?\s*Q|\]\s*\*?\s*Q\s*\.?\s*\d)|(?:^|\n)[ \t]*(?:\\section\*?\{\s*)?\*?\s*Q\s*\.?\s*\d{1,3}\b|(?:^|\n)[ \t]*(?:\\item\s*\[\s*)?\d{1,3}\s*\.(?:\s*\])?[ \t]+\S/g
 const OPTION_D_LINE_RE = /(?:^|\n)[ \t]*(?:\\item\s*\[\s*)?\(\s*D\s*\)/g
 
-const VALUE_SRC = String.raw`\(\s*[A-D]\s*\)(?:\s*(?:,|&|and)\s*\(\s*[A-D]\s*\))*|[A-D](?:\s*,\s*[A-D])*|\[\s*-?\d+(?:\.\d+)?\s*(?:to|\u2013|\u2014|-)\s*-?\d+(?:\.\d+)?\s*\]|-?\d+(?:\.\d+)?`
+const NUM_VAL_SRC = String.raw`(?:\[\s*-?\d+(?:\.\d+)?\s*(?:to|\u2013|\u2014|-)\s*-?\d+(?:\.\d+)?\s*\]|-?\d+(?:\.\d+)?)`
+const VALUE_SRC = String.raw`\(\s*[A-D]\s*\)(?:\s*(?:,|&|and)\s*\(\s*[A-D]\s*\))*|[A-D](?:\s*,\s*[A-D])*|${NUM_VAL_SRC}(?:\s+or\s+${NUM_VAL_SRC})*|None`
 const VALUE_RE = new RegExp(String.raw`^(?:${VALUE_SRC})$`, 'i')
 const KEY_TOKEN_RE = new RegExp(
   String.raw`(?:^|[\s,;|])(?:Q\s*\.?\s*(?:No\.?\s*)?)?(\d{1,3})\s*[.):\-\u2013]\s*(${VALUE_SRC})(?=$|[\s,;|.])`,
@@ -33,8 +39,12 @@ function subjectName(raw) {
   return ['physics', 'chemistry', 'biology'].includes(s) ? s : ''
 }
 
-/** Rows of a key table: a row of numbers over a row of answers, or "N & answer" pairs. */
+/** Rows of a key table: a row of numbers over a row of answers, or "N & answer" / "N. & answer" pairs. */
 function tabularEntries(tab) {
+  const numOfCell = (c) => {
+    const m = String(c ?? '').match(/^(\d{1,3})\.?$/)
+    return m ? Number(m[1]) : 0
+  }
   const rows = tab
     .replace(/\\(?:begin|end)\{tabular\}(?:\[[a-z]\])?(?:\{[^{}]*\})?/g, '')
     .replace(/\\hline/g, '')
@@ -45,14 +55,15 @@ function tabularEntries(tab) {
   for (let i = 0; i < rows.length; i += 1) {
     const cells = rows[i]
     const next = rows[i + 1]
-    if (cells.every((c) => /^\d{1,3}$/.test(c)) && next?.length === cells.length && next.every((c) => VALUE_RE.test(c))) {
-      cells.forEach((c, k) => out.push({ n: Number(c), value: next[k] }))
+    if (cells.every((c) => numOfCell(c) > 0) && next?.length === cells.length && next.every((c) => VALUE_RE.test(c))) {
+      cells.forEach((c, k) => out.push({ n: numOfCell(c), value: next[k] }))
       i += 1
       continue
     }
     if (cells.length % 2 === 0) {
       for (let k = 0; k < cells.length; k += 2) {
-        if (/^\d{1,3}$/.test(cells[k]) && VALUE_RE.test(cells[k + 1])) out.push({ n: Number(cells[k]), value: cells[k + 1] })
+        const n = numOfCell(cells[k])
+        if (n > 0 && VALUE_RE.test(cells[k + 1])) out.push({ n, value: cells[k + 1] })
       }
     }
   }
@@ -70,7 +81,7 @@ function keyEntries(text) {
   return out
 }
 
-/** One printed solution block: a leading "(B)" or an "Ans. (B)" line is the answer, the rest the solution. */
+/** One printed solution block: a leading "(B)", standalone first-line key ("2.35 or 2.36", "C, D", "None"), or "Ans. (B)" line is the answer, the rest the solution. */
 function solutionBlock(content) {
   let s = String(content).replace(/\\(?:begin|end)\{(?:itemize|enumerate)\}/g, '').trim()
   let answer = ''
@@ -83,6 +94,20 @@ function solutionBlock(content) {
     if (lead) {
       answer = lead[1]
       s = s.slice(lead[0].length).trim()
+    } else {
+      const firstNl = s.indexOf('\n')
+      const firstLine = (firstNl >= 0 ? s.slice(0, firstNl) : s).trim()
+      if (firstLine && VALUE_RE.test(firstLine)) {
+        answer = firstLine
+        s = firstNl >= 0 ? s.slice(firstNl + 1).trim() : ''
+      } else {
+        // FIITJEE: "2.35 or 2.36 Let $\\tan …" — key and working on one line.
+        const peel = firstLine.match(new RegExp(String.raw`^(${VALUE_SRC})\s+(\S[\s\S]*)$`, 'i'))
+        if (peel) {
+          answer = peel[1]
+          s = `${peel[2]}${firstNl >= 0 ? `\n${s.slice(firstNl + 1)}` : ''}`.trim()
+        }
+      }
     }
   }
   const solution = s.replace(SOLUTION_MARK_RE, '').replace(/\n{3,}/g, '\n\n').trim()
@@ -120,7 +145,7 @@ function readSection(sectionText) {
     const kind = /SOLUTION|EXPLANATION|HINT/i.test(head[1]) ? 'solutions' : 'key'
     const body = sectionText.slice(head.index + head[0].length, heads[h + 1]?.index ?? sectionText.length)
     /** @type {Array<{ subject: string, text: string }>} */
-    const parts = [{ subject: '', text: '' }]
+    const parts = [{ subject: subjectName(head[2]), text: '' }]
     for (const line of body.split('\n')) {
       const subject = line.match(SUBJECT_LINE_RE)
       if (subject) {
@@ -173,13 +198,61 @@ export function readEndAnswerSection(raw) {
   return lastOut
 }
 
+/** FIITJEE Word OCR: "ANSWER KEY MATHEMATICS 1. … PHYSICS 1. …" → one subject per line. */
+function breakFiitjeeAnswerKeyLines(text) {
+  // Mid-line keys: "… (PAPER-1) ANSWER KEY MATHEMATICS 1. …" must start a line for HEADING_SRC.
+  const lined = String(text ?? '')
+    .replace(/([^\n])[ \t]+((?:ANSWER\s*KEYS?|HINTS?\s*(?:&|AND)\s*SOLUTIONS)\b)/gi, '$1\n$2')
+  return lined.replace(
+    /\b((?:ANSWER\s*KEYS?|HINTS?\s*(?:&|AND)\s*SOLUTIONS))\b([\s\S]*?)(?=\n[ \t]*(?:---\s*page\s*---|HINTS?\s*(?:&|AND)\s*SOLUTIONS|ANSWER\s*KEYS?)\b|$)/gi,
+    (_, head, body) =>
+      `${head}\n${String(body)
+        .replace(/\s+(PHYSICS|CHEMISTRY|MATHEMATICS|MATHS)\s+(?=\d{1,3}\s*[.)])/gi, '\n$1\n')
+        .replace(/^(PHYSICS|CHEMISTRY|MATHEMATICS|MATHS)\s+(?=\d{1,3}\s*[.)])/i, '$1\n')
+        .trim()}`,
+  )
+}
+
 function readEndAnswerSectionOnce(raw) {
-  const text = raw.replace(/\r\n?/g, '\n')
+  const text = breakFiitjeeAnswerKeyLines(raw.replace(/\r\n?/g, '\n'))
   if (!new RegExp(HEADING_SRC, 'im').test(text)) return null
   for (const m of text.matchAll(headingRe())) {
     const before = text.slice(0, m.index)
     if ((before.match(QUESTION_MARK_RE) || []).length < 2) continue
-    const sectionText = text.slice(m.index)
+    let sectionText = text.slice(m.index)
+    const kind = /SOLUTION|EXPLANATION|HINT/i.test(m[1] || '') ? 'solutions' : 'key'
+    // FIITJEE: ANSWER KEY then HINTS AND SOLUTIONS. Worked solutions print many "(D)" lines
+    // that used to reject the whole end section — keep the key table on its own first.
+    if (kind === 'key') {
+      const afterHead = sectionText.slice(m[0].length)
+      const nextSol = afterHead.search(
+        /\n[ \t]*(?:HINTS?\s*(?:&|\\&|AND)\s*SOLUTIONS|SOLUTIONS|EXPLANATIONS)\b/i,
+      )
+      if (nextSol >= 0) {
+        const keyOnly = sectionText.slice(0, m[0].length + nextSol)
+        const solOnly = sectionText.slice(m[0].length + nextSol)
+        const keyRead = readSection(keyOnly)
+        const solRead = readSection(solOnly)
+        const entries = new Map(keyRead.entries)
+        for (const [k, v] of solRead.entries) {
+          const prev = entries.get(k) || {}
+          entries.set(k, {
+            ...prev,
+            ...(v.answer && !prev.answer ? { answer: v.answer } : {}),
+            ...(v.solution && !prev.solution ? { solution: v.solution } : {}),
+          })
+        }
+        const subjects = [...new Set([...keyRead.subjects, ...solRead.subjects])]
+        if (entries.size >= 2) {
+          return {
+            questionText: before.replace(/\s+$/, ''),
+            sectionText: sectionText.trim(),
+            entries,
+            subjects,
+          }
+        }
+      }
+    }
     const read = readSection(sectionText)
     if (read.entries.size < 2) continue
     if ((sectionText.match(OPTION_D_LINE_RE) || []).length >= Math.max(3, read.entries.size / 2)) continue
@@ -242,6 +315,9 @@ const ANSWER_FIELDS = [
 /** Answer fields for one card from a printed value ("(B)", "A, C", "7", "[0.7 to 0.8]"). */
 export function endKeyAnswerFields(value, q) {
   const v = String(value ?? '').trim().replace(/\band\b/gi, ',')
+  if (/^none$/i.test(v) || /^bonus$/i.test(v) || /^marks\s+to\s+all$/i.test(v)) {
+    return { bonusMarksToAll: true }
+  }
   if (/^[\s(),&;A-D]+$/i.test(v)) {
     const letters = [...new Set([...v.toUpperCase().matchAll(/[A-D]/g)].map((m) => m[0].charCodeAt(0) - 65))].sort((a, b) => a - b)
     if (!letters.length) return null
@@ -307,9 +383,115 @@ export function endSectionEntriesForCards(questions, end) {
     if (restart || (i > 0 && subject && prevSubject && subject !== prevSubject)) seg += 1
     if (n) prev = n
     if (subject) prevSubject = subject
-    if (!n || q.placeholder === true) return null
+    if (!n) return null
+    // Empty OCR-gap placeholders still take the printed end-key answer/solution.
     return entryFor(end, n, subject, seg, numberRun)
   })
+}
+
+/**
+ * FIITJEE Word OCR sometimes drops whole stems (Physics Q1–4 / Q14) while the
+ * end ANSWER KEY still names them. Insert empty placeholder cards for those
+ * printed numbers so the sitting matches the key; never invent stem text.
+ * @param {Array<Record<string, any>>} questions
+ * @param {{ entries: Map<string, { answer?: string, solution?: string }>, subjects: string[] } | null} end
+ */
+
+function guessGapQuestionType(end, subject, n) {
+  const entry = end?.entries?.get(`${subject}:${n}`)
+  const ans = String(entry?.answer ?? '').trim()
+  if (/^-?\d+(?:\.\d+)?(?:\s*or\s*-?\d+(?:\.\d+)?)?$/i.test(ans)) return 'numerical'
+  if (/^none$/i.test(ans)) return 'matrix_match'
+  if (/^[A-D](?:\s*,\s*[A-D])*$/i.test(ans.replace(/\s+/g, ''))) {
+    return ans.replace(/\s+/g, '').includes(',') ? 'multiple_correct' : 'single_correct'
+  }
+  return 'numerical'
+}
+
+export function insertMissingEndKeyPlaceholders(questions, end) {
+  const list = Array.isArray(questions) ? questions.slice() : []
+  if (!end?.entries?.size || (end.subjects || []).length < 2 || list.length < 2) return list
+
+  /** @type {Array<{ from: number, to: number, subject: string }>} */
+  const runs = []
+  let start = 0
+  let prev = 0
+  for (let i = 0; i < list.length; i += 1) {
+    const n = Number(list[i]?.printedNumber ?? list[i]?.questionNumber) || 0
+    const sub = subjectName(list[i]?.subject)
+    const prevSub = subjectName(list[start]?.subject)
+    if (
+      i > start &&
+      ((n > 0 && prev > 0 && n < prev && prev - n >= 4) || (sub && prevSub && sub !== prevSub))
+    ) {
+      runs.push({ from: start, to: i, subject: subjectName(list[start]?.subject) || end.subjects[runs.length] || '' })
+      start = i
+    }
+    if (n) prev = n
+  }
+  runs.push({
+    from: start,
+    to: list.length,
+    subject: subjectName(list[start]?.subject) || end.subjects[runs.length] || '',
+  })
+
+  /** @type {Array<Record<string, any>>} */
+  const out = []
+  for (let r = 0; r < runs.length; r += 1) {
+    const run = runs[r]
+    const cards = list.slice(run.from, run.to)
+    const subject = run.subject || end.subjects[r] || ''
+    if (!subject || cards.length < 2) {
+      out.push(...cards)
+      continue
+    }
+    const present = cards
+      .map((q) => Number(q?.printedNumber ?? q?.questionNumber) || 0)
+      .filter((n) => n > 0)
+    if (!present.length) {
+      out.push(...cards)
+      continue
+    }
+    const minPresent = Math.min(...present)
+    const maxPresent = Math.max(...present)
+    const endNums = [...end.entries.keys()]
+      .map((k) => {
+        const m = String(k).match(new RegExp(`^${subject}:(\\d+)$`, 'i'))
+        return m ? Number(m[1]) : 0
+      })
+      .filter((n) => n > 0)
+    const missing = endNums
+      .filter((n) => !present.includes(n) && n <= maxPresent)
+      .sort((a, b) => a - b)
+    if (!missing.length) {
+      out.push(...cards)
+      continue
+    }
+    const byNum = new Map()
+    for (const q of cards) {
+      const n = Number(q?.printedNumber ?? q?.questionNumber) || 0
+      if (n > 0 && !byNum.has(n)) byNum.set(n, q)
+    }
+    const all = [...new Set([...byNum.keys(), ...missing])].sort((a, b) => a - b)
+    for (const n of all) {
+      if (byNum.has(n)) out.push(byNum.get(n))
+      else {
+        out.push({
+          text: '',
+          options: ['', '', '', ''],
+          printedNumber: n,
+          // Leave questionNumber / pyqSlot unset — caller renumbers sequential slots.
+          subject,
+          subjectSource: 'end_key_gap',
+          placeholder: true,
+          questionType: guessGapQuestionType(end, subject, n),
+          chapter: 'General',
+          answerSource: 'unknown',
+        })
+      }
+    }
+  }
+  return out
 }
 
 /**
@@ -331,6 +513,14 @@ export function applyEndAnswerSection(questions, end, opts = {}) {
     if (fields && q.adminEdited !== true && !(opts.fillOnly && q.answerSource === 'from_paper')) {
       for (const key of ANSWER_FIELDS) delete next[key]
       Object.assign(next, fields, { answerSource: 'from_paper' })
+      // Multi-letter end keys mean MSQ even when the OCR-gap placeholder defaulted to SCQ.
+      if (
+        Array.isArray(fields.correctIndices) &&
+        fields.correctIndices.length > 1 &&
+        (!next.questionType || next.questionType === 'single_correct')
+      ) {
+        next.questionType = 'multiple_correct'
+      }
     }
     if (entry.solution && q.adminEdited !== true && q.solutionSource !== 'manual' && !(opts.fillOnly && String(q.solution ?? '').trim())) {
       next.solution = entry.solution

@@ -819,7 +819,7 @@ function extractListIIBlockFromWindow(window) {
  * Also cut at a new full paper stem glued without a Q. N marker.
  */
 const OCR_STEM_BOUNDARY_RE =
-  /(?:\\item\s*\[\s*Q\s*\.?\s*(?:\d{1,3}\s*\]|\]\s*\$?\s*\d)|\\item\s*\[\s*\]\s*\*?\s*Q\s*\.?\s*\d{1,3}\b|(?:\\section\*?\{\s*)?Question\s+Stem\s+for\s+Question\s+Nos?\.?|(?:^|\n)\s*\*?\s*Q\s*\.?\s*\d{1,2}\b|\b(?:Four identical|A light ray is incident|A thin uniform rod|A source\s*\(\s*S\s*\)|One mole of a|The circuit shown in the figure|A parallel plate|Two identical thin|Based on VSEPR|List-I contains various|Among the following phenolic|In a conductometric|The option\(s\) with correct sequence|A particle of charge|PARAGRAPH|Question\s+Stem\s+for\s+Question\s+Nos?)\b)/gi
+  /(?:\\item\s*\[\s*Q\s*\.?\s*(?:\d{1,3}\s*\]|\]\s*\$?\s*\d)|\\item\s*\[\s*\]\s*\*?\s*Q\s*\.?\s*\d{1,3}\b|(?:\\section\*?\{\s*)?Question\s+Stem\s+for\s+Question\s+Nos?\.?|(?:^|\n)\s*\*?\s*Q\s*\.?\s*\d{1,2}\b|(?:^|\n)\s*\*\s*\d{1,2}\s*\.?\s+(?=[A-Z$\\])|\\item\s*\[\s*\]\s*\*\s*\d{1,2}\b|\b(?:Four identical|A light ray is incident|A thin uniform rod|A source\s*\(\s*S\s*\)|One mole of a|The circuit shown in the figure|A parallel plate|Two identical thin|Based on VSEPR|List-I contains various|Among the following phenolic|In a conductometric|The option\(s\) with correct sequence|A particle of charge|PARAGRAPH|Question\s+Stem\s+for\s+Question\s+Nos?)\b)/gi
 /** Generic MCQ closers match many cards — never use them alone to pick an OCR window. */
 const OCR_GENERIC_NEEDLE_RE =
   /^(?:then[, ]+)?(?:which|what)\s+of\s+the\s+following\b|^select\s+the\s+correct\b|^the\s+correct\s+(?:option|statement|answer)s?\b/i
@@ -1436,10 +1436,23 @@ function nextStemClaimsTrailingFigure(hay, urlAt, solution) {
     .replace(/[{}&]/g, ' ')
     .replace(/\s+/g, '')
   if (between.length >= 20) return false
-  const nextStem = tail.slice(nextQ, nextQ + 360)
+  // Read the next stem through its Sol. A 900-char window stops before a long
+  // stem's own figure (2020 P1 Q3, Q10, Q13), and the solution crop is then dropped.
+  const nextStem = t.slice(i + nextQ, i + nextQ + 2500)
   const nextSol = nextStem.search(/(?:^|\n)\s*(?:\\item\s*\[\s*\]\s*)?(?:Sol\.|Solution\s*:)/i)
   const stemOnly = nextSol >= 0 ? nextStem.slice(0, nextSol) : nextStem
-  return solutionMentionsDrawing(stemOnly) && !solutionMentionsDrawing(solution)
+  if (!(solutionMentionsDrawing(stemOnly) && !solutionMentionsDrawing(solution))) return false
+  // The next stem already prints its own drawing. A crop sitting just before that
+  // question is this solution's figure, not the next stem's (2020 P1 Q1).
+  const nextUrls = extractMathpixImageUrls(stemOnly)
+  const thisUrl = urlTok ? urlTok[0].replace(/[)}]$/, '') : ''
+  if (thisUrl && nextUrls.some((u) => u && u !== thisUrl && !thisUrl.includes(u) && !u.includes(thisUrl))) {
+    return false
+  }
+  // The next stem already shows its structures as scan codes. The crop above it
+  // is this solution's drawing (2020 P1 Chemistry Q3).
+  if (/<smiles\b/i.test(stemOnly)) return false
+  return true
 }
 
 function mathpixUrlGluedBeforeNextQuestion(hay, urlAt, solution = '') {
@@ -1723,6 +1736,10 @@ export function restoreMissingListIFromSource(stem, options, source) {
   const text = String(stem ?? '').trim()
   const src = String(source ?? '')
   if (!text || src.length < 40) return text
+  // A page crop under the List-I / Column-I heading is the column itself (2020 P1 Q24
+  // P–S drawings): the OCR search pasted another question's lists over it.
+  const listIHead = text.search(/(?:List|Column)\s*[-–]?\s*I(?!I)\b/i)
+  if (listIHead >= 0 && hasOriginalPageCrop(text.slice(listIHead))) return text
   const missingPRow =
     countListMarkers(text, ['P']) < 1 &&
     (countListMarkers(text, ['Q', 'R', 'S']) >= 2 || standaloneListIIndex(text) >= 0)
@@ -1780,7 +1797,12 @@ export function restoreMissingListIFromSource(stem, options, source) {
   ) {
     return text
   }
-  return spliceListIIntoStem(text, bestBlock)
+  const spliced = spliceListIIntoStem(text, bestBlock)
+  // A List-I splice that eats the card's own List-II rows is worse than the gap.
+  const listIIRows = (s) => (String(s).match(/(?:^|\n)\s*\(?[1-5]\)?\s*[.)]\s*\S/g) || []).length
+  const hadII = /(?:^|\n)\s*(?:List|Column)\s*[-–]?\s*II\b/i.test(text)
+  if (hadII && (!/(?:List|Column)\s*[-–]?\s*II\b/i.test(spliced) || listIIRows(spliced) < listIIRows(text))) return text
+  return spliced
 }
 
 /**

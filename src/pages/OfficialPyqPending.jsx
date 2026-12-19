@@ -750,9 +750,18 @@ export default function OfficialPyqPending({ kind = 'official', embedded = false
     const step = () => {
       if (cancelled) return
       import('../utils/officialPyqLocalQuality.js')
-        .then(({ checkNextPendingPaper }) => {
+        .then(async ({ checkNextPendingPaper, persistOfficialPyqQualityRun }) => {
           if (cancelled) return 'done'
-          return checkNextPendingPaper()
+          let result = checkNextPendingPaper()
+          const { expandPendingOriginalOptionCrops } = await import('../utils/officialPyqCutOptionCrops.js')
+          const expandedId = await expandPendingOriginalOptionCrops()
+          if (expandedId) {
+            const { getOfficialPyqPendingPaper } = await import('../utils/officialPyqPendingStore.js')
+            const paper = getOfficialPyqPendingPaper(expandedId)
+            if (paper) persistOfficialPyqQualityRun(paper)
+            result = { ...(typeof result === 'object' && result ? result : {}), status: 'more', paperId: expandedId, changed: true }
+          }
+          return result
         })
         .then((result) => {
           if (cancelled || !result) return
@@ -868,6 +877,8 @@ export default function OfficialPyqPending({ kind = 'official', embedded = false
             questions: qs,
             exam,
             session,
+            uploadConfirmedExpected: preview?.uploadConfirmedExpected ?? selected?.uploadConfirmedExpected,
+            expectedQuestionCount: preview?.expectedQuestionCount ?? selected?.expectedQuestionCount,
           }),
         )
         if (

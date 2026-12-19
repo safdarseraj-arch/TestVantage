@@ -451,17 +451,31 @@ export function unlabeledFigureOptions(question) {
   if (!text.trim()) return null
   if (/\\item\s*\[\s*\(?\s*[A-Da-d1-4]\s*\)?\s*\]/.test(text)) return null
   if (/(?:^|\n)\s*\(\s*[A-Da-d]\s*\)\s+\S/.test(text)) return null
+  // Column drawings are the printed lists, not A–D figure options (2020 P1 Chem Q6).
+  if (/\bColumn\s*[-–]?\s*I\b/i.test(text) && /\bColumn\s*[-–]?\s*II\b/i.test(text)) return null
   const figRe = /!\[[^\]]*\]\((https?:\/\/[^)\s]+)\)|\\includegraphics(?:\[[^\]]*\])?\{([^}]+)\}/g
   const figs = [...text.matchAll(figRe)]
-  if (figs.length !== 4) return null
-  const first = figs[0].index ?? -1
+  // Four drawings are the options. A question drawing plus four option drawings
+  // (2020 P1 Physics Q5) or two question drawings plus four options (Q3) still
+  // leaves the last four as A–D.
+  if (figs.length < 4 || figs.length > 6) return null
+  const optionFigs = figs.length === 4 ? figs : figs.slice(-4)
+  const first = optionFigs[0].index ?? -1
   if (first < 12) return null
+  const last = optionFigs[3]
+  const after = text.slice((last.index ?? 0) + last[0].length)
+  const afterPlain = after
+    .replace(/\\(?:begin|end)\{(?:itemize|enumerate)\}/gi, ' ')
+    .replace(/\$[^$]*\$/g, ' ')
+    .replace(/[^A-Za-z]+/g, ' ')
+    .trim()
+  if (figs.length !== 4 && /[A-Za-z]{4,}/.test(afterPlain)) return null
   const stem = text
     .slice(0, first)
     .replace(/\\(?:begin|end)\{(?:itemize|enumerate)\}\s*$/i, '')
     .trim()
   if (stem.length < 20) return null
-  const options = figs.map((m) => `\\includegraphics{${m[1] || m[2]}}`)
+  const options = optionFigs.map((m) => `\\includegraphics{${m[1] || m[2]}}`)
   return { stem, options }
 }
 

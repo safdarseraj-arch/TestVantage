@@ -30,8 +30,8 @@ def check(name: str, ok: bool) -> None:
         raise SystemExit(1)
 
 
-check("place names", [figure_place(p) for p in ("text", "Question", "passage", "A", "(b)", "option C", "d.", "graph")]
-      == ["text", "text", "passage", "A", "B", "C", "D", ""])
+check("place names", [figure_place(p) for p in ("text", "Question", "passage", "solution", "A", "(b)", "option C", "d.", "graph")]
+      == ["text", "text", "passage", "solution", "A", "B", "C", "D", ""])
 
 check("0-1000 box becomes page fractions", figure_box_fraction([100, 200, 300, 600]) == (0.2, 0.1, 0.6, 0.3))
 check("swapped corners are sorted", figure_box_fraction([300, 600, 100, 200]) == (0.2, 0.1, 0.6, 0.3))

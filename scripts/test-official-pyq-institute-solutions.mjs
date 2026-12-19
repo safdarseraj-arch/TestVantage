@@ -1916,6 +1916,73 @@ ${'Working line for the booklet detector. '.repeat(12)}`
   assert.match(String(getOfficialPyqPendingPaper(paper.id).questions[0].text || ''), /c90fd0664ceeff73/)
 })
 
+await test('booklet realign ignores a stale per-subject table when facts use one pattern (2020 P1)', async () => {
+  clearOfficialPyqPendingPapers()
+  const pad = Array.from({ length: 16 }, (_, i) => `Sol. ${(i % 4) + 1}`).join('\n')
+  const stems = {
+    physics: [
+      'A football of radius R is kept on a horizontal floor and struck by a moving ball.',
+      'A light disc made of aluminium of radius R rolls on a rough horizontal track.',
+    ],
+    chemistry: [
+      'If the distribution of molecular speeds of a gas is as shown in the figure.',
+      'Which of the following liberates oxygen gas upon hydrolysis in water.',
+    ],
+  }
+  const block = (sub) =>
+    stems[sub]
+      .map((s, i) => `\\item[] Q. ${i + 1} ${s}\n(A) one\n(B) two\n(C) three\n(D) four\nSol. A\nWorking for ${sub} question ${i + 1} from the booklet.`)
+      .join('\n')
+  const ocr = `FIITJEE SOLUTIONS TO JEE ADVANCED 2020
+\\section*{PHYSICS}
+${block('physics')}
+\\section*{CHEMISTRY}
+${block('chemistry')}
+${pad}
+${'Working line for the booklet detector. '.repeat(12)}`
+  const row = (from, to) => ({ rows: [{ from, to, type: 'single_correct', options: 4 }], passages: '' })
+  const paper = addOfficialPyqPendingPaper({
+    exam: 'jee-advanced',
+    year: 2020,
+    status: 'pending_review',
+    preparedText: ocr,
+    expectedQuestionCount: 4,
+    questions: ['physics', 'chemistry'].flatMap((sub) =>
+      stems[sub].map((text, i) => ({
+        id: `${sub}-${i + 1}`,
+        text,
+        subject: sub,
+        printedNumber: i + 1,
+        questionType: 'single_correct',
+        options: ['one', 'two', 'three', 'four'],
+        correctIndex: 0,
+        answerSource: 'institute',
+        solution: `Working for ${sub} question ${i + 1} from the booklet.`,
+        solutionSource: 'institute',
+      })),
+    ),
+  })
+  // Same-pattern facts still carry the form's old per-subject rows (1–1 each).
+  updateOfficialPyqPendingPaper(paper.id, {
+    adminFacts: {
+      version: 1,
+      confirmedAt: Date.now(),
+      confirmedBy: 'admin',
+      totalQuestions: 4,
+      numbering: 'continuous',
+      subjectOrder: ['physics', 'chemistry'],
+      samePattern: true,
+      bySubject: { physics: row(1, 1), chemistry: row(1, 1) },
+      pattern: row(1, 2),
+    },
+  })
+  const { realignOfficialPyqCardsFromInstituteOcr } = await import('../src/utils/officialPyqInstituteSolutions.js')
+  const aligned = realignOfficialPyqCardsFromInstituteOcr(paper.id, { institute: 'FIITJEE', ocrText: ocr })
+  assert.equal(aligned.ok, true, aligned.error || 'realign ok')
+  const heads = getOfficialPyqPendingPaper(paper.id).questions.map((q) => String(q.text).slice(0, 12))
+  assert.deepEqual(heads, ['A football o', 'A light disc', 'If the distr', 'Which of the'])
+})
+
 await test('booklet realign keeps a passage page crop when facts recut the paragraph (2021 P2 Q15)', async () => {
   clearOfficialPyqPendingPapers()
   const pad = Array.from({ length: 16 }, (_, i) => `Sol. ${(i % 4) + 1}`).join('\n')
@@ -1979,6 +2046,190 @@ ${'Working line for the booklet detector. '.repeat(12)}`
   const saved = getOfficialPyqPendingPaper(paper.id)
   assert.match(String(saved.questions[0].passageText || ''), /bc36aeacc02aac5c/)
   assert.doesNotMatch(String(saved.questions[0].passageText || ''), /cdn\.mathpix\.com/)
+})
+
+await test('2020 P1 FIITJEE title heading, starred numbers, and printed keys rebuild Physics first', async () => {
+  assert.equal(normalizeInstituteAnswer('25.6 (25.60 to 25.60)'), '25.6')
+  assert.equal(normalizeInstituteAnswer('3.14 (0.50 to 0.50) or (3.13 to 3.15)'), '3.14 OR [3.13 to 3.15]')
+  const text = [
+    'Note: the time allocated in Physics, Chemistry & Mathematics are 20 minutes.',
+    '\\section*{FIITJEE \\\\ SOLUTIONS TO JEE (ADVANCED) - 2020 PART I: PHYSICS}',
+    'This section contains SIX questions.',
+    '\\item[] *1. A football of radius R is kept on a hole of radius r as shown in the figure below.',
+    '(A) one (B) two (C) three (D) four',
+    'Sol. B',
+    'Physics football working is long enough to keep as a solution.',
+    '\\item[] *6 An open-ended U-tube of uniform cross-sectional area contains water and kerosene oil.',
+    '(A) one (B) two (C) three (D) four',
+    'Sol. A',
+    'Physics tube working is long enough to keep as a solution.',
+    '\\item[11] Shown in the figure is a semicircular metallic strip that has thickness t and resistivity.',
+    '(A) one (B) two (C) three (D) four',
+    'Sol. C',
+    'Physics strip working is long enough to keep as a solution.',
+    '\\item[] *13. The value of x_R in cm is ____.',
+    'Sol. 25.6 (25.60 to 25.60)',
+    'Physics scale working is long enough to keep as a solution.',
+    '\\section*{PART II: CHEMISTRY}',
+    '\\item[] *1. If the distribution of molecular speeds of a gas is as per the figure shown below.',
+    '(A) one (B) two (C) three (D) four',
+    'Sol. B',
+    'Since the graph is symmetrical about the peak, the speeds coincide.',
+    '\\item[] *9. In the reaction scheme shown below, Q, R and S are the major products.',
+    '(A) one (B) two (C) three (D) four',
+    'Sol.',
+    'B, D',
+    'Chemistry scheme working is long enough to keep as a solution.',
+    '\\section*{PART III: MATHEMATICS}',
+    '\\item[] *1. Let C1 and C2 be two biased coins. The required probability is',
+    '(A) one (B) two (C) three (D) four',
+    'Sol. B',
+    'So required probability $=$$ $$\\left($$ $$\\frac{2}{3}\\right)^{2}=\\frac{4}{9}$$',
+  ].join('\n')
+  const read = readInstituteSolutions(text, { institute: 'FIITJEE' })
+  assert.deepEqual(read.subjects, ['physics', 'chemistry', 'mathematics'])
+  assert.ok(read.entries.get('physics:1'), 'Physics Q1')
+  assert.ok(read.entries.get('physics:6'), 'starred Physics Q6 without a dot')
+  assert.ok(read.entries.get('physics:11'), 'Physics Q11 from \\item[11]')
+  assert.equal(read.entries.get('physics:13').answer, '25.6')
+  assert.equal(read.entries.get('chemistry:9').answer, 'B, D')
+  const healed = healInstituteSolutionMath(read.entries.get('mathematics:1').solution)
+  assert.equal(mathDrawFailure(healed), '', healed)
+  resetAll()
+  const paper = addOfficialPyqPendingPaper({
+    exam: 'jee-advanced',
+    year: 2020,
+    paper: 'Paper 1',
+    status: 'pending_review',
+    expectedQuestionCount: 7,
+    uploadConfirmedExpected: 7,
+    preparedText: text,
+    questions: [{ id: 'seed', text: 'seed', printedNumber: 1 }],
+  })
+  const rebuilt = rebuildOfficialPyqFromInstituteSolutionsOcr(paper.id, { institute: 'FIITJEE', ocrText: text })
+  assert.equal(rebuilt.ok, true, rebuilt.error || 'rebuild ok')
+  const qs = rebuilt.paper?.questions || []
+  const bySlot = (n) => qs.find((q) => Number(q.pyqSlot) === n) || qs[n - 1]
+  assert.equal(String(bySlot(1)?.subject || '').toLowerCase(), 'physics')
+  assert.match(String(bySlot(1)?.text || ''), /football/i)
+  assert.equal(String(bySlot(5)?.subject || '').toLowerCase(), 'chemistry')
+  assert.match(String(bySlot(5)?.text || ''), /molecular speeds/i)
+  const chemMulti = qs.find((q) => /reaction scheme/i.test(String(q?.text || '')))
+  assert.deepEqual(chemMulti?.correctIndices, [1, 3])
+  assert.equal(chemMulti?.questionType, 'multiple_correct')
+  const physNum = qs.find((q) => /value of x_R/i.test(String(q?.text || '')))
+  assert.equal(Number(physNum?.correctNumerical), 25.6)
+  assert.equal(String(qs.find((q) => /biased coins/i.test(String(q?.text || '')))?.subject || '').toLowerCase(), 'mathematics')
+})
+
+await test('2020 P1 figure-choice drawings become options, and the question figure stays on the stem', async () => {
+  const { unlabeledFigureOptions } = await import('../src/utils/instituteSolutionsMatch.js')
+  const roller = [
+    'A small roller of diameter 20 cm has an axle (see figure below on the left). The position of the scale will look like',
+    '![](https://cdn.mathpix.com/cropped/stem-left.jpg)',
+    '![](https://cdn.mathpix.com/cropped/stem-right.jpg)',
+    '![](https://cdn.mathpix.com/cropped/opt-a.jpg)',
+    '![](https://cdn.mathpix.com/cropped/opt-b.jpg)',
+    '![](https://cdn.mathpix.com/cropped/opt-c.jpg)',
+    '![](https://cdn.mathpix.com/cropped/opt-d.jpg)',
+  ].join('\n')
+  const lifted = unlabeledFigureOptions(roller)
+  assert.ok(lifted, 'six drawings split')
+  assert.equal(lifted.options.length, 4)
+  assert.match(lifted.stem, /stem-left/)
+  assert.match(lifted.stem, /stem-right/)
+  assert.doesNotMatch(lifted.stem, /opt-a/)
+  assert.match(lifted.options[1], /opt-b/)
+  const wave = [
+    'Correct shape of the emergent wavefront will be (figures are schematic)',
+    '![](https://cdn.mathpix.com/cropped/glass.jpg)',
+    '![](https://cdn.mathpix.com/cropped/wave-a.jpg)',
+    '![](https://cdn.mathpix.com/cropped/wave-b.jpg)',
+    '![](https://cdn.mathpix.com/cropped/wave-c.jpg)',
+    '![](https://cdn.mathpix.com/cropped/wave-d.jpg)',
+  ].join('\n')
+  const shapes = unlabeledFigureOptions(wave)
+  assert.ok(shapes, 'five drawings split')
+  assert.match(shapes.stem, /glass/)
+  assert.equal(shapes.options.length, 4)
+  const column = [
+    'The isomers are listed in Column-I. Choose the relationship from Column-II.',
+    '![](https://cdn.mathpix.com/cropped/given.jpg)',
+    '![](https://cdn.mathpix.com/cropped/col-p.jpg)',
+    '![](https://cdn.mathpix.com/cropped/col-q.jpg)',
+    '![](https://cdn.mathpix.com/cropped/col-r.jpg)',
+    '![](https://cdn.mathpix.com/cropped/col-s.jpg)',
+  ].join('\n')
+  assert.equal(unlabeledFigureOptions(column), null, 'column drawings are not A-D options')
+  const { visibleLatexSourceHits } = await import('../src/utils/visibleLatexSource.js')
+  const smashed = healInstituteSolutionMath(
+    'So required probability $=$\\left(\\frac{2}{3}\\right)^{2}=\\frac{20}{81}$$\n$$\n$$',
+  )
+  assert.equal(mathDrawFailure(smashed), '', smashed)
+  assert.equal(visibleLatexSourceHits(smashed).length, 0, smashed)
+  const tube = healInstituteSolutionMath(
+    'Total no. of molecules in the tube $=$\\left(\\mathrm{n}_{1} \\mathrm{~S} \\ell\\right)$$\n$$F=-$\\beta v$\n\\includegraphics{https://cdn.mathpix.com/cropped/tube.jpg}$$',
+  )
+  assert.equal(mathDrawFailure(tube), '', tube)
+  assert.equal(visibleLatexSourceHits(tube).length, 0, tube)
+})
+
+await test('2020 P1 Q12 closed display is not joined onto the next $$= line', async () => {
+  const q12 =
+    'No. of molecules going across the tube per second $$=\\left(\\mathrm{svn}_{1}\\right) $$\n$$=\\left(\\mathrm{sn}_{1}\\right)\\left(\\frac{\\mathrm{S} \\Delta \\mathrm{n}}{\\beta \\ell}\\right)$$'
+  assert.equal(mathDrawFailure(q12), '', q12)
+  const cleaned = cleanInstituteSolutionBody(q12)
+  assert.equal(mathDrawFailure(cleaned), '', cleaned)
+  assert.match(cleaned, /\$\$=\\left\(\\mathrm\{svn\}_\{1\}\\right\)\s*\$\$/)
+  assert.doesNotMatch(cleaned, /\$=\$/)
+  const q9 = healInstituteSolutionMath('Moles of Sn $$\n$$=\\frac{\\mathrm{x}}{119}$$')
+  assert.doesNotMatch(q9, /\$\$\s*\n\s*\$\$=/)
+})
+
+await test('numerical range key fills the number fields and drops a leftover letter index', async () => {
+  const { repairOfficialPyqUntilQuality } = await import('../src/utils/officialPyqLocalQuality.js')
+  const paper = {
+    id: 'opyq-range-key',
+    status: 'pending_review',
+    preparedText: 'Q. 16 Consider one mole of helium.\nSol. expansion work is 1.78',
+    questions: [
+      {
+        printedNumber: 16,
+        questionNumber: 16,
+        questionType: 'numerical',
+        text: 'Consider one mole of helium gas enclosed in a container at initial pressure P1.',
+        options: [],
+        solution: 'Expansion work $$W = RT \\ln 4$$ and the accepted band is the printed range.',
+        solutionSource: 'institute',
+        typeSource: 'institute_ocr',
+        answerSource: 'from_paper',
+        answerInstitute: '[1.77 to 1.79]',
+        correctIndex: 0,
+      },
+      {
+        printedNumber: 14,
+        questionNumber: 14,
+        questionType: 'numerical',
+        text: 'When water is filled carefully in a glass one can fill it above the rim.',
+        options: [],
+        solution: '.75 (3.65 to 3.85)\nSurface tension holds the extra height.',
+        solutionSource: 'institute',
+        typeSource: 'institute_ocr',
+        answerSource: 'institute',
+        answerInstitute: '[3.65 to 3.85]',
+        correctNumerical: 3.75,
+        numericalTolerance: 0.1,
+      },
+    ],
+  }
+  const repaired = repairOfficialPyqUntilQuality(paper)
+  const q16 = repaired.paper.questions.find((q) => Number(q.printedNumber) === 16)
+  const q14 = repaired.paper.questions.find((q) => Number(q.printedNumber) === 14)
+  assert.equal(q16.correctIndex, undefined)
+  assert.equal(Number(q16.correctNumerical), 1.78)
+  assert.ok(Number(q16.numericalTolerance) > 0)
+  assert.doesNotMatch(String(q14.solution), /^\.75/)
+  assert.match(String(q14.solution), /Surface tension/)
 })
 
 await test('FIITJEE \\item[19.] 182 with no Sol. line is the integer answer (2021 P2 Math Q19)', () => {

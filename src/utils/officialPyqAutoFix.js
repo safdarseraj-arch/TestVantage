@@ -70,7 +70,9 @@ const MCQ_TYPES = /single_correct|multiple_correct|matrix_match/
 
 /** @param {any} card */
 export function officialPyqAutoFixSignature(card) {
-  const raw = JSON.stringify([card?.text ?? '', card?.passageText ?? '', card?.options ?? []])
+  // No solution: same signature as before solutions counted, so earlier "tried" marks still hold.
+  const solution = String(card?.solution ?? '')
+  const raw = JSON.stringify([card?.text ?? '', card?.passageText ?? '', card?.options ?? [], ...(solution ? [solution] : [])])
   let h = 0
   for (let i = 0; i < raw.length; i += 1) h = (Math.imul(h, 31) + raw.charCodeAt(i)) | 0
   return `${raw.length}:${(h >>> 0).toString(36)}`
@@ -297,6 +299,15 @@ export async function autoFixFlaggedOfficialPyqCards(paperId, opts = {}) {
   if (!paper) return { ok: false, error: 'Paper not found.' }
   if (String(paper.status) !== 'pending_review') {
     return { ok: false, error: 'Auto-fix runs only on a pending paper. Published questions stay locked.' }
+  }
+  try {
+    const { expandCutOriginalOptionCrops } = await import('./officialPyqCutOptionCrops.js')
+    if (await expandCutOriginalOptionCrops(paperId)) {
+      persistOfficialPyqQualityRun(getOfficialPyqPendingPaper(paperId) || paper)
+      paper = getOfficialPyqPendingPaper(paperId) || paper
+    }
+  } catch {
+    /* cut-crop expand is local and best-effort */
   }
   /** @type {{ from: number, to: number, expected: number } | null} */
   let rebuilt = null

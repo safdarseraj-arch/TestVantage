@@ -234,7 +234,7 @@ export function officialPyqCardScreenProblems(paper, index, drawn) {
     )
   }
   const options = Array.isArray(drawn?.options) ? drawn.options.map((o) => String(o ?? '')) : []
-  const parts = [drawn?.passage, drawn?.text, ...options]
+  const parts = [drawn?.passage, drawn?.text, drawn?.solution, ...options]
   for (const hit of officialPyqDrawnRawCode(parts.map((p) => String(p ?? '')).join('\n'))) out.push(hit)
   out.push(...officialPyqDrawnCutOff(null, { text: String(drawn?.text ?? ''), options }))
   const card = paper?.questions?.[index]
@@ -318,15 +318,18 @@ export async function compareOfficialPyqCardRemote(paperId, index, stored, { sig
     occurrence: place.occurrence,
     same_number_count: place.sameNumberCount,
     options: Array.isArray(q?.options) ? q.options.map((o) => String(o ?? '')) : [],
+    card_solution: String(q?.solution ?? ''),
     answer_key: formatOfficialPyqAnswerKey(q) || null,
     has_figure: cardHasFigure(q),
   }
   body.drawn_text = officialPyqDrawnText(body.card_text)
   body.drawn_passage = officialPyqDrawnText(body.passage_text)
+  body.drawn_solution = officialPyqDrawnText(body.card_solution)
   body.drawn_options = body.options.map((o) => officialPyqDrawnText(o))
   const problems = officialPyqCardScreenProblems(getOfficialPyqPendingPaper(paperId), index, {
     text: body.drawn_text,
     passage: body.drawn_passage,
+    solution: body.drawn_solution,
     options: body.drawn_options,
   })
   body.screen_problems = problems

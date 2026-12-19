@@ -223,7 +223,10 @@ export function matchListFiguresStolenOntoListII(text) {
   const sBody = String(sCell?.[1] ?? '')
   const sHasFig = figRe.test(sBody)
   figRe.lastIndex = 0
+  // A missing (S) cell is not a thin (S) row. Empty body used to look thin and
+  // rebuild a card that had already been cropped from the page (2020 P1 Q24).
   const sLooksThin =
+    Boolean(sCell) &&
     !sHasFig &&
     (/\(\s*single enantiomer\s*\)|single enantiomer/i.test(sBody) ||
       (/\\xrightarrow/i.test(sBody) && sBody.replace(/\$[^$]*\$/g, '').trim().length < 80) ||

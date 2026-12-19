@@ -47,6 +47,22 @@ function contentSubjectGuess(text) {
   return ''
 }
 
+/** Subject read from a printed heading ("PART II: CHEMISTRY"), not guessed from words. */
+const HEADING_SUBJECT_SOURCES = new Set(['institute_ocr', 'paper', 'paper_header', 'printed_reset', 'section_cycle'])
+
+/** The heading the card's subject was read from; survives the facts stamp while the subject agrees. */
+function subjectHeadingOf(q) {
+  const src = String(q?.subjectSource || '')
+  if (HEADING_SUBJECT_SOURCES.has(src)) return src
+  return HEADING_SUBJECT_SOURCES.has(String(q?.subjectHeading || '')) ? String(q.subjectHeading) : ''
+}
+
+/** True when a printed heading puts this card in `subject`; a keyword guess must not move it. */
+function subjectFromHeading(q, subject) {
+  const want = String(subject || '').trim().toLowerCase()
+  return Boolean(want && subjectHeadingOf(q) && String(q?.subject || '').trim().toLowerCase() === want)
+}
+
 export const ADMIN_FACTS_VERSION = 1
 
 export const FACT_SUBJECTS = [
@@ -646,6 +662,7 @@ export function alignQuestionsToAdminFactSlots(questions, admin, ocr) {
     if (src === 'paper' || src === 'paper_header' || src === 'printed_reset' || src === 'section_cycle') {
       if (tagged && tagged !== 'unknown') return tagged
     }
+    if (subjectHeadingOf(q) && tagged && tagged !== 'unknown') return tagged
     if (src === 'admin_facts') {
       // Only override a facts stamp when the stem *clearly* belongs elsewhere.
       // Weak "ideal gas" / "mol" chemistry hits must not move Physics thermo cards
@@ -882,6 +899,7 @@ function swapStrongContentIntoSubjectBlocks(ordered, slots, locked) {
     if (!want) continue
     const slotSub = String(slots[i]?.subject || '').toLowerCase()
     if (!slotSub || slotSub === want) continue
+    if (subjectFromHeading(q, slotSub)) continue
     const block = blockOf(want)
     if (!block.length) continue
     // Prefer swapping with a placeholder, then a card whose stem looks like this wrong slot.
@@ -891,6 +909,7 @@ function swapStrongContentIntoSubjectBlocks(ordered, slots, locked) {
       if (j === i || locked[j]) continue
       const other = ordered[j]
       if (!other) continue
+      if (subjectFromHeading(other, want)) continue
       if (isOfficialPyqPlaceholder(other) || !String(other.text ?? other.stem ?? '').trim()) {
         best = j
         bestScore = 1000
@@ -951,8 +970,11 @@ export function enforceAdminFactsOnQuestions(questions, admin, ocr) {
   return list.map((q, i) => {
     if (!q || typeof q !== 'object' || q.placeholder === true) return q
     const slot = slots[i]
+    const heading = subjectFromHeading(q, slot.subject) ? subjectHeadingOf(q) : ''
+    const { subjectHeading: _h, ...plain } = q
     let next = {
-      ...withFactType(q, slot.type),
+      ...withFactType(plain, slot.type),
+      ...(heading ? { subjectHeading: heading } : {}),
       subject: slot.subject,
       subjectSource: 'admin_facts',
       typeSource: 'admin_facts',

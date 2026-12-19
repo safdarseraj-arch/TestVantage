@@ -254,6 +254,20 @@ function optionLabelMissing(q) {
   return `Option label ${missing.join(', ')} is not in the lists`
 }
 
+function answerKeySaved(q) {
+  if (q?.bonusMarksToAll === true || q?.zeroMarksToAll === true) return true
+  if (Array.isArray(q?.correctIndices) && q.correctIndices.length) return true
+  if (q?.correctIndex != null && q.correctIndex !== '') return true
+  if (q?.correctInteger != null && q.correctInteger !== '') return true
+  if (q?.correctNumerical != null && q.correctNumerical !== '') return true
+  if (Array.isArray(q?.numericalAlternatives) && q.numericalAlternatives.length) return true
+  const grid = q?.matrixAnswerKey
+  if (grid && typeof grid === 'object' && Object.values(grid).some((row) => (Array.isArray(row) ? row.length : row != null && row !== ''))) {
+    return true
+  }
+  return false
+}
+
 function answerNotInOptions(q) {
   const opts = filled(q?.options)
   if (!opts.length) return ''
@@ -403,6 +417,36 @@ export function reviewOfficialPyqCards(questions, ocr = '', facts = null, checkO
     if (['numerical', 'integer', 'passage_integer'].includes(type) && filled(q?.options).length) {
       reasons.push('An integer or numerical question should have no options')
     }
+    const numericalSaved =
+      (q?.correctNumerical != null && q.correctNumerical !== '') ||
+      (q?.correctInteger != null && q.correctInteger !== '') ||
+      (/numerical|integer/.test(type) && /\d/.test(String(q?.answerInstitute ?? '')))
+    const letterAnswer =
+      !numericalSaved &&
+      ((Array.isArray(q?.correctIndices) && q.correctIndices.length > 0) ||
+        (q?.correctIndex != null && q?.correctIndex !== ''))
+    if (letterAnswer && opts.length < 2) {
+      reasons.push('This answer is a letter, and the options are missing')
+    }
+    if (
+      /numerical|integer/.test(type) &&
+      numericalSaved &&
+      (() => {
+        const head = String(solution ?? '')
+          .split('\n')
+          .map((line) => line.trim())
+          .find(Boolean)
+        return Boolean(head) && /\d/.test(head) && /^[\d.[\]() ,\-–toOR]+$/i.test(head)
+      })()
+    ) {
+      reasons.push('The solution still starts with the printed answer, not the working')
+    }
+    if (q?.optionCropCut === true) {
+      reasons.push('An option picture is cut off')
+    }
+    if (q?.figureCropCut === true) {
+      reasons.push('A picture on this card is cut off')
+    }
     if (/(?:^|\n)\s*\}\s*(?:\n|$)/.test(text)) {
       reasons.push('A leftover brace from the page is still in the question')
     }
@@ -457,16 +501,30 @@ export function reviewOfficialPyqCards(questions, ocr = '', facts = null, checkO
       )
     }
     // Key-only Ans. lines often keep OCR bleed like "as shown in the figure" with no drawing.
+    const stemFigureCoversSolution =
+      cardHasFigure(q) &&
+      /\b(?:the |this )?(?:graph|figure|diagram)\b/i.test(solution) &&
+      !/\b(?:shown below|see (?:the )?(?:fig|figure)|as shown)\b/i.test(solution)
     if (
       solutionMentionsFigure(solution) &&
       !solutionHasFigure(solution) &&
       !solutionIsOnlyPrintedKeyLine(solution) &&
+      !stemFigureCoversSolution &&
       !(passageHasFigure(passage) && /\b(?:graph|figure|diagram)\b/i.test(solution))
     ) {
       reasons.push('The solution needs a figure — crop from the page and place on Solution')
     }
     const answer = answerNotInOptions(q)
     if (answer) reasons.push(answer)
+    if (type === 'single_correct' && Array.isArray(q?.correctIndices) && q.correctIndices.length > 1) {
+      reasons.push('This question has more than one correct option, and the card is marked single correct')
+    }
+    if (
+      !answerKeySaved(q) &&
+      (q?.answerSource === 'institute' || q?.solutionSource === 'institute' || q?.typeSource === 'institute_ocr')
+    ) {
+      reasons.push('No answer is saved')
+    }
     if (adminSlots) reasons.push(...adminFactReasons(q, slot))
     if (reasons.length) fails.push({ n, reason: reasons[0] })
   })

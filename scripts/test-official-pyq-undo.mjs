@@ -384,7 +384,7 @@ test('Compare pictures cut from the original replace broken SMILES / pictures; F
   }
   const saved = saveOfficialPyqCompareResult(paper.id, 2, result)
   const compare = saved.questions[2].originalCompare
-  assert.deepEqual(compare.suggestedFigures, { text: [SCHEME], passage: [], options: OPTS.map((u) => [u]) })
+  assert.deepEqual(compare.suggestedFigures, { text: [SCHEME], passage: [], solution: [], options: OPTS.map((u) => [u]) })
   assert.equal(officialPyqCompareHasSuggestion(compare), true, 'Fix it now is offered')
   assert.equal(
     officialPyqCompareHasSuggestion({ ...compare, suggestedText: '[figure]', suggestedFigures: undefined }),
@@ -416,14 +416,129 @@ test('Compare pictures cut from the original replace broken SMILES / pictures; F
   assert.match(now.text, /cdn\.mathpix/)
 })
 
-test('Compare pictures: only crop addresses are kept, and [figure] marks decide where they go', () => {
+test('Compare pictures: only crop addresses are kept, and [figure] marks decide where they go', async () => {
   const A = '/api/official-pyq/original/crops/opyq-1-p3-1111111111111111.png?page=3&x0=0.1000&y0=0.2000&x1=0.4000&y1=0.3000'
   const B = '/api/official-pyq/original/crops/opyq-1-p3-2222222222222222.png?page=3&x0=0.5000&y0=0.2000&x1=0.8000&y1=0.3000'
   assert.deepEqual(
     officialPyqSuggestedFigures({ text: ['https://example.com/x.png', '/api/official-pyq/original/crops/opyq-1-p', A], options: [[], [B], []] }),
-    { text: [A], passage: [], options: [[], [B]] },
+    { text: [A], passage: [], solution: [], options: [[], [B]] },
   )
-  assert.deepEqual(officialPyqSuggestedFigures(undefined), { text: [], passage: [], options: [] })
+  assert.deepEqual(officialPyqSuggestedFigures(undefined), { text: [], passage: [], solution: [], options: [] })
+  const { cropEdgeLooksCut, cropGrowLimit, parseOriginalCropBox } = await import('../src/utils/officialPyqCutOptionCrops.js')
+  const cutBox = parseOriginalCropBox(
+    '/api/official-pyq/original/crops/opyq-1-p20-aaaaaaaaaaaaaaaa.png?page=20&x0=0.2659&y0=0.3773&x1=0.4807&y1=0.4754',
+  )
+  assert.equal(cutBox?.page, 20)
+  const pixels = new Uint8ClampedArray(20 * 10 * 4).fill(255)
+  for (let x = 0; x < 20; x += 1) {
+    const i = ((10 - 1) * 20 + x) * 4
+    pixels[i] = 10
+    pixels[i + 1] = 10
+    pixels[i + 2] = 10
+  }
+  assert.equal(cropEdgeLooksCut(pixels, 20, 10, 'bottom'), true)
+  assert.equal(cropEdgeLooksCut(pixels, 20, 10, 'top'), false)
+  assert.equal(cropEdgeLooksCut(pixels, 20, 10, 'left'), false)
+  assert.ok(
+    cropGrowLimit(cutBox, [{ page: 20, x0: 0.27, y0: 0.4909, x1: 0.47, y1: 0.57 }], 'down') < 0.4909,
+  )
+  {
+    const { growBoxOnPage, splitStacked, cropsToSmilesPlace } = await import('../src/utils/officialPyqCutOptionCrops.js')
+    const W = 400
+    const H = 400
+    const data = new Uint8ClampedArray(W * H * 4).fill(255)
+    const ink = (x0, y0, x1, y1) => {
+      for (let y = y0; y < y1; y += 1) for (let x = x0; x < x1; x += 1) data.fill(0, (y * W + x) * 4, (y * W + x) * 4 + 3)
+    }
+    ink(100, 100, 102, 150) // drawing row 1: a bond running past the crop bottom (y 140)
+    ink(100, 150, 140, 152)
+    ink(100, 170, 140, 172) // drawing row 2, after a white gap
+    for (let x = 60; x < 340; x += 4) ink(x, 200, x + 2, 210) // a printed text line
+    const page = { width: W, height: H, data }
+    const grown = growBoxOnPage(page, { page: 1, x0: 0.2, y0: 0.24, x1: 0.4, y1: 0.35 }, [])
+    assert.ok(grown.box.y1 > 0.43 && grown.box.y1 < 0.5, `figure crop grows to the second drawing row, not into the text line (${grown.box.y1})`)
+    assert.equal(grown.cut, false)
+    const upper = { page: 1, x0: 0.2, y0: 0.24, x1: 0.4, y1: 0.40 }
+    const lower = { page: 1, x0: 0.2, y0: 0.36, x1: 0.4, y1: 0.48 }
+    const split = splitStacked(page, upper, lower)
+    assert.ok(split && split.upper.y1 > 0.385 && split.lower.y0 < 0.42, 'stacked option crops split in the middle of the white gap, not at its first white row')
+    const crop = '\\includegraphics{/api/official-pyq/original/crops/x-p16-a.png?page=16&x0=0.1&y0=0.1&x1=0.5&y1=0.5}'
+    assert.equal(
+      cropsToSmilesPlace(`Shown below:\n<smiles>CC</smiles>\nWhich one?\n${crop}`),
+      `Shown below:\n${crop}\n<smiles>CC</smiles>\nWhich one?`,
+      'a page crop added after the question line moves to where the SMILES were',
+    )
+    const stemCrop = '\\includegraphics{/api/official-pyq/original/crops/t-p18-a.png?page=18&x0=0.27&y0=0.10&x1=0.36&y1=0.17}'
+    const colCrop = '\\includegraphics{/api/official-pyq/original/crops/t-p18-b.png?page=18&x0=0.33&y0=0.25&x1=0.53&y1=0.50}'
+    const q24 = [
+      'The Fischer projection of D-erythrose is shown below:',
+      '<smiles>O=C[C@H](O)[C@H](O)CO</smiles>',
+      '',
+      'D-Erythrose',
+      'Choose the correct relationship from Column-II.',
+      'Column-I',
+      '<smiles>O=C[C@H](O)[C@H](O)CO</smiles>',
+      '<smiles>O=CC(O)C(O)CO</smiles>',
+      '',
+      'Column-II',
+      '1. Diastereomer',
+      '<smiles>O=CC(O)C(O)CO</smiles>',
+      stemCrop,
+      colCrop,
+    ].join('\n')
+    const placed = cropsToSmilesPlace(q24)
+    assert.ok(placed.indexOf(stemCrop) < placed.indexOf('D-Erythrose'), 'the D-erythrose drawing stays under "shown below"')
+    assert.ok(placed.indexOf(colCrop) > placed.indexOf('\nColumn-I\n') && placed.indexOf(colCrop) < placed.indexOf('\nColumn-II\n'), 'the Column-I drawings stay under Column-I (2020 P1 Q24)')
+    const { keepOriginalPageFigures } = await import('../src/utils/mathpixMedia.js')
+    const healed = keepOriginalPageFigures(q24.split(`\n${stemCrop}`)[0], `Shown below:\n${stemCrop}\nColumn-I\n${colCrop}`)
+    assert.doesNotMatch(healed, /<smiles>/)
+    const { officialPyqCardDamageReason } = await import('../src/utils/officialPyqLocalQuality.js')
+    const opts = ['P → 2, Q → 3', 'P → 3, Q → 1', 'P → 2, Q → 1', 'P → 1, Q → 3']
+    const lead = 'The Fischer projection of D-erythrose is shown below:'
+    const tail = 'D-Erythrose\nChoose the correct relationship.\nColumn-I'
+    const listII = 'Column-II\n1. Diastereomer\n2. Identical\n3. Enantiomer'
+    const damage = (text) =>
+      officialPyqCardDamageReason({ id: 'q24-test', questions: [{ text, options: opts, questionType: 'single_correct', correctIndex: 2 }] }, 0)
+    assert.match(damage(`${lead}\n${stemCrop}\n${colCrop}\n${tail}\n\n${listII}`), /Column-I has nothing under it/, 'Column-I drawings above the stem are flagged')
+    assert.doesNotMatch(damage(`${lead}\n${stemCrop}\n${tail}\n${colCrop}\n\n${listII}`), /Column-I has nothing under it/)
+    const booklet = [
+      '*5. Match the compounds in List-I with the reagents in List-II.',
+      'List-I',
+      '(I) <smiles>CCC(C)C(C)(C)O</smiles>',
+      '(II) <smiles>CCC(O)(CC)C</smiles>',
+      'List-II',
+      '(P) <smiles>C#CC(C#C)=C(C)C(O)C(=O)O</smiles>',
+      '(Q) <smiles>CCC(C)(C)C(C)(C)O</smiles>',
+      '(A) I-P (B) I-Q (C) II-P (D) II-Q',
+      'Sol. A',
+      `*6. ${lead}`,
+      '<smiles>O=C[C@H](O)[C@H](O)CO</smiles>',
+      'D-Erythrose',
+      'D-Erythrose and its isomers are listed as P, Q, R and S in Column-I. Choose the correct relationship from Column-II.',
+      'Column-I',
+      '<smiles>O=C[C@H](O)[C@H](O)CO</smiles>',
+      '<smiles>O=CC(O)C(O)CO</smiles>',
+      listII,
+      '(A) P → 2, Q → 3 (B) P → 3, Q → 1 (C) P → 2, Q → 1 (D) P → 1, Q → 3',
+      'Sol. C',
+    ].join('\n')
+    const q24Stem = `${lead}\n${stemCrop}\nD-Erythrose\nD-Erythrose and its isomers are listed as P, Q, R and S in Column-I. Choose the correct relationship from Column-II.\nColumn-I`
+    const { officialPyqCardAsShown } = await import('../src/utils/officialPyqCardAsShown.js')
+    const shownQ24 = officialPyqCardAsShown({ text: `${q24Stem}\n${colCrop}\n\n${listII}`, options: opts, questionType: 'single_correct', printedNumber: 6 }, booklet)
+    assert.ok(shownQ24.text.includes(colCrop), 'the student view keeps the Column-I page crop (2020 P1 Q24)')
+    assert.doesNotMatch(shownQ24.text, /\(I\)|C#C/, 'no List-I / List-II rows from the previous question')
+    const { restoreMissingListIFromSource } = await import('../src/utils/extendTruncatedStem.js')
+    const noCrop = `${q24Stem}\n\n${listII}`
+    assert.doesNotMatch(restoreMissingListIFromSource(noCrop, opts, booklet), /\(I\)|C#C/, 'the OCR search stops at the starred question number')
+    assert.match(restoreMissingListIFromSource(noCrop, opts, booklet), /Column-II\n1\. Diastereomer/, 'the card keeps its own Column-II rows')
+    assert.ok(healed.indexOf(colCrop) > healed.indexOf('\nColumn-I\n') && healed.indexOf(colCrop) < healed.indexOf('\nColumn-II\n'), 'a booklet heal keeps the Column-I drawings under Column-I')
+  }
+  const solCrop = officialPyqDraftFromSuggestion(
+    { text: 'Compounds I to V', options: ['a', 'b', 'c', 'd'], solution: '<smiles>c1ccccc1</smiles>\nThe order follows.' },
+    { suggestedFigures: { solution: [A] } },
+  )
+  assert.match(solCrop.solution, /original\/crops/)
+  assert.doesNotMatch(solCrop.solution, /<smiles>/)
 
   const card = { text: 'See <smiles>CC</smiles> here and ![](https://cdn.mathpix.com/cropped/y-1.jpg) too.', options: ['<smiles>C</smiles>', 'water', '$3$', '$4$'] }
   const noWords = officialPyqDraftFromSuggestion(card, { suggestedFigures: { text: [A, B], options: [[A, B]] } })

@@ -1337,10 +1337,12 @@ class OfficialPyqCompareQuestionRequest(BaseModel):
     occurrence: int = Field(0, ge=0)
     same_number_count: int = Field(1, ge=1)
     options: list[str] = Field(default_factory=list)
+    card_solution: str = ""
     answer_key: str | None = None
     has_figure: bool = False
     drawn_text: str = ""
     drawn_passage: str = ""
+    drawn_solution: str = ""
     drawn_options: list[str] = Field(default_factory=list)
     screen_problems: list[str] = Field(default_factory=list)
 

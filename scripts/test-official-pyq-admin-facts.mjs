@@ -939,6 +939,37 @@ test('Pass 1b keeps Physics Q.17 thermo on its printed slot when earlier OCR gap
   assert.equal(Boolean(aligned[31]?.placeholder) || !String(aligned[31]?.text ?? '').trim(), true, 'Physics Q14 OCR gap stays empty at Q32')
 })
 
+test('a booklet heading keeps Chemistry "radioactive decay" in Chemistry after facts (2020 P1 Q18/Q35 swap)', () => {
+  const cards = []
+  for (let i = 1; i <= 2; i += 1) {
+    cards.push({ text: `A circular disc of radius R carries charge, part ${i}.`, subject: 'physics', subjectSource: 'institute_ocr', printedNumber: i, questionType: 'numerical' })
+  }
+  cards.push({ text: 'Consider a 70% efficient hydrogen-oxygen fuel cell.', subject: 'chemistry', subjectSource: 'institute_ocr', printedNumber: 1, questionType: 'numerical' })
+  cards.push({
+    text: '${ }_{92}^{238} \\mathrm{U}$ is known to undergo radioactive decay to form Pb by emitting alpha and beta particles.',
+    subject: 'chemistry',
+    subjectSource: 'institute_ocr',
+    printedNumber: 2,
+    questionType: 'numerical',
+  })
+  const admin = {
+    version: 1,
+    totalQuestions: 4,
+    subjectOrder: ['physics', 'chemistry'],
+    numbering: 'continuous',
+    samePattern: true,
+    pattern: { rows: [{ from: 1, to: 2, type: 'numerical', options: 0 }], passages: '' },
+    confirmedAt: Date.now(),
+    confirmedBy: 'admin',
+  }
+  const once = alignQuestionsToAdminFactSlots(cards, admin, '')
+  assert.match(String(once[1].text), /circular disc/, 'Physics slot keeps the Physics booklet card')
+  assert.match(String(once[3].text), /radioactive decay/, 'Chemistry slot keeps the Chemistry booklet card')
+  assert.equal(once[3].subject, 'chemistry')
+  const twice = alignQuestionsToAdminFactSlots(once, admin, '')
+  assert.match(String(twice[3].text), /radioactive decay/, 'a later run after the facts stamp still keeps it')
+})
+
 test('align keeps match cards inside their subject block (no chem→math steal)', () => {
   const mathMatch = {
     text: 'List-I has intervals. List-II has values. Match List-I with List-II.',

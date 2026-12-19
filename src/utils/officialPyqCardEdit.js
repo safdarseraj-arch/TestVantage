@@ -36,6 +36,7 @@ import {
   parseNumericAnswerChoices,
 } from './answerAlternatives.js'
 import { detectAnswerFromPaper } from './answerProvenance.js'
+import { normalizeInstituteAnswer } from './instituteSolutionsParse.js'
 import { dropOptionFigureRepeatingStem } from './optionRepeatsStemFigure.js'
 
 export const OFFICIAL_PYQ_CARD_CHANGED_EVENT = 'testvantage:official-pyq-card-changed'
@@ -309,17 +310,22 @@ function cropUrls(urls) {
 /**
  * Pictures Compare cut out of the original page, by place. Only crop addresses are kept.
  * @param {any} raw
- * @returns {{ text: string[], passage: string[], options: string[][] }}
+ * @returns {{ text: string[], passage: string[], solution: string[], options: string[][] }}
  */
 export function officialPyqSuggestedFigures(raw) {
   const options = (Array.isArray(raw?.options) ? raw.options : []).map(cropUrls)
   while (options.length && !options[options.length - 1].length) options.pop()
-  return { text: cropUrls(raw?.text), passage: cropUrls(raw?.passage), options }
+  return { text: cropUrls(raw?.text), passage: cropUrls(raw?.passage), solution: cropUrls(raw?.solution), options }
 }
 
-/** @param {{ text: string[], passage: string[], options: string[][] }} figures */
+/** @param {{ text: string[], passage: string[], solution?: string[], options: string[][] }} figures */
 function figureCount(figures) {
-  return figures.text.length + figures.passage.length + figures.options.reduce((n, o) => n + o.length, 0)
+  return (
+    figures.text.length +
+    figures.passage.length +
+    (Array.isArray(figures.solution) ? figures.solution.length : 0) +
+    figures.options.reduce((n, o) => n + o.length, 0)
+  )
 }
 
 /**
@@ -522,6 +528,14 @@ export function officialPyqDraftFromSuggestion(card, compare) {
     return withoutFigurePlaceholders(suggested) ? keepCardFigures(before, suggested) : before
   }
   let nextText = fix(base.text, text, figures.text)
+  let nextSolution = base.solution
+  if (figures.solution.length) {
+    nextSolution = fix(base.solution, '', figures.solution)
+    if (/<smiles>/i.test(nextSolution) && /\\includegraphics\{[^}]*original\/crops/i.test(nextSolution)) {
+      const stripped = withoutLeftoverSmiles(nextSolution)
+      if (stripped && !/<smiles>/i.test(stripped)) nextSolution = stripped
+    }
+  }
   // Strip leftover SMILES only when every code was replaced by a crop (never leave empty (1)(2)(3)(4) holes).
   if (/<smiles>/i.test(nextText) && /\\includegraphics\{[^}]*original\/crops/i.test(nextText)) {
     const stripped = withoutLeftoverSmiles(nextText)
@@ -537,6 +551,7 @@ export function officialPyqDraftFromSuggestion(card, compare) {
     ...base,
     text: nextText,
     passageText: fix(base.passageText, passage, figures.passage),
+    solution: nextSolution,
     options,
     ...(printed ? { answerKey: formatOfficialPyqAnswerKey(printed), answerFromPage: true } : {}),
   })
@@ -662,7 +677,9 @@ export function formatOfficialPyqAnswerKey(q) {
  * @returns {{ ok: true, patch: Record<string, unknown> } | { ok: false, error: string }}
  */
 export function parseOfficialPyqAnswerKey(raw, card) {
-  const text = String(raw ?? '').trim()
+  let text = String(raw ?? '').trim()
+  const instituteKey = normalizeInstituteAnswer(text)
+  if (instituteKey) text = instituteKey
   const cleared = {
     correctIndex: undefined,
     correctIndices: undefined,

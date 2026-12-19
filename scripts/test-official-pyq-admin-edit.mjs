@@ -166,6 +166,7 @@ assert.equal(blocked.ok, false)
 // Answer key parsing.
 assert.deepEqual(parseOfficialPyqAnswerKey('A, C', {}).patch.correctIndices, [0, 2])
 assert.equal(parseOfficialPyqAnswerKey('2.5', {}).patch.correctNumerical, 2.5)
+assert.equal(parseOfficialPyqAnswerKey('1.77 (1.77 to 1.79)', { questionType: 'numerical' }).patch.correctNumerical, 1.78)
 assert.equal(parseOfficialPyqAnswerKey('zz', {}).ok, false)
 
 // Pure helper: untouched when nothing was edited.

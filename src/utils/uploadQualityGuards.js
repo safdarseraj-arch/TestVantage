@@ -60,7 +60,9 @@ function healSolutionMathSource(text) {
   if (!raw.trim()) return raw
   if (!mathDrawFailure(raw) && visibleLatexSourceHits(raw).length === 0) return raw
   try {
-    return healInstituteSolutionMath(wrapBareLatexRuns(healInstituteSolutionMath(raw)))
+    const healed = healInstituteSolutionMath(wrapBareLatexRuns(healInstituteSolutionMath(raw)))
+    if (mathDrawFailure(healed) && !mathDrawFailure(raw)) return raw
+    return healed
   } catch {
     try {
       return wrapBareLatexRuns(raw)

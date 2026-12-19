@@ -78,9 +78,18 @@ const MATHPIX_FIGURE_MARK_RE =
  * @param {unknown} prevText
  */
 export function keepOriginalPageFigures(nextText, prevText) {
-  const next = String(nextText ?? '')
-  const prevMarks = String(prevText ?? '').match(ORIGINAL_PAGE_CROP_MARK_RE) || []
-  if (!prevMarks.length) return next
+  const prev = String(prevText ?? '')
+  const prevMarks = prev.match(ORIGINAL_PAGE_CROP_MARK_RE) || []
+  if (!prevMarks.length) return String(nextText ?? '')
+  const out = keepMarks(String(nextText ?? ''), prevMarks)
+  // The saved card already replaced the scan's SMILES with page crops; a rebuild must not bring them back.
+  if (SMILES_BLOCK_RE.test(prev) || !SMILES_BLOCK_RE.test(out)) return out
+  return marksIntoSmilesPlace(out)
+}
+
+const SMILES_BLOCK_RE = /<smiles\b[^>]*>[\s\S]*?<\/smiles>/i
+
+function keepMarks(next, prevMarks) {
   const nextMarks = next.match(ORIGINAL_PAGE_CROP_MARK_RE) || []
   if (nextMarks.length >= prevMarks.length && prevMarks.every((mark) => next.includes(mark))) return next
   const scanMarks = next.match(MATHPIX_FIGURE_MARK_RE) || []
@@ -93,6 +102,56 @@ export function keepOriginalPageFigures(nextText, prevText) {
     if (!out.includes(mark)) out = `${out.trim()}\n${mark}`.trim()
   }
   return out
+}
+
+/** Crop lines after the last SMILES go to the SMILES places, then every SMILES block is dropped. */
+function marksIntoSmilesPlace(text) {
+  const isMark = (line) => new RegExp(ORIGINAL_PAGE_CROP_MARK_RE.source).test(line)
+  return cropLinesIntoSmilesPlaces(text, isMark)
+    .replace(/<smiles\b[^>]*>[\s\S]*?<\/smiles>/gi, '')
+    .replace(/[ \t]+\n/g, '\n')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim()
+}
+
+/**
+ * Page-crop lines that sit after every SMILES line move up into the SMILES places in
+ * reading order: crop 1 to the first SMILES group, crop 2 to the second, … and any
+ * further crops after the last group's crop. SMILES lines with only blank lines between
+ * them are one group. A Column-I drawing must stay under "Column-I", not jump to the
+ * stem's first structure (2020 P1 Q24). Text is returned unchanged when a crop already
+ * sits before the last SMILES line.
+ * @param {unknown} text
+ * @param {(line: string) => boolean} isCropLine
+ */
+export function cropLinesIntoSmilesPlaces(text, isCropLine) {
+  const lines = String(text ?? '').split('\n')
+  const smilesAt = lines.map((line, i) => (/<smiles\b/i.test(line) ? i : -1)).filter((i) => i >= 0)
+  if (!smilesAt.length) return String(text ?? '')
+  const last = smilesAt[smilesAt.length - 1]
+  const cropAt = lines.map((line, i) => (isCropLine(line) ? i : -1)).filter((i) => i >= 0)
+  if (!cropAt.length || cropAt.some((i) => i < last)) return String(text ?? '')
+  /** @type {number[]} first SMILES line of each group */
+  const groups = []
+  smilesAt.forEach((at, k) => {
+    const prev = smilesAt[k - 1]
+    const joined = prev != null && lines.slice(prev + 1, at).every((line) => !line.trim())
+    if (!joined) groups.push(at)
+  })
+  const crops = cropAt.map((i) => lines[i])
+  /** @type {Map<number, string[]>} */
+  const into = new Map()
+  crops.forEach((crop, k) => {
+    const at = groups[Math.min(k, groups.length - 1)]
+    into.set(at, [...(into.get(at) || []), crop])
+  })
+  const out = []
+  lines.forEach((line, i) => {
+    if (cropAt.includes(i)) return
+    if (into.has(i)) out.push(...into.get(i))
+    out.push(line)
+  })
+  return out.join('\n')
 }
 
 function mathStateBefore(str, offset) {

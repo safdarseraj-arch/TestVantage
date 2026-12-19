@@ -105,7 +105,7 @@ class CompareDifference(BaseModel):
 
 
 class CompareFigure(BaseModel):
-    place: str = Field(..., description="Where the drawing belongs on the card: text | passage | A | B | C | D")
+    place: str = Field(..., description="Where the drawing belongs on the card: text | passage | solution | A | B | C | D")
     page: int = Field(..., description="Page number of the image the drawing is printed on")
     box_2d: list[float] = Field(..., description="[ymin, xmin, ymax, xmax] of the drawing on that page, scaled 0-1000")
 
@@ -1628,7 +1628,7 @@ def read_crop(name: str) -> bytes:
     return path.read_bytes()
 
 
-_MAX_FIGURE_BOXES = 12
+_MAX_FIGURE_BOXES = 20
 _MIN_FIGURE_W = 0.02
 _MIN_FIGURE_H = 0.015
 _MAX_FIGURE_AREA = 0.6
@@ -1670,13 +1670,15 @@ Box = tuple[float, float, float, float]
 
 
 def figure_place(raw: Any) -> str:
-    """'text', 'passage', or an option letter 'A'-'H'; '' if Gemini named something else."""
+    """'text', 'passage', 'solution', or an option letter 'A'-'H'; '' if Gemini named something else."""
     s = re.sub(r"[\s()\[\]._:-]+", " ", str(raw or "")).strip().lower()
     s = re.sub(r"^option\s+", "", s)
     if s in ("text", "question", "question text", "stem"):
         return "text"
     if s in ("passage", "paragraph", "question stem"):
         return "passage"
+    if s in ("solution", "sol", "solution text", "working"):
+        return "solution"
     if re.fullmatch(r"[a-h]", s):
         return s.upper()
     return ""
@@ -2141,7 +2143,7 @@ def crop_suggested_figures(paper_id: str, pages: list[int], figures: list[Any]) 
     path = _original_file(paper_id)
     # Washed view pages are pictures; printed (A)–(D) live on the raw text layer.
     letter_path = _raw_original_file(paper_id) or path
-    out: dict[str, Any] = {"text": [], "passage": [], "options": []}
+    out: dict[str, Any] = {"text": [], "passage": [], "solution": [], "options": []}
     if path is None:
         return out
     with fitz.open(str(path)) as doc:
@@ -2169,7 +2171,7 @@ def crop_suggested_figures(paper_id: str, pages: list[int], figures: list[Any]) 
         ink, labels = ink_cache[page]
         # Stem/passage: tighten Gemini's box first so a loose snap cannot merge the ask
         # line + diagram + option scraps into one crop (2021 P1 Phys Q12).
-        if place in ("text", "passage"):
+        if place in ("text", "passage", "solution"):
             tightened = tighten_stem_figure_box(ink, box)
             snapped = tightened if tightened is not None else snap_box_to_ink(ink, box, labels, place=place)
         elif re.fullmatch(r"[A-H]", place or ""):
@@ -2235,7 +2237,7 @@ def crop_suggested_figures(paper_id: str, pages: list[int], figures: list[Any]) 
             if sh >= _OPTION_CLUBBED_H or (sw >= _OPTION_PAGE_SLAB_W and sh >= _OPTION_PAGE_SLAB_H):
                 logger.info("Compare option figure box looks clubbed/page slab: %s", data)
                 continue
-        elif place in ("text", "passage"):
+        elif place in ("text", "passage", "solution"):
             if text_figure_looks_clubbed(sw, sh):
                 logger.info("Compare figure box looks clubbed/watermark slab: %s", data)
                 continue
@@ -2244,7 +2246,7 @@ def crop_suggested_figures(paper_id: str, pages: list[int], figures: list[Any]) 
         except (ValueError, OriginalMissingError) as exc:
             logger.warning("Compare figure crop failed (%s): %s", exc, data)
             continue
-        if place in ("text", "passage"):
+        if place in ("text", "passage", "solution"):
             out[place].append(crop["url"])
         else:
             options.setdefault(ord(place) - 65, []).append(crop["url"])
@@ -2644,9 +2646,11 @@ def _screen_problems(body: dict[str, Any]) -> list[str]:
     and options cut off after "and"."""
     found = [str(p).strip() for p in body.get("screen_problems") or [] if str(p or "").strip()][:4]
     drawn = "\n".join(
-        [str(body.get("drawn_passage") or ""), str(body.get("drawn_text") or "")]
+        [str(body.get("drawn_passage") or ""), str(body.get("drawn_text") or ""), str(body.get("drawn_solution") or "")]
         + [str(o or "") for o in body.get("drawn_options") or []]
     )
+    if _SMILES_RE.search(str(body.get("card_solution") or body.get("drawn_solution") or "")):
+        found.append("the solution still draws structures from scan codes (SMILES)")
     drawn = _SMILES_RE.sub(" ", drawn)
     if not found and _RAW_PICTURE_RE.search(drawn):
         found.append("a picture line is broken, so the card shows \\includegraphics code instead of the picture")
@@ -2725,6 +2729,7 @@ def _compare_prompt(body: dict[str, Any], pages: list[int]) -> str:
         f"{passage_block}"
         f"--- question text ---\n{body.get('card_text') or ''}\n"
         f"--- options ---\n{opts}\n"
+        f"--- solution on card ---\n{str(body.get('card_solution') or '').strip() or '(none on card)'}\n"
         f"--- answer key on card ---\n{answer}\n"
         f"--- card has a figure --- {figure}\n"
         f"{drawn_block}"
@@ -2757,7 +2762,7 @@ def _compare_prompt(body: dict[str, Any], pages: list[int]) -> str:
         "- figures: only when a difference is about drawings (a figure, chemical structure, graph, "
         "circuit or reaction scheme that the card is missing, draws broken or as wrong/incomplete "
         "SMILES, or splits into broken text). For each part that needs it - place 'text' (question), "
-        "'passage', or option letter 'A'-'D' - box EVERY drawing of that part; the app cuts the boxes "
+        "'passage', 'solution', or option letter 'A'-'D' - box EVERY drawing of that part; the app cuts the boxes "
         "out of the page and they replace that part's old pictures and SMILES. page = the page number "
         "of the image it is on. box_2d = [ymin, xmin, ymax, xmax] scaled 0-1000, around the whole "
         "drawing with its printed labels (e.g. Q, R, S under structures) but never the option letter "
@@ -2768,7 +2773,8 @@ def _compare_prompt(body: dict[str, Any], pages: list[int]) -> str:
         "empty if the card already draws every picture right.\n"
         "- If the problems above say a structure is drawn from the scan's structure code (SMILES), "
         "verdict 'differs' (kind missing_figure) and give figure boxes for EVERY printed structure "
-        "drawing of each part that has <smiles> on the card (each option on its own, place 'A'-'D'), "
+        "drawing of each part that has <smiles> on the card (each option on its own, place 'A'-'D'; "
+        "solution structures use place 'solution'), "
         "even when the code looks right: the printed drawing (stereo, wedges, Newman / sawhorse "
         "projections, condensed formulas) is what students must see.\n"
         "- With figure boxes for the question text or passage, write [figure] in suggested_text / "
@@ -2837,6 +2843,15 @@ async def compare_question(body: dict[str, Any]) -> dict[str, Any]:
             int(body.get("occurrence") or 0),
             int(body.get("same_number_count") or 1),
         )
+        # Solution structures often sit on the next page of a solutions booklet.
+        if pages and re.search(r"<smiles\b", str(body.get("card_solution") or ""), re.I):
+            try:
+                with fitz.open(str(path)) as doc:
+                    extra = int(pages[-1]) + 1
+                    if 1 <= extra <= doc.page_count and extra not in pages:
+                        pages = list(pages) + [extra]
+            except Exception:
+                pass
         if not pages:
             return {
                 "verdict": "not_found",
@@ -2866,7 +2881,7 @@ async def compare_question(body: dict[str, Any]) -> dict[str, Any]:
         differences = [
             {"kind": "card_problem", "detail": f"The words match the original, but {p}."} for p in problems
         ]
-    figures: dict[str, Any] = {"text": [], "passage": [], "options": []}
+    figures: dict[str, Any] = {"text": [], "passage": [], "solution": [], "options": []}
     if kind == "differs" and verdict.figures:
         figures = await asyncio.to_thread(crop_suggested_figures, paper_id, pages, verdict.figures)
     return {

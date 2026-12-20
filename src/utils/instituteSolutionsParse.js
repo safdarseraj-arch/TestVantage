@@ -40,7 +40,7 @@ const STAR_NUMBER_START_RE = /^\*{1,2}\s*(\d{1,3})(?!\d)\s*[.):\-]?(?=\s|$)/
 const ANSWER_RE =
   /^(?:Ans\.?|ANS\.?)(?![a-zA-Z])\s*([.:\-=)\]]*)\s*([\s\S]*)$|^(?:Answers?|Correct\s+(?:answer|option))\s*[.:\-=]\s*(?:is\b\s*)?([\s\S]*)$/i
 const SOLUTION_RE =
-  /^(?:Sol(?:ution)?s?|Soln|Explanation|Hints?)(?:\s*(?:\$|\\\()?\s*\^\s*\{?\s*n\s*\}?\s*(?:\$|\\\))?)?\s*(?:[.:\-\u2013]+|$)\s*/i
+  /^(?:Sol(?:ution)?s?|Soln|Explanation|Hints?)(?:\s*(?:\$|\\\()?\s*\^\s*\{?\s*n\s*\}?\s*(?:\$|\\\))?)?\s*(?:[.:\-\u2013]+(?!\d)|[.:\u2013]+|(?=-\d)|$)\s*/i
 const BARE_SOL_RE = /^Soln?\b\s*/i
 const SOL_IN_LINE_RE = /\s(?:Sol(?:ution)?s?|Soln)\s*(?:[.:\-\u2013]|\^\s*\{?\s*n)/i
 const OPTION_LINE_RE = /^(?:\(\s*(?:[A-Da-d]|[1-4])\s*\)|[A-D]\s*[.)]\s)/
@@ -330,8 +330,8 @@ function answerLine(probe) {
 }
 
 /**
- * A printed answer as the key reader takes it: "A, C", "2.25", "[2.2 to 2.3]", "0.5 OR 0.75".
- * '' for a bonus, a matching grid, or anything unreadable.
+ * A printed answer as the key reader takes it: "A, C", "2.25", "-5246.50", "[2.2 to 2.3]", "0.5 OR 0.75",
+ * "Bonus" for "Bonus marks to all students". '' for a matching grid or anything unreadable.
  * @param {unknown} raw
  */
 export function normalizeInstituteAnswer(raw) {
@@ -339,10 +339,17 @@ export function normalizeInstituteAnswer(raw) {
     .replace(/\\\(|\\\)|\\\[|\\\]|\$/g, ' ')
     .replace(/\\(?:mathrm|mathbf|text|textbf|operatorname)\s*\{([^{}]*)\}/g, '$1')
     .replace(/\\(?:quad|qquad)|\\[,;: ]/g, ' ')
+    .replace(/\u2212/g, '-')
     .replace(/\s+/g, ' ')
     .trim()
-  s = s.replace(/^(?:(?:is|option|options|correct)\b\s*|[:\-=]\s*)+/i, '').replace(/[.;,]+$/, '').trim()
-  if (!s || /^(?:bonus|marks?\s+to\s+all|zero\s+marks|dropped|no\s+option)/i.test(s)) return ''
+  // A minus sign right before a number is the answer's sign ("Sol. -5246.50"), not punctuation.
+  s = s
+    .replace(/^(?:Sol(?:ution)?s?|Soln)\b\s*[.:\u2013]*\s*/i, '')
+    .replace(/^(?:(?:is|option|options|correct)\b\s*|[:=]\s*|-(?!\.?\d)\s*)+/i, '')
+    .replace(/[.;,]+$/, '')
+    .trim()
+  if (/^(?:bonus|marks?\s+to\s+all)\b/i.test(s)) return 'Bonus'
+  if (!s || /^(?:zero\s+marks|dropped|no\s+option)/i.test(s)) return ''
   const letters = s.replace(/\band\b/gi, ',')
   if (/^[\s(),&;A-Da-d]+$/.test(letters) && /[A-Da-d]/.test(letters)) {
     return [...new Set(letters.toUpperCase().match(/[A-D]/g))].sort().join(', ')
@@ -397,6 +404,7 @@ function answerFromNextLine(lines, k) {
 function instituteKeyLooksSaved(asAns) {
   const s = String(asAns || '').trim()
   if (!s) return false
+  if (s === 'Bonus') return true
   return s.split(/\s+OR\s+/i).every((part) =>
     /^(?:[A-H](?:, [A-H])*|-?\d+(?:\.\d+)?|\[\s*-?\d+(?:\.\d+)?\s+to\s+-?\d+(?:\.\d+)?\s*\])$/i.test(part.trim()),
   )
@@ -464,6 +472,7 @@ function readBlock(lines) {
           answer = asAns
           // Numerical keys like "Sol. 3.57" / "Sol. 10.00" / "Sol. 1.875" must keep the
           // leading digit. The old letter strip treated 1–4 as option marks and left ".57".
+          if (asAns === 'Bonus') continue
           const leftover = /^-?\d/.test(asAns)
             ? after.replace(/^\s*-?\d+(?:\.\d+)?\s*/, '').trim()
             : after.replace(/^\(?\s*[A-Da-d1-4](?:\s*,\s*[A-Da-d])*\s*\)?\s*/, '').trim()
@@ -748,6 +757,16 @@ export function healInstituteSolutionMath(text) {
   s = s.replace(/=\$\$\s*\$\$/g, '=')
   s = s.replace(/\\left\(\$\$\s*\$\$/g, '\\left(')
   s = s.replace(/\$\$\s*\$\$(?=\\left|\\frac|\\mathrm)/g, '')
+  // 2020 P2 Chem Q15: `$=$-$ $ $ $$\frac…` (empty dollar hole after `= -`)
+  // and `$$=-87.106 $$\times…$$` (stray `$$` inside an open display before `\times`).
+  s = s.replace(/\$=\$-\$(?:[ \t]*\$)+\s*\$\$\\/g, () => '= -$$\\')
+  s = s.replace(/(\$\$=\s*-?\d+(?:\.\d+)?)\s*\$\$(\\(?:times|cdot|div)\b)/g, (_, head, op) => `${head} ${op}`)
+  // Bare `\mathrm{X}_{n}$$` sitting in prose with a stray trailing `$$` (2020 P2 Q33).
+  s = s.replace(/(^|[A-Za-z0-9(\s])(\\mathrm\{[^}\n]{1,24}\}(?:_\{[^}\n]{1,12}\})?)\$\$([ \t]*[A-Za-z)]+[ \t]*)(?:\$\$|\n(?=\$\$))/g, (_, pre, chem, tail) => `${pre}$${chem}$${tail}`)
+  // Unclosed `$$...` display line followed by prose (`So, ...` / `Hence, ...`) (2020 P2 Q33).
+  s = s.replace(/(^|\n)(\$\$[^$\n]{10,300}?(?:\\text\s*\{[^}\n]+\}|\\mathrm\{[^}\n]+\})[ \t]*)\n(?=(?:So|Hence|Therefore|Now|Thus),?\s)/g, (_, lead, line) => `${lead}${line}$$\n`)
+  // Inline `$\frac…\nP$.E.` where a missing closer ate the newline and next letter.
+  s = s.replace(/(\$\\(?:frac|dfrac)\{[^$\n]{1,80}\})\n([A-Za-z])\$(?=\.)/g, (_, frac, ch) => `${frac}$\n${ch}`)
   // Bare `Let } $…` / leading `} $` from a cut aligned opener (Q20).
   s = s.replace(/(?:^|\n)\s*Let\s*\}\s*\$/g, '\n$')
   s = s.replace(/(?:^|\n)\s*\}\s*\$/g, '\n$')

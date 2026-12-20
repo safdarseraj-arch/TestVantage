@@ -1653,7 +1653,13 @@ export function realignOfficialPyqCardsFromInstituteOcr(paperId, opts = {}) {
       baseAns?.correctNumerical != null ||
       baseAns?.correctInteger != null ||
       baseAns?.bonusMarksToAll === true
-    if (!haveAns && built.answerSource === 'institute') {
+    const signLost =
+      baseAns?.answerSource === 'institute' &&
+      typeof baseAns?.correctNumerical === 'number' &&
+      typeof built.correctNumerical === 'number' &&
+      built.correctNumerical < 0 &&
+      Math.abs(baseAns.correctNumerical + built.correctNumerical) < 1e-9
+    if ((!haveAns || signLost) && built.answerSource === 'institute') {
       questions[slot - 1] = {
         ...baseAns,
         correctIndex: built.correctIndex,
@@ -1662,6 +1668,7 @@ export function realignOfficialPyqCardsFromInstituteOcr(paperId, opts = {}) {
         correctNumerical: built.correctNumerical,
         numericalTolerance: built.numericalTolerance,
         numericalAlternatives: built.numericalAlternatives,
+        ...(built.bonusMarksToAll === true ? { bonusMarksToAll: true } : {}),
         answerSource: 'institute',
         answerInstitute: built.answerInstitute,
         questionType: built.questionType || baseAns.questionType,

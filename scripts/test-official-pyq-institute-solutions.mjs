@@ -223,10 +223,70 @@ await test('answer values as institutes print them', () => {
     ['2.20 to 2.30', '[2.20 to 2.30]'],
     ['4 m/s', '4'],
     ['0.5 OR 0.75', '0.5 OR 0.75'],
-    ['Bonus', ''],
+    ['Bonus', 'Bonus'],
+    ['bonus', 'Bonus'],
+    ['Sol. Bonus marks to all students', 'Bonus'],
+    ['Marks to all', 'Bonus'],
+    ['Zero marks to all', ''],
+    ['-5246.50', '-5246.50'],
+    ['Sol. -5246.50', '-5246.50'],
+    ['\u22122.5', '-2.5'],
+    ['-0.25 OR 0.25', '-0.25 OR 0.25'],
+    ['[-1.5 to -0.5]', '[-1.5 to -0.5]'],
+    [': 2.25', '2.25'],
+    ['= 7', '7'],
+    ['- 4', '4'],
+    ['- (B)', 'B'],
     ['(A) → (P, Q); (B) → (R)', ''],
   ]
   for (const [raw, want] of cases) assert.equal(normalizeInstituteAnswer(raw), want, raw)
+})
+
+await test('JA 2020 P2: "Sol. Bonus marks to all students" marks the card bonus; "Sol. -5246.50" keeps its minus', () => {
+  const text = `\\section*{PART I: PHYSICS}
+*Q.1 A particle of mass m moves in a circular orbit. The value of n is ____
+Sol. Bonus marks to all students
+*Q.2 A wire of length L carries a current. The value of x is ____
+Sol. 2.50
+Working for the wire question is long enough to keep here.
+\\section*{PART II: CHEMISTRY}
+*Q.1 The enthalpy of combustion of the compound in kJ per mol is ____
+Sol. -5246.50
+Hess law with the given enthalpies of formation gives the value.
+*Q.2 The number of moles of gas formed is ____
+Sol.-3
+Negative because gas is consumed in this step.`
+  const read = readInstituteSolutions(text, { institute: 'FIITJEE' })
+  assert.equal(read.entries.get('physics:1')?.answer, 'Bonus')
+  assert.doesNotMatch(String(read.entries.get('physics:1')?.solution || ''), /onus marks/)
+  assert.equal(read.entries.get('physics:2')?.answer, '2.50')
+  assert.equal(read.entries.get('chemistry:1')?.answer, '-5246.50')
+  assert.match(String(read.entries.get('chemistry:1')?.solution || ''), /Hess law/)
+  assert.doesNotMatch(String(read.entries.get('chemistry:1')?.solution || ''), /^-?5246/)
+  assert.equal(read.entries.get('chemistry:2')?.answer, '-3')
+
+  resetAll()
+  const cards = [
+    { text: 'A particle of mass m moves in a circular orbit. The value of n is', subject: PHYS, printedNumber: 1, questionType: 'integer' },
+    { text: 'A wire of length L carries a current. The value of x is', subject: PHYS, printedNumber: 2, questionType: 'numerical' },
+    { text: 'The enthalpy of combustion of the compound in kJ per mol is', subject: CHEM, printedNumber: 1, questionType: 'numerical' },
+    { text: 'The number of moles of gas formed is', subject: CHEM, printedNumber: 2, questionType: 'integer' },
+  ].map((q, i) => ({ ...q, options: [], id: `bonus-q${i + 1}`, pyqSlot: i + 1 }))
+  const id = newPaper({ questions: cards }).id
+  const result = applyInstituteSolutionsToOfficialPyqPaper(id, text, { institute: 'FIITJEE' })
+  assert.equal(result.ok, true, result.error)
+  const q = getOfficialPyqPendingPaper(id).questions
+  assert.equal(q[0].bonusMarksToAll, true)
+  assert.equal(q[0].correctNumerical, undefined)
+  assert.equal(q[0].correctInteger, undefined)
+  assert.equal(q[0].answerSource, 'institute')
+  assert.equal(Number(q[1].correctNumerical), 2.5)
+  assert.equal(Number(q[2].correctNumerical), -5246.5)
+  assert.equal(Number(q[3].correctInteger ?? q[3].correctNumerical), -3)
+  assert.ok(!result.noAnswer?.includes?.(1), `noAnswer: ${JSON.stringify(result.noAnswer)}`)
+  const lines = localOfficialPyqQualityCheck(getOfficialPyqPendingPaper(id)).lines
+  assert.ok(!lines.some((l) => /^Go to Q 1\b.*No answer/i.test(l)), lines.join(' | '))
+  resetAll()
 })
 
 await test('Allen layout: answer and solution per question, repeated question kept apart', () => {
@@ -2172,6 +2232,86 @@ await test('2020 P1 figure-choice drawings become options, and the question figu
   )
   assert.equal(mathDrawFailure(tube), '', tube)
   assert.equal(visibleLatexSourceHits(tube).length, 0, tube)
+})
+
+await test('2020 P2 Q26: the wide reaction scheme stays on the stem; the misread (A) graph keeps the A place', async () => {
+  const { unlabeledFigureOptions } = await import('../src/utils/instituteSolutionsMatch.js')
+  const pic = (h, w, y, x) =>
+    `![](https://cdn.mathpix.com/cropped/q26-page-14.jpg?height=${h}&width=${w}&top_left_y=${y}&top_left_x=${x})`
+  const ask = [
+    'Which of the following plots is (are) correct for the given reaction?',
+    '$\\left([\\mathrm{P}]_{0}\\right.$ is the initial concentration of P)',
+  ]
+  const schemeLine = pic(199, 912, 331, 374)
+  const graphs = [pic(317, 303, 525, 1243), pic(322, 349, 871, 446), pic(301, 431, 892, 1255)]
+  const q26 = [...ask, schemeLine, '<smiles>CC(C)C[TeH+]</smiles>', ...graphs].join('\n')
+  const lifted = unlabeledFigureOptions(q26)
+  assert.ok(lifted, 'scheme + misread A + three graphs split')
+  assert.match(lifted.stem, /given reaction/)
+  assert.match(lifted.stem, /width=912/, 'scheme stays on the stem')
+  assert.equal(lifted.options.length, 4)
+  assert.match(lifted.options[0], /<smiles>/, 'A keeps its place')
+  assert.doesNotMatch(lifted.options.join('\n'), /width=912/, 'scheme is not an option')
+  assert.match(lifted.options[1], /width=303/)
+  assert.match(lifted.options[2], /width=349/)
+  assert.match(lifted.options[3], /width=431/)
+
+  // Four same-size drawings: unchanged, all four are options.
+  const four = [...ask, pic(300, 320, 300, 300), pic(310, 330, 300, 900), pic(305, 300, 700, 300), pic(300, 340, 700, 900)].join('\n')
+  const plain = unlabeledFigureOptions(four)
+  assert.equal(plain.options.length, 4)
+  assert.match(plain.options[0], /width=320/)
+  // Wide first drawing but no SMILES slot: unchanged (no option is invented).
+  const noSlot = [...ask, schemeLine, ...graphs].join('\n')
+  assert.match(unlabeledFigureOptions(noSlot).options[0], /width=912/)
+  // Five drawings (scheme + four graphs) already keep the scheme on the stem.
+  const five = [...ask, schemeLine, pic(310, 300, 525, 374), ...graphs].join('\n')
+  const fiveLifted = unlabeledFigureOptions(five)
+  assert.match(fiveLifted.stem, /width=912/)
+  assert.match(fiveLifted.options[0], /width=300/)
+
+  // Whole institute rebuild: the card gets the scheme on its stem, B–D graphs, and answer A.
+  const text = [
+    '\\section*{FIITJEE \\\\ SOLUTIONS TO JEE (ADVANCED) - 2020 PART II: CHEMISTRY}',
+    '\\item[] *5. The major product of the given ozonolysis reaction is shown in which option?',
+    '(A) one (B) two (C) three (D) four',
+    'Sol. B',
+    'Ozonolysis working is long enough to keep as a solution here.',
+    '\\item[] *6. The correct order of acid strength of the given oxoacids is in which option?',
+    '(A) one (B) two (C) three (D) four',
+    'Sol. C',
+    'Oxoacid working is long enough to keep as a solution here.',
+    '\\item[] *7. In an experiment the pan with compound X is deflected in a magnetic field.',
+    '(A) one (B) two (C) three (D) four',
+    'Sol. A, B, C',
+    'Diamagnetic substances are repelled, so the pan is deflected upwards.',
+    '\\begin{itemize}',
+    `\\item[8.] ${q26}`,
+    'Sol. A',
+    'The order of the above reaction is one because the substrate is a tertiary halide.',
+    '\\end{itemize}',
+  ].join('\n')
+  resetAll()
+  const paper = addOfficialPyqPendingPaper({
+    exam: 'jee-advanced',
+    year: 2020,
+    paper: 'Paper 2',
+    status: 'pending_review',
+    expectedQuestionCount: 4,
+    uploadConfirmedExpected: 4,
+    preparedText: text,
+    questions: [{ id: 'seed', text: 'seed', printedNumber: 1 }],
+  })
+  const rebuilt = rebuildOfficialPyqFromInstituteSolutionsOcr(paper.id, { institute: 'FIITJEE', ocrText: text })
+  assert.equal(rebuilt.ok, true, rebuilt.error || 'rebuild ok')
+  const card = (rebuilt.paper?.questions || []).find((q) => /given reaction/.test(String(q?.text || '')))
+  assert.ok(card, 'Q26 card built')
+  assert.match(String(card.text), /width=912/, 'scheme on the stem')
+  assert.doesNotMatch((card.options || []).join('\n'), /width=912/, 'scheme not an option')
+  assert.equal((card.options || []).length, 4)
+  assert.match(String(card.options[1]), /width=303/)
+  assert.equal(card.correctIndex ?? card.correctIndices?.[0], 0)
+  resetAll()
 })
 
 await test('2020 P1 Q12 closed display is not joined onto the next $$= line', async () => {

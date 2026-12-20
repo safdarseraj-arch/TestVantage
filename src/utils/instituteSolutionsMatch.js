@@ -110,7 +110,7 @@ function cardText(q) {
 /** 'choice' for option letters, 'number' for a value, '' when unknown ("3" may name option 3). @param {unknown} answer */
 function answerKind(answer) {
   const a = String(answer ?? '').trim()
-  if (!a || /^[1-4]$/.test(a)) return ''
+  if (!a || /^[1-4]$/.test(a) || a === 'Bonus') return ''
   return /^[A-H](?:, [A-H])*$/.test(a) ? 'choice' : 'number'
 }
 
@@ -440,6 +440,45 @@ export function instituteOptionOrder(question, cardOptions) {
   return order.every((j) => j >= 0) && new Set(order).size === order.length ? { order } : null
 }
 
+/** Mathpix crop size from its link ("…?height=199&width=912…"); null when the link has none. */
+function mathpixFigureSize(url) {
+  const s = String(url ?? '')
+  const w = Number(s.match(/[?&]width=(\d+)/)?.[1])
+  const h = Number(s.match(/[?&]height=(\d+)/)?.[1])
+  return w > 0 && h > 0 ? { w, h } : null
+}
+
+/**
+ * A wide reaction scheme under the ask, then a lone SMILES line where Mathpix misread graph (A),
+ * then the three other graphs (2020 P2 Chem Q26). The scheme stays on the stem; the SMILES line
+ * holds the (A) place so B–D keep their letters. Null for any other shape.
+ * @param {string} text @param {RegExpMatchArray[]} figs exactly four pictures
+ * @returns {{ stem: string, options: string[] } | null}
+ */
+function schemeThenMisreadOption(text, figs) {
+  const sizes = figs.map((m) => mathpixFigureSize(m[1] || m[2]))
+  if (sizes.some((s) => !s)) return null
+  const [wide, ...graphs] = sizes
+  const widestGraph = Math.max(...graphs.map((s) => s.w))
+  if (wide.w / wide.h < 3 || wide.w < widestGraph * 1.8) return null
+  if (graphs.some((s) => s.w / s.h > 2)) return null
+  const schemeEnd = (figs[0].index ?? 0) + figs[0][0].length
+  const between = text.slice(schemeEnd, figs[1].index ?? 0)
+  const codes = between.match(/<smiles\b[^>]*>[\s\S]*?<\/smiles>/gi) || []
+  if (codes.length !== 1) return null
+  if (/[A-Za-z]{3,}/.test(between.replace(codes[0], ' '))) return null
+  const ask = text.slice(0, figs[0].index ?? 0).replace(/\\(?:begin|end)\{(?:itemize|enumerate)\}/gi, ' ')
+  if (ask.trim().length < 20) return null
+  const tail = text.slice((figs[3].index ?? 0) + figs[3][0].length)
+  if (/[A-Za-z]{4,}/.test(tail.replace(/\\(?:begin|end)\{(?:itemize|enumerate)\}/gi, ' ').replace(/\$[^$]*\$/g, ' '))) return null
+  const stem = text
+    .slice(0, schemeEnd)
+    .replace(/\\(?:begin|end)\{(?:itemize|enumerate)\}\s*$/i, '')
+    .trim()
+  const options = [codes[0].trim(), ...figs.slice(1).map((m) => `\\includegraphics{${m[1] || m[2]}}`)]
+  return { stem, options }
+}
+
 /**
  * Four unlabeled reaction drawings under the ask are the printed options (2021 P2 Chem Q1).
  * A labelled (A)–(D) list is left to {@link instituteOptionsOf}.
@@ -459,6 +498,8 @@ export function unlabeledFigureOptions(question) {
   // (2020 P1 Physics Q5) or two question drawings plus four options (Q3) still
   // leaves the last four as A–D.
   if (figs.length < 4 || figs.length > 6) return null
+  const scheme = figs.length === 4 ? schemeThenMisreadOption(text, figs) : null
+  if (scheme) return scheme
   const optionFigs = figs.length === 4 ? figs : figs.slice(-4)
   const first = optionFigs[0].index ?? -1
   if (first < 12) return null

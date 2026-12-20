@@ -544,6 +544,162 @@ function boxEdgeCut(page, box, edge) {
   return crossing >= Math.max(2, Math.ceil((px.x1 - px.x0) * 0.004))
 }
 
+/**
+ * Split one unlabelled Column-I / List-I picture into its stacked rows (2020 P1 Q24: P, Q, R, S
+ * Fischer projections in one crop). Rows are ink bands separated by white horizontal gaps.
+ * Returns null unless exactly `count` bands separate cleanly; it never guesses a cut.
+ * @param {{ width: number, height: number, data: ArrayLike<number> }} page RGBA page pixels
+ * @param {{ page: number, x0: number, y0: number, x1: number, y1: number }} box
+ * @param {number} [count]
+ * @returns {Array<{ page: number, x0: number, y0: number, x1: number, y1: number }> | null}
+ */
+export function splitMatchListColumnBox(page, box, count = 4) {
+  if (!page || !box || !(count >= 2) || !page.width || !page.height) return null
+  const px = boxPx(page, box)
+  if (px.y1 - px.y0 < count * 4 || px.x1 - px.x0 < 4) return null
+  const minGap = Math.max(2, Math.round(0.004 * page.height))
+  /** @type {Array<{ top: number, bot: number }>} */
+  let bands = []
+  let gapRun = 0
+  for (let y = px.y0; y < px.y1; y += 1) {
+    if (rowDark(page, y, px.x0, px.x1) > 0) {
+      const last = bands[bands.length - 1]
+      if (last && gapRun < minGap) last.bot = y
+      else bands.push({ top: y, bot: y })
+      gapRun = 0
+    } else {
+      gapRun += 1
+    }
+  }
+  bands = bands.filter((b) => b.bot - b.top >= 1)
+  if (bands.length < count) return null
+  if (bands.length > count) {
+    const gaps = bands.slice(1).map((b, i) => ({ at: i, size: b.top - bands[i].bot - 1 }))
+    const bySize = [...gaps].sort((a, b) => b.size - a.size)
+    const kept = bySize.slice(0, count - 1)
+    const dropped = bySize.slice(count - 1)
+    if (kept[kept.length - 1].size < dropped[0].size * 2) return null
+    const cuts = new Set(kept.map((g) => g.at))
+    const merged = [{ ...bands[0] }]
+    for (let i = 1; i < bands.length; i += 1) {
+      if (cuts.has(i - 1)) merged.push({ ...bands[i] })
+      else merged[merged.length - 1].bot = bands[i].bot
+    }
+    bands = merged
+  }
+  const heights = bands.map((b) => b.bot - b.top + 1).sort((a, b) => a - b)
+  const median = heights[Math.floor(heights.length / 2)]
+  if (heights[0] < median * 0.25) return null
+  const padY = Math.max(2, Math.round(0.004 * page.height))
+  const padX = Math.max(2, Math.round(0.004 * page.width))
+  return bands.map((b, i) => {
+    let left = px.x1
+    let right = px.x0 - 1
+    for (let y = b.top; y <= b.bot; y += 1) {
+      for (let x = px.x0; x < px.x1; x += 1) {
+        if (!darkAt(page, x, y)) continue
+        if (x < left) left = x
+        if (x > right) right = x
+      }
+    }
+    const upperLimit = i > 0 ? Math.ceil((bands[i - 1].bot + b.top) / 2) : px.y0
+    const lowerLimit = i < bands.length - 1 ? Math.floor((b.bot + bands[i + 1].top) / 2) : px.y1
+    const top = Math.max(upperLimit, px.y0, b.top - padY)
+    const bot = Math.min(lowerLimit, px.y1, b.bot + 1 + padY)
+    return {
+      page: box.page,
+      x0: Math.max(box.x0, (left - padX) / page.width),
+      y0: Math.max(box.y0, top / page.height),
+      x1: Math.min(box.x1, (right + 1 + padX) / page.width),
+      y1: Math.min(box.y1, bot / page.height),
+    }
+  })
+}
+
+const LIST_ONE_HEAD = /(?:^|\n)[ \t]*(?:Column|List)[ \t]*[-–]?[ \t]*I[ \t]*[:.]?[ \t]*(?:\n|$)/i
+const LIST_TWO_HEAD = /(?:^|\n)[ \t]*(?:Column|List)[ \t]*[-–]?[ \t]*II[ \t]*[:.]?[ \t]*(?:\n|$)/i
+
+/** Start/end of the rows under the Column-I / List-I heading (up to the Column-II heading). */
+function listOneBlock(text) {
+  const t = String(text ?? '')
+  const head = LIST_ONE_HEAD.exec(t)
+  if (!head) return null
+  const start = head.index + head[0].length
+  const rest = t.slice(start)
+  const two = LIST_TWO_HEAD.exec(rest)
+  return { start, end: two ? start + two.index : t.length }
+}
+
+/** The page crop urls in the Column-I / List-I block. */
+export function matchColumnCropUrls(text) {
+  const t = String(text ?? '')
+  const block = listOneBlock(t)
+  if (!block) return []
+  return figureUrls(t.slice(block.start, block.end)).filter((url) => parseOriginalCropBox(url))
+}
+
+/**
+ * Put one labelled picture per row in place of the single Column-I / List-I picture.
+ * Returns the text unchanged when the block does not hold exactly one picture or the row count is wrong.
+ * @param {string} text
+ * @param {string[]} rowUrls
+ * @param {string[]} [labels]
+ */
+export function replaceUnlabelledMatchColumnCrop(text, rowUrls, labels = ['P', 'Q', 'R', 'S']) {
+  const t = String(text ?? '')
+  const urls = Array.isArray(rowUrls) ? rowUrls.map((u) => String(u ?? '').trim()) : []
+  if (!urls.length || urls.length !== labels.length || urls.some((u) => !u)) return t
+  const block = listOneBlock(t)
+  if (!block) return t
+  const inside = t.slice(block.start, block.end)
+  FIGURE_URL.lastIndex = 0
+  const hits = [...inside.matchAll(FIGURE_URL)]
+  if (hits.length !== 1) return t
+  const hit = hits[0]
+  const rows = urls.map((url, i) => `(${labels[i]}) \\includegraphics{${url}}`).join('\n')
+  const at = block.start + /** @type {number} */ (hit.index)
+  return t.slice(0, at) + rows + t.slice(at + hit[0].length)
+}
+
+/** @type {Set<string>} Column-I crops already tried for a row split */
+const rowSplitTried = new Set()
+
+/**
+ * Cut a flagged card's single Column-I picture into labelled P, Q, R, S row crops.
+ * @returns {Promise<string>} new text, or the same text when it cannot split cleanly
+ */
+async function splitUnlabelledMatchColumn(paperId, text) {
+  const urls = matchColumnCropUrls(text)
+  if (urls.length !== 1) return text
+  const key = `${paperId}:${urls[0]}`
+  if (rowSplitTried.has(key)) return text
+  rowSplitTried.add(key)
+  const box = parseOriginalCropBox(urls[0])
+  if (!box) return text
+  let page = null
+  try {
+    page = await pagePixels(paperId, box.page)
+  } catch {
+    page = null
+  }
+  const rows = page ? splitMatchListColumnBox(page, box, 4) : null
+  if (!rows) return text
+  const rowUrls = []
+  for (const row of rows) {
+    let url = null
+    try {
+      url = await recrop(paperId, row)
+    } catch {
+      url = null
+    }
+    if (!url) return text
+    // Row crops are already tight; growing them would reach into the next row.
+    checked.set(url, url)
+    rowUrls.push(url)
+  }
+  return replaceUnlabelledMatchColumnCrop(text, rowUrls)
+}
+
 function stripSmiles(text) {
   return String(text ?? '')
     .replace(/<smiles\b[^>]*>[\s\S]*?<\/smiles>/gi, '')
@@ -582,6 +738,7 @@ export async function expandCutOriginalOptionCrops(paperId) {
   const paper = getOfficialPyqPendingPaper(paperId)
   if (!paper || String(paper.status) !== 'pending_review') return false
   const questions = Array.isArray(paper.questions) ? paper.questions : []
+  const { unlabelledMatchRowsReason } = await import('./officialPyqLocalQuality.js')
   const boxes = []
   questions.forEach((q, index) => {
     if (!q || cardHumanLocked(q)) return
@@ -678,6 +835,13 @@ export async function expandCutOriginalOptionCrops(paperId) {
       return next
     }
     text = await growPart(text)
+    if (unlabelledMatchRowsReason(text)) {
+      const labelled = await splitUnlabelledMatchColumn(paperId, text)
+      if (labelled !== text) {
+        text = labelled
+        moved = true
+      }
+    }
     if (passage) passage = await growPart(passage)
     if (solution) solution = await growPart(solution)
     const hadCut = q.optionCropCut === true
@@ -702,13 +866,17 @@ export async function expandCutOriginalOptionCrops(paperId) {
  */
 export async function expandPendingOriginalOptionCrops() {
   const papers = listOfficialPyqPendingSummaries('pending_review')
+  const { unlabelledMatchRowsReason } = await import('./officialPyqLocalQuality.js')
   for (const row of papers) {
     const id = String(row?.id ?? '')
     if (!id) continue
     const paper = getOfficialPyqPendingPaper(id)
     const needs = (paper?.questions || []).some((q) => {
       const parts = [q?.text, q?.passageText, q?.solution, ...(Array.isArray(q?.options) ? q.options : [])]
-      return parts.some((part) => figureUrls(part).some((url) => parseOriginalCropBox(url) && !checked.has(url)))
+      if (parts.some((part) => figureUrls(part).some((url) => parseOriginalCropBox(url) && !checked.has(url)))) return true
+      if (!q || cardHumanLocked(q) || !unlabelledMatchRowsReason(q.text)) return false
+      const column = matchColumnCropUrls(q.text)
+      return column.length === 1 && !rowSplitTried.has(`${id}:${column[0]}`)
     })
     if (!needs) continue
     const changed = await expandCutOriginalOptionCrops(id)

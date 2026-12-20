@@ -759,10 +759,10 @@ export function healInstituteSolutionMath(text) {
   s = s.replace(/\$\$\s*\$\$(?=\\left|\\frac|\\mathrm)/g, '')
   // 2020 P2 Chem Q15: `$=$-$ $ $ $$\frac…` (empty dollar hole after `= -`)
   // and `$$=-87.106 $$\times…$$` (stray `$$` inside an open display before `\times`).
-  s = s.replace(/\$=\$-\$(?:[ \t]*\$)+\s*\$\$\\/g, () => '= -$$\\')
+  s = s.replace(/\$=\$-\$(?:[ \t]*\$)*\s*\$\$?\\/g, () => '= -$\\')
   s = s.replace(/(\$\$=\s*-?\d+(?:\.\d+)?)\s*\$\$(\\(?:times|cdot|div)\b)/g, (_, head, op) => `${head} ${op}`)
   // Bare `\mathrm{X}_{n}$$` sitting in prose with a stray trailing `$$` (2020 P2 Q33).
-  s = s.replace(/(^|[A-Za-z0-9(\s])(\\mathrm\{[^}\n]{1,24}\}(?:_\{[^}\n]{1,12}\})?)\$\$([ \t]*[A-Za-z)]+[ \t]*)(?:\$\$|\n(?=\$\$))/g, (_, pre, chem, tail) => `${pre}$${chem}$${tail}`)
+  s = s.replace(/(^|[A-Za-z0-9(\s])(\\mathrm\{[^}\n]{1,24}\}(?:_\{[^}\n]{1,12}\})?)\$\$([ \t]*[A-Za-z)]+[ \t]*)(?:\$\$)?/g, (_, pre, chem, tail) => `${pre}$${chem}$${tail}`)
   // Unclosed `$$...` display line followed by prose (`So, ...` / `Hence, ...`) (2020 P2 Q33).
   s = s.replace(/(^|\n)(\$\$[^$\n]{10,300}?(?:\\text\s*\{[^}\n]+\}|\\mathrm\{[^}\n]+\})[ \t]*)\n(?=(?:So|Hence|Therefore|Now|Thus),?\s)/g, (_, lead, line) => `${lead}${line}$$\n`)
   // Inline `$\frac…\nP$.E.` where a missing closer ate the newline and next letter.
@@ -846,7 +846,7 @@ export function healInstituteSolutionMath(text) {
   // The old `$=$\\` collapse left `\\left` outside math. Open one display instead.
   s = s.replace(/\$=\$(\\(?:left|frac|mathrm|mathbf)[^\n]*?)\$\$/g, (_, body) => `$$=${body}$$`)
   // `$$F=-$\\beta v$` — display opened, then the command was closed as inline.
-  s = s.replace(/\$\$([^$\n()]{0,48}?)\$(\\[A-Za-z]+[^$\n]{0,80}?)\$/g, (_, lead, body) => `$$${lead}${body}$$`)
+  s = s.replace(/(^|\n)\$\$([^$\n()]{0,48}?)\$(\\[A-Za-z]+[^$\n]{0,80}?)\$/g, (_, nl, lead, body) => `${nl}$$${lead}${body}$$`)
   // `$$($\\beta v$)\\left…` — a short inline inside an open display.
   s = s.replace(/\$\$\(\$(\\[A-Za-z]+[^$\n]{0,40}?)\$\)/g, (_, inner) => `$$(${inner})`)
   // A prose line that opens `$=` and closes with one `$` (2020 P1 Physics Q16).

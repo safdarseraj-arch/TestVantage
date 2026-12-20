@@ -10,6 +10,7 @@
  */
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
+import { visibleLatexSourceHits } from '../src/utils/visibleLatexSource.js'
 
 if (typeof globalThis.localStorage === 'undefined') {
   const store = new Map()
@@ -2384,6 +2385,25 @@ Working: I = 182/9 so 9I = 182.`
   assert.ok(read?.entries?.get('mathematics:19'), 'Q19 is parsed')
   assert.equal(read.entries.get('mathematics:19').answer, '182')
   assert.match(String(read.entries.get('mathematics:19').question || ''), /value of 9I/)
+})
+
+test('2020 P2 Q33: broken $ holes, stray $$ before \\times, and bare \\mathrm{H}_{2}$$ heal cleanly', () => {
+  const raw = [
+    'P.E. =-$\\frac{K q_{1} q_{2}}{r}',
+    'P$.E. of one H - atom in ground state $=$-$ $ $ $$\\frac{\\mathrm{K}(\\mathrm{e})(\\mathrm{e})}{\\mathrm{r}}$$',
+    '$$P.E. =\\frac{-9 \\times 10^{9} \\times\\left(1.6 \\times 10^{-19}\\right)^{2}}{0.529 \\times 10^{-10}}=-43.5538 \\times 10^{-19} \\mathrm{~J} / \\text { atom }',
+    'So, P.E. of two H - atoms (or one molecules of\\mathrm{H}_{2}$$ ) $$',
+    '$$=-2 \\times 43.5538 \\times 10^{-19}=-87.106 \\times 10^{-19} \\mathrm{~J} /$$ molecule So, P.E. of one mole of \\mathrm{H}_{2}$$ molecules $$',
+    '$$=-87.106 $$\\times 10^{-19} \\times 6.023 \\times 10^{23} \\mathrm{~J}$$',
+    '$$\\begin{aligned}',
+    '& =-524.6490 \\times 10^{4} \\\\',
+    '& =-5246.49 \\mathrm{~kJ} / \\mathrm{mol}^{-1} \\\\',
+    '& \\approx-5246.50 \\mathrm{kJmol}{ }^{-1}',
+    '\\end{aligned}$$',
+  ].join('\n')
+  const healed = healInstituteSolutionMath(raw)
+  const hits = visibleLatexSourceHits(healed)
+  assert.deepEqual(hits, [], `healed Q33 solution has no visible raw LaTeX (got ${JSON.stringify(hits)})\n${healed}`)
 })
 
 resetAll()

@@ -143,11 +143,39 @@ function strongContentSubject(text) {
   return ''
 }
 
+/**
+ * Words of the question a correction would delete. Swapping a structure code for a page crop
+ * must not take the sentence around it ("Structure of phenylalanine and aspartic acid are given
+ * below.", 2024 P1 Chem Q3). Empty when only a few words go.
+ * @param {any} card @param {any} next
+ */
+function droppedPrintedWords(card, next) {
+  const words = (s) =>
+    new Set(
+      String(s ?? '')
+        .replace(/<smiles>[\s\S]*?<\/smiles>/gi, ' ')
+        .replace(/\\includegraphics(?:\[[^\]]*\])?\{[^}]*\}|!\[[^\]]*\]\([^)]*\)|https?:\/\/\S+|\/api\/\S+/g, ' ')
+        .replace(/\$[^$]*\$/g, ' ')
+        .replace(/\\[A-Za-z]+/g, ' ')
+        .toLowerCase()
+        .match(/[a-z]{4,}/g) || [],
+    )
+  const before = words(`${card?.text ?? ''}\n${card?.passageText ?? ''}`)
+  if (before.size < 6) return []
+  const after = words(
+    [next?.text, next?.passageText, ...(Array.isArray(next?.options) ? next.options : [])].join('\n'),
+  )
+  const lost = [...before].filter((w) => !after.has(w))
+  return lost.length >= 3 && lost.length / before.size >= 0.15 ? lost : []
+}
+
 export function officialPyqAutoFixRejectReason(card, draft, ctx = {}) {
   const figure = officialPyqDraftFigureProblem(draft)
   if (figure) return figure
   const next = applyOfficialPyqCardDraft(card, draft)
   if (!String(next.text ?? '').trim()) return 'the corrected question text is empty'
+  const lost = droppedPrintedWords(card, next)
+  if (lost.length) return `the correction drops words printed in the question (${lost.slice(0, 4).join(', ')})`
   // Never save a "fix" that still draws structures from scan codes (Q81 / 2012 P2).
   const draftBlob = [draft?.text, draft?.passageText, ...(Array.isArray(draft?.options) ? draft.options : [])].join('\n')
   if (/<smiles\b/i.test(draftBlob)) {
@@ -291,10 +319,11 @@ function markAttempt(paperId, index, signatures, info) {
  *   onProgress?: (done: number, total: number, label: string) => void,
  *   max?: number,
  *   compare?: typeof compareOfficialPyqCardRemote,
- * }} [opts]
+ *   storedOnly?: boolean,
+ * }} [opts] `storedOnly`: apply only corrections a Compare run already saved; no Gemini, no Mathpix.
  */
 export async function autoFixFlaggedOfficialPyqCards(paperId, opts = {}) {
-  const { signal, onProgress, max = OFFICIAL_PYQ_AUTO_FIX_MAX, compare = compareOfficialPyqCardRemote } = opts
+  const { signal, onProgress, max = OFFICIAL_PYQ_AUTO_FIX_MAX, compare = compareOfficialPyqCardRemote, storedOnly = false } = opts
   let paper = getOfficialPyqPendingPaper(paperId)
   if (!paper) return { ok: false, error: 'Paper not found.' }
   if (String(paper.status) !== 'pending_review') {
@@ -390,7 +419,9 @@ export async function autoFixFlaggedOfficialPyqCards(paperId, opts = {}) {
   // Empty seats solutions OCR never had: Mathpix the attached original PDF and fill
   // only real gaps (never invent). Auto-fix used to skip this and leave 53/57 forever.
   try {
-    const emptyStems = listOfficialPyqSavedPdfHealGaps(paper.questions).filter((g) => g.kind === 'empty_stem')
+    const emptyStems = storedOnly
+      ? []
+      : listOfficialPyqSavedPdfHealGaps(paper.questions).filter((g) => g.kind === 'empty_stem')
     if (emptyStems.length && String(paper.status) === 'pending_review') {
       onProgress?.(0, 1, 'Auto-fix · Filling empty questions from the original PDF…')
       const pdfHeal = await maybeAutoHealOfficialPyqGapsFromSavedPdf(paperId, {
@@ -447,7 +478,9 @@ export async function autoFixFlaggedOfficialPyqCards(paperId, opts = {}) {
     const structureRetry =
       Boolean(officialPyqScanStructureReason(card)) &&
       (Number(card?.autoFix?.structureTries) || 0) < OFFICIAL_PYQ_AUTO_FIX_STRUCTURE_TRIES
-    if (officialPyqCardHumanEdited(card) && !keyOnly.has(goTo) && !structureRetry) {
+    if (storedOnly && !storedNewerCorrection(card) && !(keyOnly.has(goTo) && storedKeyPatch(card))) {
+      out.notTried.push(goTo)
+    } else if (officialPyqCardHumanEdited(card) && !keyOnly.has(goTo) && !structureRetry) {
       out.skippedAdminEdited.push(goTo)
     } else if (
       alreadyTried(card, keyOnly.has(goTo)) &&
@@ -460,7 +493,7 @@ export async function autoFixFlaggedOfficialPyqCards(paperId, opts = {}) {
     else todo.push(goTo)
   }
   const run = todo.slice(0, Math.max(0, max))
-  out.notTried = todo.slice(run.length)
+  out.notTried = [...out.notTried, ...todo.slice(run.length)]
   for (let i = 0; i < run.length; i += 1) {
     if (signal?.aborted) return { ...out, ok: false, aborted: true, error: 'Stopped.' }
     const goTo = run[i]
@@ -574,6 +607,9 @@ export async function autoFixFlaggedOfficialPyqCards(paperId, opts = {}) {
     if (keyOnStore || stored) {
       compared = stored || officialPyqCurrentCompare(card)
       result = { verdict: String(compared?.verdict ?? 'differs'), differences: compared?.differences, pages: compared?.pages }
+    } else if (storedOnly) {
+      out.notTried.push(goTo)
+      continue
     } else {
       try {
         result = await compare(paperId, index, liveCard, { signal })

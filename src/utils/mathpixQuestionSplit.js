@@ -540,7 +540,10 @@ function stripKeyLeak(opt) {
     .replace(/\\\$\s*\\+\s*\\hline[\s\S]*$/gi, '')
     .replace(/\\hline\s*(?:\\end\{tabular\})?[\s\S]*$/gi, '')
     .replace(/\\end\{tabular\}[\s\S]*$/gi, '')
+    // A printed second line "Set - II: …" / "Statement II: …" keeps its own line (2024 P1 Chem Q4).
+    .replace(/\s*\n\s*(?=(?:Set|Statement|Column|List)\s*[-–]?\s*(?:I{1,3}|IV|[1-4])\s*:)/g, '\u0000')
     .replace(/\s+/g, ' ')
+    .replace(/\u0000/g, '\n')
     .trim()
 }
 

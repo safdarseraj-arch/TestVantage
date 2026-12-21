@@ -75,7 +75,7 @@ export function repairMatchListOcrGlitches(text) {
  * @param {unknown} text
  */
 export function looksLikeMatchAnswerKey(text) {
-  const t = String(text ?? '')
+  const t = String(text ?? '').replace(/\\mathrm\s*\{\s*([PQRS])\s*\}/g, '$1')
   const pairs =
     t.match(
       /\(\s*[PQRS]\s*\)\s*(?:\$+\s*)?(?:\\rightarrow|→|->)\s*(?:\$+\s*)?\(?\s*[1-5]/gi,
@@ -107,6 +107,7 @@ export function normalizeMatchAnswerKey(text) {
     /\$\s*(\(\s*[PQRS]\s*\)\s*(?:\\rightarrow|→|->)\s*\(\s*[1-5]\s*\))\s*\$/gi,
     '$1',
   )
+  s = s.replace(/\\q?quad\b\s*/g, ' ')
   s = s.replace(/\\rightarrow/g, '→')
   s = s.replace(/→\s*(?=\()/g, '→ ')
   s = s.replace(/\\mathrm\s*\{([^}]*)\}/g, '$1')
@@ -225,6 +226,46 @@ function separateInterleavedRomanLetters(src) {
   ].filter(Boolean).join('\n\n')
 }
 
+/**
+ * Lists already split, but each List-II row still holds the end of its List-I sentence:
+ * "(P) … with all entries in T" / "(1) 1 such that … for all i, j, is" (2024 P1 Math Q14).
+ * Row k of List-II gives its leftover back to row k of List-I when that row stops mid-sentence
+ * and the leftover ends like a question ("…, is"). A doubled "List - I" heading is dropped.
+ * @param {string} text
+ */
+export function rejoinListIRowsSplitIntoListII(text) {
+  let src = String(text ?? '').replace(
+    /(^|\n)[ \t]*List\s*[-–]?\s*I[ \t]*\n(?:[ \t]*\n)+(?=[ \t]*List\s*[-–]?\s*I[ \t]*\n)/g,
+    '$1',
+  )
+  const lines = src.split('\n')
+  const headAt = (re) => lines.findIndex((l) => re.test(l))
+  const iHead = headAt(/^\s*List\s*[-–]?\s*I\s*$/)
+  const iiHead = headAt(/^\s*List\s*[-–]?\s*II\s*$/)
+  if (iHead < 0 || iiHead <= iHead) return src
+  const rowsOf = (from, to, re) => {
+    const out = []
+    for (let i = from; i < to; i += 1) if (re.test(lines[i])) out.push(i)
+    return out
+  }
+  const rowsI = rowsOf(iHead + 1, iiHead, /^\s*\(\s*[PQRS]\s*\)\s*\S/)
+  const rowsII = rowsOf(iiHead + 1, lines.length, /^\s*\(\s*[1-5]\s*\)\s*\S/)
+  const moves = []
+  rowsI.forEach((li, k) => {
+    const lii = rowsII[k]
+    if (lii == null || /[.?:;]\s*$/.test(lines[li])) return
+    const m = lines[lii].match(/^(\s*\(\s*[1-5]\s*\)\s*)(\$[^$\n]{1,24}\$|[^\s$]{1,12})\s+([a-z$\\].*)$/)
+    if (!m || !/(?:\bis|\bare|\bequals?|\bis equal to)\s*[.:]?\s*$/.test(m[3])) return
+    moves.push({ li, lii, head: `${m[1]}${m[2]}`, rest: m[3].trim() })
+  })
+  if (moves.length < 2) return src
+  for (const mv of moves) {
+    lines[mv.li] = `${lines[mv.li].trimEnd()} ${mv.rest}`
+    lines[mv.lii] = mv.head
+  }
+  return lines.join('\n')
+}
+
 export function separateInterleavedMatchColumns(text) {
   const src = unwrapTextWrappedListNumbers(text)
   // Do not rebuild "(P) → (5), (Q) → (4)" into List-I (P)→(Q) and List-II (5)(4).
@@ -304,6 +345,28 @@ export function separateInterleavedMatchColumns(text) {
         orphans.push(block)
       }
     }
+  }
+
+  // A two-column row read as one line: "(P) … with all entries in T (1) 1 such that …, is"
+  // (2024 P1 Math Q14). The List-II value is the one short token after the number; the rest
+  // finishes the List-I sentence and goes back on its row.
+  let rowBefore = null
+  for (const item of items) {
+    if (item.kind === 'letter') {
+      rowBefore = item
+      continue
+    }
+    const split = item.body.match(/^(\$[^$\n]{1,24}\$|[^\s$]{1,12})\s+([a-z$\\][\s\S]*)$/)
+    if (
+      rowBefore &&
+      split &&
+      !/[.?:;]\s*$/.test(rowBefore.body) &&
+      /(?:\bis|\bare|\bequals?|\bis equal to)\s*[.:]?\s*$/.test(split[2])
+    ) {
+      rowBefore.body = `${rowBefore.body} ${split[2].trim()}`
+      item.body = split[1]
+    }
+    rowBefore = null
   }
 
   let intro = src.slice(0, stream[0].start)

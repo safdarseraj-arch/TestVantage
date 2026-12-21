@@ -39,6 +39,7 @@ import { visibleLatexSourceHits } from './visibleLatexSource.js'
 import {
   instituteOptionOrder,
   instituteOptionsOf,
+  lineLabelledLetterOptions,
   mapInstituteAnswerLetters,
   matchInstituteEntries,
   repairInstituteCardOptions,
@@ -76,6 +77,12 @@ import { keepMathpixPicturesLocal, mathpixPictureLinksIn } from './mathpixLocalP
 import { isOriginalCropUrl, keepOriginalPageFigures, ORIGINAL_CROP_URL_PREFIX } from './mathpixMedia.js'
 import { recoverOptionsFromStem } from './mathpixQuestionSplit.js'
 import { applyCheapOfficialPyqCardRepairs } from './officialPyqCheapLocalRepair.js'
+import {
+  flattenTabularMatchLists,
+  parseMatchingListForDisplay,
+  rewriteLatexItemLabels,
+} from './parseMatchingListDisplay.js'
+import { tidyMatchListText } from './matchListTidy.js'
 
 const ANSWER_FIELDS = [
   'correctIndex',
@@ -983,10 +990,66 @@ function withQuestionFiguresBeforeOptions(stem, questionText, options) {
   return `${String(stem ?? '').trim()}\n${missing.join('\n')}`.trim()
 }
 
+/**
+ * The stem of a match-list question whose List-I / List-II rows sit above "(A)"–"(D)"
+ * options, as "\item[(P)] …" / "\item[(1)] …" items (2024 P1 Math Q16) or a one-page
+ * tabular (Math Q15, Chem Q17). Cutting at the first itemize lost both lists, and the
+ * raw tabular did not draw. Empty when the rows do not come out clean.
+ * @param {string} text
+ */
+function bookletItemListStem(text) {
+  const run = lineLabelledLetterOptions(text)
+  if (!run) return ''
+  const head = text.slice(0, run.start)
+  const rowRe = /\\item\s*\[\s*\(\s*([PQRS1-5])\s*\)\s*\]/g
+  const rows = [...head.matchAll(rowRe)]
+  const listI = new Set(rows.filter((m) => /[PQRS]/.test(m[1])).map((m) => m[1]))
+  const listII = new Set(rows.filter((m) => /\d/.test(m[1])).map((m) => m[1]))
+  const tables = head.match(/\\begin\{tabular\}/g) || []
+  const tableAt = head.search(/\\begin\{tabular\}/)
+  // Every row inside the one table: a page break that parks (S) / (4) after it (2024 P1 Chem Q16)
+  // reads (5) with two structures, so that card keeps its table.
+  const afterTable = head.slice(head.search(/\\end\{tabular\}/) + 1)
+  const oneTable =
+    tables.length === 1 &&
+    /\\hline\s*\(\s*P\s*\)\s*&/.test(head) &&
+    /&\s*\(\s*1\s*\)\s*&/.test(head) &&
+    !/(?:^|\n)[ \t]*(?:\\item\s*\[\s*)?\(\s*(?:[PQRS]|[1-5])\s*\)/.test(afterTable)
+  const itemLists = listI.size >= 2 && listII.size >= 2
+  if (!itemLists && !oneTable) return ''
+  const parsed = parseMatchingListForDisplay(
+    tidyMatchListText(rewriteLatexItemLabels(flattenTabularMatchLists(head))),
+  )
+  if (!(parsed?.listI?.length >= 2) || !(parsed?.listII?.length >= 2)) return ''
+  const leftover = /&|\\hline|\\(?:begin|end)\{(?:tabular|itemize|enumerate)\}/
+  const rowText = (r) =>
+    String(r?.text ?? '').replace(/\\includegraphics(?:\[[^\]]*\])?\{[^}]*\}|!\[[^\]]*\]\([^)]*\)|https?:\/\/\S+/g, ' ')
+  if ([...parsed.listI, ...parsed.listII].some((r) => leftover.test(rowText(r)))) return ''
+  const firstRow = itemLists ? /** @type {number} */ (rows[0].index) : tableAt
+  const envAt = itemLists ? head.slice(0, firstRow).search(/\\begin\{(?:itemize|enumerate)\}\s*$/i) : -1
+  const intro = head
+    .slice(0, envAt >= 0 ? envAt : firstRow)
+    .replace(/\\(?:begin|end)\{(?:itemize|enumerate)\}/gi, ' ')
+    .replace(/(?:\s*\n[ \t]*(?:List|Column)\s*[-–]?\s*I{1,2}[ \t]*)+\s*$/i, '')
+    .trim()
+  const block = (title, list) =>
+    `${title}\n${list.map((r) => `${r.label} ${String(r.text ?? '').trim()}`.trim()).join('\n')}`
+  return [
+    intro,
+    block(parsed.listITitle || 'List-I', parsed.listI),
+    block(parsed.listIITitle || 'List-II', parsed.listII),
+    String(parsed.outro || '').trim(),
+  ]
+    .filter(Boolean)
+    .join('\n\n')
+}
+
 function instituteStemOnlyText(questionText, options) {
   let text = String(questionText ?? '')
     .replace(/^\*{0,2}\s*\d{1,3}\s*[.):\-]?\s*/, '')
     .trim()
+  const itemLists = bookletItemListStem(text)
+  if (itemLists) return itemLists.replace(/[ \t]+\n/g, '\n').replace(/\n{3,}/g, '\n\n').trim()
   // Cut option blocks even when peel failed — still drop bare "Options." / (1)–(4) / itemize tails.
   let cutAt = -1
   const cutCandidates = [
@@ -1567,6 +1630,29 @@ export function realignOfficialPyqCardsFromInstituteOcr(paperId, opts = {}) {
       filledOpts >= 1 &&
       bookletOverlap(optWords(cur?.options), optWords(built.options)) < 0.34 &&
       bookletOverlap(optWords(built.options), optWords(cur?.options)) < 0.34
+    // List-I rows taken from another question (2024 P1 Math Q16 showed Q14's matrices rows).
+    const listIRows = (s) =>
+      [...String(s ?? '').matchAll(/(?:^|\n)[ \t]*\(\s*[PQRS]\s*\)[ \t]*([^\n]*)/g)].map((m) => m[1]).join('\n')
+    const haveRows = listIRows(haveStem)
+    const builtRows = listIRows(built.text)
+    const wrongListRows =
+      bookletWords(builtRows).length >= 4 &&
+      bookletWords(haveRows).length >= 4 &&
+      bookletOverlap(haveRows, builtRows) < 0.34 &&
+      bookletOverlap(builtRows, haveRows) < 0.34
+    // "(2) $\sqrt{5}\n(3) (-2$, 6)": one inline formula runs into the next list row (2024 P1 Math Q15).
+    const rowSpanningMath = (s) => /\$[^$\n]+\n[ \t]*\(\s*(?:[PQRS]|[1-5])\s*\)[^$\n]*\$/.test(String(s ?? ''))
+    const mathAcrossRows = rowSpanningMath(haveStem) && !rowSpanningMath(built.text)
+    // A raw List-I / List-II tabular does not draw on the card; the booklet gives clean rows.
+    const tableListsFlattened =
+      /\\begin\{tabular\}/.test(haveStem) &&
+      !/\\begin\{tabular\}/.test(String(built.text ?? '')) &&
+      /(?:^|\n)[ \t]*\(\s*P\s*\)\s+\S/.test(String(built.text ?? '')) &&
+      /(?:^|\n)[ \t]*\(\s*1\s*\)\s+\S/.test(String(built.text ?? ''))
+    // The printed key glued onto an option ("… H2O {Ans. (C)", 2024 P1 Chem Q4).
+    const keyInOption = (opts) =>
+      (Array.isArray(opts) ? opts : []).some((o) => /\bAns\.\s*\(?[A-D1-9]\b/.test(String(o ?? '')))
+    const gluedKeyOpts = builtOpts >= 3 && keyInOption(cur?.options) && !keyInOption(built.options)
     const flatVectors =
       /\\overrightarrow\b/.test(wantStem) &&
       /\\overline\b/.test(haveStem) &&
@@ -1612,6 +1698,10 @@ export function realignOfficialPyqCardsFromInstituteOcr(paperId, opts = {}) {
       missingOpts ||
       figureOptsMissing ||
       wrongOpts ||
+      wrongListRows ||
+      mathAcrossRows ||
+      tableListsFlattened ||
+      gluedKeyOpts ||
       flatVectors ||
       truncated ||
       missingStemFigs ||

@@ -6,6 +6,7 @@
 import { getOfficialPyqExamLabel } from '../data/officialPyqSources.js'
 import { alignQuestionsToAdminFactSlots } from './officialPyqAdminFacts.js'
 import {
+  deleteOfficialPyqPapersFromIdb,
   readOfficialPyqPapersFromIdb,
   writeOfficialPyqPapersToIdb,
 } from './officialPyqPendingIdb.js'
@@ -16,6 +17,8 @@ export const OFFICIAL_PYQ_PENDING_BACKUP_KEY = 'testvantage-official-pyq-pending
 export const OFFICIAL_PYQ_PENDING_LIST_KEY = 'testvantage-official-pyq-pending-list'
 /** One paper’s questions (no OCR blob) so Open does not JSON.parse the fat store. */
 export const OFFICIAL_PYQ_PENDING_PAPER_KEY_PREFIX = 'testvantage-official-pyq-pending-item:'
+/** Papers the admin removed, so IndexedDB / item-key / session backups never bring them back. */
+export const OFFICIAL_PYQ_PENDING_REMOVED_KEY = 'testvantage-official-pyq-pending-removed'
 
 /**
  * pending_review → approved (reviewed, not shown to students) → published (final ids, served).
@@ -615,6 +618,85 @@ function forgetAllPaperRecords() {
   }
 }
 
+const REMOVED_TOMBSTONE_LIMIT = 500
+
+/** @returns {{ ids: Record<string, number>, sittings: Record<string, number> }} */
+function readRemovedTombstones() {
+  try {
+    if (typeof localStorage === 'undefined') return { ids: {}, sittings: {} }
+    const data = JSON.parse(localStorage.getItem(OFFICIAL_PYQ_PENDING_REMOVED_KEY) || 'null')
+    return {
+      ids: data?.ids && typeof data.ids === 'object' ? data.ids : {},
+      sittings: data?.sittings && typeof data.sittings === 'object' ? data.sittings : {},
+    }
+  } catch {
+    return { ids: {}, sittings: {} }
+  }
+}
+
+/** Keep only the newest entries so the record stays small. */
+function newestEntries(map) {
+  const entries = Object.entries(map).sort((a, b) => Number(b[1]) - Number(a[1]))
+  return Object.fromEntries(entries.slice(0, REMOVED_TOMBSTONE_LIMIT))
+}
+
+/**
+ * Remember removed papers by id and by sitting. A sitting entry hides every older copy of
+ * that sitting (IndexedDB still holds earlier uploads under other ids); a copy uploaded
+ * after the removal has a newer importedAt and stays.
+ * @param {OfficialPyqPendingPaper[]} papers
+ */
+function rememberRemovedPapers(papers) {
+  const list = (Array.isArray(papers) ? papers : []).filter((p) => p?.id)
+  if (!list.length) return
+  const now = Date.now()
+  const tomb = readRemovedTombstones()
+  for (const paper of list) {
+    tomb.ids[String(paper.id)] = now
+    tomb.sittings[officialPyqSittingKey(paper)] = now
+  }
+  try {
+    if (typeof localStorage === 'undefined') return
+    localStorage.setItem(
+      OFFICIAL_PYQ_PENDING_REMOVED_KEY,
+      JSON.stringify({ ids: newestEntries(tomb.ids), sittings: newestEntries(tomb.sittings) }),
+    )
+  } catch {
+    /* IndexedDB rows are still deleted below */
+  }
+}
+
+/** @param {string} id */
+function forgetRemovedPaperId(id) {
+  const tomb = readRemovedTombstones()
+  const key = String(id ?? '')
+  if (!(key in tomb.ids)) return
+  delete tomb.ids[key]
+  try {
+    localStorage.setItem(OFFICIAL_PYQ_PENDING_REMOVED_KEY, JSON.stringify(tomb))
+  } catch {
+    /* ignore */
+  }
+}
+
+/**
+ * Drop papers the admin removed. Published papers are never hidden here.
+ * @template {{ id?: unknown, status?: unknown, importedAt?: unknown }} T
+ * @param {T[]} papers
+ * @param {{ ids: Record<string, number>, sittings: Record<string, number> }} [tomb]
+ * @returns {T[]}
+ */
+function withoutRemovedPapers(papers, tomb = readRemovedTombstones()) {
+  const list = Array.isArray(papers) ? papers : []
+  if (!Object.keys(tomb.ids).length && !Object.keys(tomb.sittings).length) return list
+  return list.filter((p) => {
+    if (!p?.id || officialPyqPaperIsPublished(p)) return true
+    if (String(p.id) in tomb.ids) return false
+    const removedAt = Number(tomb.sittings[officialPyqSittingKey(/** @type {any} */ (p))])
+    return !(removedAt > 0 && (Number(p.importedAt) || 0) < removedAt)
+  })
+}
+
 /** @param {OfficialPyqPendingPaper | OfficialPyqPendingSummary} paper */
 export function officialPyqPaperToSummary(paper) {
   return paperToSummary(paper)
@@ -891,6 +973,11 @@ function mergePaperListsById(base, extra) {
     const nextQ = Array.isArray(p.questions) ? p.questions.length : 0
     const prevOcr = String(prev.preparedText ?? '').trim().length
     const nextOcr = String(p.preparedText ?? '').trim().length
+    // A published row keeps its own questions and status; an older copy only lends its scan text.
+    if (officialPyqPaperIsPublished(prev)) {
+      if (nextOcr > prevOcr) byId.set(id, { ...prev, preparedText: p.preparedText, hasOcr: true })
+      continue
+    }
     if (nextQ > prevQ || (nextQ >= prevQ && nextOcr > prevOcr)) byId.set(id, { ...prev, ...p })
     else if (nextOcr > prevOcr) byId.set(id, { ...prev, preparedText: p.preparedText, hasOcr: true })
   }
@@ -900,8 +987,9 @@ function mergePaperListsById(base, extra) {
 function loadRoot() {
   if (memoryRoot) return memoryRoot
   const persisted = readPersistedRoot()
-  const fromItems = collectOfficialPyqPapersFromItemKeys()
-  const merged = mergePaperListsById(persisted.papers, fromItems)
+  const tomb = readRemovedTombstones()
+  const fromItems = withoutRemovedPapers(collectOfficialPyqPapersFromItemKeys(), tomb)
+  const merged = mergePaperListsById(withoutRemovedPapers(persisted.papers, tomb), fromItems)
   const papers = normalizeOfficialPyqPendingPapers(merged)
   memoryRoot = { papers, updatedAt: persisted.updatedAt || Date.now() }
   rebuildSummariesFromPapers(papers, memoryRoot.updatedAt)
@@ -1020,7 +1108,7 @@ export function hydrateOfficialPyqPendingSummariesIfEmpty() {
     return rebuildSummariesFromPapers(memoryRoot.papers, memoryRoot.updatedAt)
   }
   // Fat root empty but item keys still hold papers (quota truncated the aggregate).
-  const fromItems = collectOfficialPyqPapersFromItemKeys()
+  const fromItems = withoutRemovedPapers(collectOfficialPyqPapersFromItemKeys())
   if (fromItems.length) {
     const papers = normalizeOfficialPyqPendingPapers(fromItems)
     memoryRoot = { papers, updatedAt: Date.now() }
@@ -1037,6 +1125,33 @@ export function hydrateOfficialPyqPendingSummariesIfEmpty() {
 }
 
 /**
+ * IndexedDB rows that may rejoin the queue. Removed papers, and older copies of a sitting
+ * the queue already holds under another id, are deleted from IndexedDB instead: they are
+ * leftovers of a remove + re-upload and would otherwise replace the new upload.
+ * @param {OfficialPyqPendingPaper[]} currentPapers
+ * @param {object[]} idbPapers
+ * @returns {OfficialPyqPendingPaper[]}
+ */
+function liveIdbPapers(currentPapers, idbPapers) {
+  const rows = /** @type {OfficialPyqPendingPaper[]} */ (Array.isArray(idbPapers) ? idbPapers : [])
+  const notRemoved = new Set(withoutRemovedPapers(rows))
+  const currentIds = new Set(currentPapers.map((p) => String(p.id)))
+  const currentSittings = new Set(currentPapers.map((p) => officialPyqSittingKey(p)))
+  /** @type {string[]} */
+  const dead = []
+  const live = rows.filter((p) => {
+    const id = String(p.id)
+    const ghost =
+      !notRemoved.has(p) ||
+      (!currentIds.has(id) && !officialPyqPaperIsPublished(p) && currentSittings.has(officialPyqSittingKey(p)))
+    if (ghost) dead.push(id)
+    return !ghost
+  })
+  if (dead.length) void deleteOfficialPyqPapersFromIdb(dead)
+  return live
+}
+
+/**
  * Restore the approval queue from IndexedDB when localStorage is empty/stale.
  * Call once on Official PYQ Pending mount (before the public snapshot seed).
  * @returns {Promise<{ recovered: boolean, count: number }>}
@@ -1045,7 +1160,8 @@ export async function restoreOfficialPyqPendingFromIdbIfNeeded() {
   if (typeof window === 'undefined') return { recovered: false, count: 0 }
   try {
     const current = loadRoot()
-    const idb = await readOfficialPyqPapersFromIdb()
+    const idbRead = await readOfficialPyqPapersFromIdb()
+    const idb = idbRead ? { ...idbRead, papers: liveIdbPapers(current.papers, idbRead.papers) } : null
     if (!idb?.papers?.length) {
       if (current.papers.length) {
         void writeOfficialPyqPapersToIdb(current.papers, current.updatedAt)
@@ -1067,10 +1183,12 @@ export async function restoreOfficialPyqPendingFromIdbIfNeeded() {
           String(p.preparedText ?? '').trim().length < 80 &&
           String(full.preparedText ?? '').trim().length >= 80
         const needQ =
+          !officialPyqPaperIsPublished(p) &&
           (Array.isArray(full.questions) ? full.questions.length : 0) >
-          (Array.isArray(p.questions) ? p.questions.length : 0)
+            (Array.isArray(p.questions) ? p.questions.length : 0)
         if (!needOcr && !needQ) return p
         touched = true
+        if (officialPyqPaperIsPublished(p)) return { ...p, preparedText: String(full.preparedText ?? ''), hasOcr: true }
         return {
           ...p,
           ...full,
@@ -1469,6 +1587,7 @@ export function addOfficialPyqPendingPaper(input) {
     return updated
   }
 
+  forgetRemovedPaperId(draft.id)
   root.papers.unshift(draft)
   saveRoot({ papers: root.papers, updatedAt: now })
   return draft
@@ -1563,7 +1682,20 @@ export function updateOfficialPyqPendingPaper(id, updates) {
   const idx = root.papers.findIndex((p) => p.id === id)
   if (idx === -1) return null
   const prev = root.papers[idx]
+  const prevPublished = officialPyqPaperIsPublished(prev)
+  // A published paper leaves only through Unpublish (→ approved). A stale pending copy
+  // saved over it must not move it back to Pending or Rejected, nor carry its questions in.
+  if (
+    prevPublished &&
+    updates &&
+    Object.prototype.hasOwnProperty.call(updates, 'status') &&
+    !officialPyqQuestionsArePublishedLocked({ status: updates.status })
+  ) {
+    const { status: _staleStatus, ...rest } = updates
+    updates = rest
+  }
   const unlocking =
+    !prevPublished &&
     updates &&
     Object.prototype.hasOwnProperty.call(updates, 'status') &&
     !officialPyqQuestionsArePublishedLocked({ status: updates.status })
@@ -1670,15 +1802,24 @@ export function updateOfficialPyqPendingPapersMeta(patchById) {
 /** @param {string} id */
 export function removeOfficialPyqPendingPaper(id) {
   const root = loadRoot()
+  const removed = root.papers.filter((p) => p.id === id)
   const next = root.papers.filter((p) => p.id !== id)
-  if (next.length === root.papers.length) return false
+  if (!removed.length) return false
   try {
     saveRoot({ papers: next, updatedAt: Date.now() })
   } catch {
     return false
   }
-  forgetPaperRecords([id])
+  forgetRemovedPapers(removed)
   return true
+}
+
+/** Remove papers from every store: memory, item keys, IndexedDB, and future restores. */
+function forgetRemovedPapers(papers) {
+  rememberRemovedPapers(papers)
+  const ids = papers.map((p) => String(p.id))
+  forgetPaperRecords(ids)
+  void deleteOfficialPyqPapersFromIdb(ids)
 }
 
 /**
@@ -1688,7 +1829,7 @@ export function removeOfficialPyqPendingPaper(id) {
 export function removeOfficialPyqPendingSitting(match) {
   const key = officialPyqSittingKey(match)
   const root = loadRoot()
-  const removedIds = root.papers.filter((p) => officialPyqSittingKey(p) === key).map((p) => p.id)
+  const removedPapers = root.papers.filter((p) => officialPyqSittingKey(p) === key)
   const next = root.papers.filter((p) => officialPyqSittingKey(p) !== key)
   const removed = root.papers.length - next.length
   if (!removed) return { ok: false, removed: 0 }
@@ -1701,7 +1842,7 @@ export function removeOfficialPyqPendingSitting(match) {
       error: e instanceof Error ? e.message : 'Could not save after remove.',
     }
   }
-  forgetPaperRecords(removedIds)
+  forgetRemovedPapers(removedPapers)
   return { ok: true, removed }
 }
 

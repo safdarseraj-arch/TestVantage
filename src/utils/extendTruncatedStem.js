@@ -1004,7 +1004,8 @@ function contextAroundUrl(hay, url) {
 function stripUrlFromStem(text, url) {
   let s = String(text ?? '')
   const u = String(url ?? '')
-  if (!u) return s
+  // Never strip original PDF page crops cut by the admin or Compare — they never appear in Mathpix OCR.
+  if (!u || /\/api\/official-pyq\/original\/crops\//i.test(u)) return s
   const esc = u.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
   s = s.replace(new RegExp(`\\\\includegraphics(?:\\[[^\\]]*\\])?\\{${esc}\\}`, 'gi'), '')
   s = s.replace(new RegExp(`!\\[[^\\]]*\\]\\(\\s*${esc}[^)]*\\)`, 'gi'), '')
@@ -1251,6 +1252,7 @@ function dropStolenSolutionFiguresBySpan(solution, source, printedNumber, map, s
   for (const url of urls) {
     if (isOriginalCropUrl(url)) continue
     if (urlInsideThisSolutionBlock(src, url, t)) continue
+    if (urlBetweenAnswerAndSolution(src, url)) continue
     if (solutionLocallyOwnsUrl(t, url)) continue
     const atInSpan = span.length >= 80 ? indexOfMathpixUrl(span, url) : 0
     // End-section Sol. crops are often outside the stem span — only drop when
@@ -1486,6 +1488,32 @@ function urlInsideThisSolutionBlock(src, url, solution) {
 }
 
 /**
+ * Booklet layout "Ans. C / picture / Sol. …": a picture printed between this question's
+ * answer line and its Sol. marker is the start of the working, not the stem's drawing.
+ */
+function urlBetweenAnswerAndSolution(src, url) {
+  const t = String(src ?? '')
+  const at = indexOfMathpixUrl(t, url)
+  if (at < 0) return false
+  const markup = /!\[[^\]]*\]\([^)]*\)|\\includegraphics(?:\[[^\]]*\])?\{[^}]*\}/g
+  const before = t.slice(Math.max(0, at - 600), at)
+  let lastAns = null
+  for (const m of before.matchAll(/(?:^|\n)[ \t]*(?:\\item\s*\[\s*\]\s*)?\*?\s*Ans(?:wer)?\s*[.:][^\n]*/gi)) lastAns = m
+  if (!lastAns) return false
+  const gap = before
+    .slice(lastAns.index + lastAns[0].length)
+    .replace(markup, ' ')
+    .replace(/!\[[^\]]*\]\(\s*$|\\includegraphics(?:\[[^\]]*\])?\{\s*$/, '')
+  if (gap.trim()) return false
+  const rest = t
+    .slice(at, at + 1200)
+    .replace(/^[^\s)}]*[)}]?/, '')
+    .replace(markup, ' ')
+    .trimStart()
+  return /^(?:\\item\s*\[\s*\]\s*)?(?:Sol\.|Solution\s*:)/i.test(rest)
+}
+
+/**
  * S2 Q36 two-column glue: CDN crop in Sol. that OCR places nearer the next
  * question marker (37. / \\item[37.] / *37.) than this card's Sol., or past
  * that marker / inside the next stem before its Sol.
@@ -1555,6 +1583,7 @@ function dropStolenSolutionFigures(solution, source, printedNumber, map, stemPro
   for (const url of urls) {
     if (isOriginalCropUrl(url)) continue
     if (urlInsideThisSolutionBlock(src, url, t)) continue
+    if (urlBetweenAnswerAndSolution(src, url)) continue
     // Worked Sol. that names the drawing keeps its own crop (2022 P1 Q3 Venn, Q51 graphs).
     if (solutionLocallyOwnsUrl(t, url)) continue
     const inSpan = span.length >= 80 ? indexOfMathpixUrl(span, url) >= 0 : true
@@ -2219,7 +2248,9 @@ function restoreListTwoSmilesFromSource(stem, source) {
     extractMathpixImageUrls(iAt0 >= 0 && iiAt0 > iAt0 ? text.slice(iAt0, iiAt0) : text)
       .map((u) => String(u).split('?')[0]),
   )
-  const iiForeign = extractMathpixImageUrls(listTwo0).filter((u) => !iFiles.has(String(u).split('?')[0]))
+  const iiForeign = extractMathpixImageUrls(listTwo0).filter(
+    (u) => !/\/api\/official-pyq\/original\/crops\//i.test(u) && !iFiles.has(String(u).split('?')[0]),
+  )
   let working = text
   if (iiForeign.length && iFiles.size) {
     for (const url of iiForeign) {

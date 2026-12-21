@@ -120,6 +120,31 @@ export async function writeOfficialPyqPapersToIdb(papers, updatedAt = Date.now()
 }
 
 /**
+ * Drop paper rows for good. writeOfficialPyqPapersToIdb only puts rows, so a removed
+ * paper stays here until it is deleted and would be merged back on the next restore.
+ * @param {Iterable<string>} ids
+ * @returns {Promise<boolean>}
+ */
+export async function deleteOfficialPyqPapersFromIdb(ids) {
+  const list = [...new Set([...(ids ?? [])].map((id) => String(id ?? '').trim()).filter(Boolean))]
+  if (!list.length) return true
+  try {
+    const db = await openDb()
+    await new Promise((resolve, reject) => {
+      const tx = db.transaction(PAPER_STORE, 'readwrite')
+      tx.oncomplete = () => resolve()
+      tx.onerror = () => reject(tx.error ?? new Error('IndexedDB delete failed'))
+      const paperStore = tx.objectStore(PAPER_STORE)
+      for (const id of list) paperStore.delete(id)
+    })
+    db.close()
+    return true
+  } catch {
+    return false
+  }
+}
+
+/**
  * @returns {Promise<{ papers: object[], updatedAt: number } | null>}
  */
 export async function readOfficialPyqPapersFromIdb() {

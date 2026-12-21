@@ -14,6 +14,7 @@ import {
   optionsLookLikeMatchAnswers,
   placeAsShownFiguresIntoListIRows,
   placeAsShownStemFigureBeforeLists,
+  rejoinListIRowsSplitIntoListII,
   rewriteLatexItemLabels,
   separateInterleavedMatchColumns,
   stripUnlabeledListTwoDump,
@@ -112,7 +113,7 @@ export function sanitizeStemForDisplay(text, options = []) {
     t = normalizeBrokenMathpixGraphics(t)
     t = stripRepeatedQuestionNumberPrefix(t)
     t = rewriteLatexItemLabels(t)
-    t = separateInterleavedMatchColumns(t)
+    t = rejoinListIRowsSplitIntoListII(separateInterleavedMatchColumns(t))
     t = normalizeMatchAnswerKey(t)
     t = repairSmashedPiecewiseCases(t)
     t = repairOrphanPiecewiseArray(t)

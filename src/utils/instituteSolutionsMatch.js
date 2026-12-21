@@ -315,8 +315,53 @@ function mergeTrailingLetterOptions(text, out) {
   return next
 }
 
+/**
+ * The last complete (A)–(D) run printed at line starts ("\item[(A)] …" or "(A) …"), or null.
+ * A match-list question prints its List-II as "(1)"–"(5)" items or table cells before the
+ * options (2024 P1 Math Q16/Q17, Physics Q15); those must not be read as the options.
+ * Null when a line-start "(1)"–"(4)" run follows, so statements (A)–(D) with
+ * "(1) A and B only" choices keep their digit options.
+ * `start` is where the (A) line begins.
+ * @param {unknown} question
+ * @returns {{ start: number, options: string[] } | null}
+ */
+export function lineLabelledLetterOptions(question) {
+  const text = String(question ?? '')
+  const labelRe = /(?:^|\n)[ \t]*(?:\\item\s*\[\s*)?\(\s*([A-Da-d])\s*\)(?:\s*\])?[ \t]*/g
+  const labels = [...text.matchAll(labelRe)]
+  let start = -1
+  for (let i = labels.length - 4; i >= 0; i -= 1) {
+    if (labels.slice(i, i + 4).every((m, k) => m[1].toUpperCase() === 'ABCD'[k])) {
+      start = i
+      break
+    }
+  }
+  if (start < 0) return null
+  const run = labels.slice(start, start + 4)
+  const lastAt = /** @type {number} */ (run[3].index) + run[3][0].length
+  const after = text.slice(lastAt)
+  if (/(?:^|\n)[ \t]*(?:\\item\s*\[\s*)?\(\s*[1-4]\s*\)/.test(after.replace(/^[^\n]*/, ''))) return null
+  const out = run.map((m, k) => {
+    const from = /** @type {number} */ (m.index) + m[0].length
+    let body = k < 3 ? text.slice(from, /** @type {number} */ (run[k + 1].index)) : text.slice(from)
+    if (k === 3) {
+      const stop = body.search(
+        /\n\s*(?:\\item\s*\[[^\]]*\]\s*)?(?:Sol\.|Ans\.|Answer\b)|\\(?:begin|end)\{(?:itemize|enumerate)\}|\n\s*\\item\b/i,
+      )
+      if (stop >= 0) body = body.slice(0, stop)
+    }
+    return body
+      .replace(/(?:\s*\\(?:end|begin)\{(?:itemize|enumerate)\})+\s*$/i, '')
+      .trim()
+  })
+  if (!out.every(Boolean)) return null
+  return { start: /** @type {number} */ (run[0].index) + (run[0][0].startsWith('\n') ? 1 : 0), options: out }
+}
+
 export function instituteOptionsOf(question) {
   const text = String(question ?? '')
+  const lettered = lineLabelledLetterOptions(text)
+  if (lettered) return lettered.options
   const env = text.match(/\\begin\{(?:enumerate|itemize)\}([\s\S]*?)\\end\{(?:enumerate|itemize)\}/)
   if (env) {
     // Prefer labelled items "\item[(1)] …" / "\item[(A)] …" so a missing (1) still lands in the right slot.
@@ -497,7 +542,35 @@ export function unlabeledFigureOptions(question) {
   // Four drawings are the options. A question drawing plus four option drawings
   // (2020 P1 Physics Q5) or two question drawings plus four options (Q3) still
   // leaves the last four as A–D.
-  if (figs.length < 4 || figs.length > 6) return null
+  if (figs.length < 4 || figs.length > 6) {
+    // 2024 P1 Chem Q3: 2 stem <smiles> + 4 trailing option <smiles> with no A–D labels.
+    // Four structures alone are the question's compounds when the choices are text
+    // ("I > II > III > IV", 2016 P2 Q23), and an I–IV label between them names a compound.
+    const smiles = [...text.matchAll(/<smiles>[\s\S]*?<\/smiles>/gi)]
+    const romanLabelBetween = (from, to) => /(?:^|\n)[ \t]*\(?\s*(?:I{1,3}|IV)\s*\)?[ \t]*(?=\n|$)/.test(text.slice(from, to))
+    if (smiles.length >= 5 && smiles.length <= 6) {
+      const optSmiles = smiles.slice(-4)
+      const firstS = optSmiles[0].index ?? -1
+      const lastS = optSmiles[3]
+      if (romanLabelBetween(firstS, (lastS.index ?? 0) + lastS[0].length)) return null
+      const afterS = text
+        .slice((lastS.index ?? 0) + lastS[0].length)
+        .replace(/\\(?:begin|end)\{(?:itemize|enumerate)\}/gi, ' ')
+        .replace(/\$[^$]*\$/g, ' ')
+        .replace(/[^A-Za-z]+/g, ' ')
+        .trim()
+      if (firstS >= 20 && !/[A-Za-z]{4,}/.test(afterS)) {
+        const stemS = text
+          .slice(0, firstS)
+          .replace(/\\(?:begin|end)\{(?:itemize|enumerate)\}\s*$/i, '')
+          .trim()
+        if (stemS.length >= 20) {
+          return { stem: stemS, options: optSmiles.map((m) => m[0]) }
+        }
+      }
+    }
+    return null
+  }
   const scheme = figs.length === 4 ? schemeThenMisreadOption(text, figs) : null
   if (scheme) return scheme
   const optionFigs = figs.length === 4 ? figs : figs.slice(-4)

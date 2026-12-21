@@ -228,11 +228,16 @@ function expandQuestionStemNumberPairs(raw) {
 function breakInstituteMarkers(raw) {
   return expandQuestionStemNumberPairs(String(raw ?? ''))
     .replace(/\r\n?/g, '\n')
+    // Mathpix heading "\section*{Ans. (C) \\ Sol.}" (2024 P1 Chem Q4) holds the key and the Sol. marker.
+    .replace(
+      /\\(?:sub)*section\*?\{\s*(Ans\.\s*[^{}\\\n]*?)\s*(?:\\\\\s*)?(Sol\.)?\s*\}/gi,
+      (_, ans, sol) => `\n${ans.trim()}\n${sol ? 'Sol.\n' : ''}`,
+    )
     // "$$ \item[] *Q. 4" / "… \item[] *Q.3" / "Ans. B \item[] Sol."
     .replace(/\\item\s*\[[^\]]*\]\s*(?=\*?Q\.?\s*\d)/gi, '\n\\item[] ')
     .replace(/\\item\s*\[[^\]]*\]\s*(?=Sol\.)/gi, '\n\\item[] ')
     .replace(/([^\n$])(\*{1,2}\s*Q\.?\s*\d{1,3}\b)/g, '$1\n$2')
-    .replace(/([^\n])(Ans\.\s*[A-Da-d1-9](?:\s*,\s*[A-Da-d])*)\s*(?=\\item|Sol\.)/g, '$1\n$2\n')
+    .replace(/([^\n])\{?\s*(Ans\.\s*\(?[A-Da-d1-9]\)?(?:\s*,\s*\(?[A-Da-d]\)?)*)\s*(?=\\item|Sol\.|\n|$)/g, '$1\n$2\n')
 }
 
 function escapeRe(s) {

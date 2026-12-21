@@ -100,7 +100,12 @@ import {
   repairTruncatedSolutionTeX,
 } from './officialPyqCheapLocalRepair.js'
 import { codeOptionsAsPairs, tidyMatchListCard, withoutRepeatedListTwoText } from './matchListTidy.js'
-import { parseMatchingListForDisplay } from './parseMatchingListDisplay.js'
+import {
+  looksLikeMatchAnswerKey,
+  normalizeMatchAnswerKey,
+  parseMatchingListForDisplay,
+  rejoinListIRowsSplitIntoListII,
+} from './parseMatchingListDisplay.js'
 import {
   chapterIsNotAName,
   figureFromAnotherQuestion,
@@ -312,7 +317,28 @@ function hasScrapOption(q) {
   return scrapOpt || leftovers || blank || repeats || cut
 }
 
-export const LOCAL_QUALITY_REVISION = 68
+export const LOCAL_QUALITY_REVISION = 74
+
+/**
+ * Layout slips that draw without errors but look wrong (2024 P1 Math Q14/Q15/Q17, Chem Q4):
+ * page spacers left in match options, a printed second option line glued on, List-I sentences
+ * finished inside List-II.
+ * @param {any} q
+ */
+export function cardLayoutReason(q) {
+  const opts = (Array.isArray(q?.options) ? q.options : []).map((o) => String(o ?? ''))
+  if (opts.some((o) => /\\q?quad\b/.test(o) && looksLikeMatchAnswerKey(o))) {
+    return 'The options still carry page spacing marks (\\quad), so they are not laid out the same way'
+  }
+  if (opts.some((o) => /[^\s\n][ \t]+(?:Set|Statement)\s*[-–]?\s*(?:II|2)\s*:/.test(o) && /(?:Set|Statement)\s*[-–]?\s*(?:I|1)\s*:/.test(o))) {
+    return 'An option has its printed second line ("Set - II: …") glued onto the first line'
+  }
+  const text = String(q?.text ?? '')
+  if (/List\s*[-–]?\s*II/i.test(text) && rejoinListIRowsSplitIntoListII(text) !== text) {
+    return 'List-I and List-II are mixed: the end of each List-I sentence sits in List-II'
+  }
+  return ''
+}
 const MAX_QUALITY_PASSES = 4
 const SAME_CHECK = 'banner-v4'
 const RECHECK_ONCE = new Set([
@@ -587,6 +613,18 @@ function scanAnswerBlankRewritten(q, fresh) {
     const want = answerBlankTokens(fresh?.[key])
     const have = answerBlankTokens(q?.[key])
     if (want.length && want.length === have.length && want.some((tok, i) => tok !== have[i])) return true
+  }
+  return false
+}
+
+/**
+ * `____` in prose draws the same blank as the scan's `$\_\_\_\_$`; bare underscores caught
+ * inside `$…$` break the math ("$____ [$Take g …").
+ */
+export function bareBlankInsideMath(text) {
+  const s = String(text ?? '').replace(/\$\\_\\_\\_\\_\$/g, ' ')
+  for (const m of s.matchAll(/\$\$?([^$]*)\$\$?/g)) {
+    if (/(?<!\\)_{2,}/.test(m[1])) return true
   }
   return false
 }
@@ -1020,7 +1058,22 @@ function sameSolutionBody(saved, printed) {
   return hit >= need
 }
 
-function printedSolutionWasChanged(q, fresh) {
+/**
+ * A scan with a lost solution page lets the next subject's "5." attach to this card
+ * (2022 P1 Phys Q5, key 0.52, got Chem Q5's 2.385 g working). A printed working that
+ * never reaches the card's own numeric key belongs to another question.
+ */
+function printedSolutionMissesNumericKey(q, printed) {
+  const key = Number(q?.correctNumerical ?? q?.correctInteger)
+  if (q?.correctNumerical == null && q?.correctInteger == null) return false
+  if (!Number.isFinite(key)) return false
+  const nums = (String(printed).match(/-?\d+(?:\.\d+)?/g) || []).map(Number).filter(Number.isFinite)
+  if (nums.length < 3) return false
+  const near = (n) => Math.abs(n - key) <= Math.max(0.011, Math.abs(key) * 0.01)
+  return !nums.some(near)
+}
+
+export function printedSolutionWasChanged(q, fresh) {
   if (!fresh || fresh.solutionSource !== 'from_paper' || !String(fresh.solution ?? '').trim()) return false
   if (solutionIsHandWritten(q) || q?.adminApproved === true) return false
   // Booklet OCR reprints every subject as Q.1… A scan split that matches only the printed
@@ -1031,7 +1084,7 @@ function printedSolutionWasChanged(q, fresh) {
   // OCR chrome like `\item[]` normalizes to empty — not a real printed Sol. to put back
   // onto an honest empty card (2023 P2 Chem Q1 / continuous Q35).
   if (!normalizeSolutionCompareText(printed)) return false
-  if (!saved.trim()) return true
+  if (!saved.trim()) return !printedSolutionMissesNumericKey(q, printed)
   if (normalizeSolutionCompareText(saved) === normalizeSolutionCompareText(printed)) return false
   // Same Mathpix crops after heal (stem-span vs end-section layout) — keep as printed.
   if (sameSolutionCropSet(saved, printed)) return false
@@ -1152,6 +1205,13 @@ function withBookletPlacementNotes(result, paper, ocr, questions) {
     const bare = /^(PHYSICS|CHEMISTRY|MATHEMATICS)$/i.exec(probe)
     const subject = String(name?.[1] || bare?.[1] || '').toLowerCase()
     if (subject && !heads.includes(subject)) heads.push(subject)
+  }
+  // FIITJEE page headers name the order ("…-2023-Paper-2-MPC-21"); the first subject's heading
+  // often sits inside the title line and is not read (2023 P2 starts with Mathematics).
+  const pageCode = /Paper\s*-\s*\d\s*-\s*([PCM])([PCM])([PCM])\b/i.exec(String(ocr ?? ''))
+  if (pageCode && new Set(pageCode.slice(1, 4).map((c) => c.toUpperCase())).size === 3) {
+    const bySymbol = { P: 'physics', C: 'chemistry', M: 'mathematics' }
+    heads.splice(0, heads.length, ...pageCode.slice(1, 4).map((c) => bySymbol[c.toUpperCase()]))
   }
   if (heads.length >= 2) {
     const have = new Set(filled.map((q) => String(q?.subject ?? '').trim().toLowerCase()).filter(Boolean))
@@ -1418,7 +1478,7 @@ function optionWords(opts) {
 }
 
 /** Booklet card drifted from the stored solutions OCR: wrong options, flat vectors, lost drawings. */
-function instituteBookletMismatchReason(q, ocr) {
+export function instituteBookletMismatchReason(q, ocr) {
   const scan = String(ocr ?? '')
   if (scan.length < 80) return ''
   const text = String(q?.text ?? '')
@@ -1470,12 +1530,16 @@ function instituteBookletMismatchReason(q, ocr) {
         return 'The options on this card are not the ones printed with this question'
       }
     }
-    const bookFigs = pictureCount(entry.solution)
+    // "Q. 12 50 mL" read as "Q. 1250 mL" leaves the next questions inside this Sol. (2023 P2 Chem Q11).
+    const bookOwnSol = String(entry.solution ?? '').split(/\n\s*(?:\*?Q\.\s*\d|Sol\.\s)/)[0]
+    const bookFigs = pictureCount(bookOwnSol)
     const haveFigs = pictureCount(q?.solution)
-    if (bookFigs >= 1 && haveFigs < bookFigs) {
+    // One box on the original page can hold drawings the scan cut into several pictures.
+    const onlyPageCrops = haveFigs >= 1 && (String(q?.solution ?? '').match(/\/original\/crops\//g) || []).length === haveFigs
+    if (bookFigs >= 1 && haveFigs < bookFigs && !onlyPageCrops) {
       return 'The solution lost a printed drawing; it is put back from the stored scan'
     }
-    const bookSol = String(entry.solution ?? '')
+    const bookSol = bookOwnSol
     const haveSol = String(q?.solution ?? '')
     if (bookSol.trim().length > 40 && haveSol.trim().length > 20) {
       const solWords = (value) =>
@@ -1527,11 +1591,17 @@ function cardDamageReason(q, fresh, passageLostFigure, solutionRules = true, ite
   if (/(?:^|\n)\s*\}\s*(?:\n|$)/.test(String(q?.text ?? ''))) {
     return 'A leftover brace from the page is still in the question'
   }
+  const layout = cardLayoutReason(q)
+  if (layout) return layout
   const typeNow = String(q?.questionType ?? '').toLowerCase()
   if (/^(?:numerical|integer|passage_integer)$/.test(typeNow) && Array.isArray(q?.options) && q.options.length) {
     return 'A number-answer question still has option boxes'
   }
-  if (scanAnswerBlankRewritten(q, fresh)) {
+  // Published cards (solutionRules off) are only read: a prose "____" draws the same blank there.
+  if (
+    scanAnswerBlankRewritten(q, fresh) &&
+    (solutionRules || bareBlankInsideMath(q?.text) || bareBlankInsideMath(q?.passageText))
+  ) {
     return 'The printed answer blank was rewritten; it is put back from the scan'
   }
   if (repairInstituteCardOptions(q?.options)) {
@@ -1825,8 +1895,22 @@ export function officialPyqCardDamageReason(paper, index) {
   )
 }
 
+function withLayoutRepaired(q) {
+  if (!q || typeof q !== 'object' || !cardLayoutReason(q)) return q
+  const options = Array.isArray(q.options)
+    ? q.options.map((o) => {
+        const s = String(o ?? '')
+        return (looksLikeMatchAnswerKey(s) ? normalizeMatchAnswerKey(s) : s).replace(
+          /([^\s\n])[ \t]+((?:Set|Statement)\s*[-–]?\s*(?:II|2)\s*:)/g,
+          '$1\n$2',
+        )
+      })
+    : q.options
+  return { ...q, text: rejoinListIRowsSplitIntoListII(String(q.text ?? '')), options }
+}
+
 function withDamageRepaired(q, fresh, siblingPassage, items = [], ocr = '') {
-  let next = withPrintedNumericalKey(q)
+  let next = withLayoutRepaired(withPrintedNumericalKey(q))
   if (answerLabelWithoutAnswer(next)) {
     const { answerConfidence: _confidence, ...rest } = next
     next = { ...rest, answerSource: 'unknown' }
@@ -2131,6 +2215,12 @@ function gridCardFailsLocalQuality(card) {
   return stemLooksIncompleteOnDisplay(String(card?.text ?? ''), [])
 }
 
+function withoutEmptyNumberSlots(q) {
+  const type = String(q?.questionType ?? '').toLowerCase()
+  if (!/^(?:numerical|integer|passage_integer)$/.test(type) || !Array.isArray(q?.options) || !q.options.length) return q
+  return q.options.some((o) => String(o ?? '').trim()) ? q : { ...q, options: [] }
+}
+
 /** The per-card display checks and the unified check both count; neither result is dropped. */
 function mergeQualityResults(localFailed, review, damage = new Map()) {
   const extra = localFailed.filter((n) => !review.failedGoTo.includes(n))
@@ -2155,7 +2245,9 @@ function mergeQualityResults(localFailed, review, damage = new Map()) {
  * @param {object} paper
  */
 export function localOfficialPyqQualityCheck(paper) {
-  const questions = Array.isArray(paper?.questions) ? paper.questions : []
+  const stored = Array.isArray(paper?.questions) ? paper.questions : []
+  // Publish copies a number card to students with no options, so its empty slots are not boxes there.
+  const questions = paper?.status === 'published' ? stored.map(withoutEmptyNumberSlots) : stored
   const ocr = stripHindiOcr(getOfficialPyqPendingOcrText(paper?.id) || paper?.preparedText || '')
   /** @type {number[]} */
   const failedGoTo = []
@@ -2227,7 +2319,15 @@ export function localOfficialPyqQualityCheck(paper) {
       shown = healed
     }
     const storedSolFigs = extractMathpixImageUrls(String(q?.solution ?? ''))
-    const shownSol = String(shown?.solution ?? '')
+    // Students get the stored published card, not this preview heal (2022 P2 Phys Q12/Q13).
+    let shownSol = String(shown?.solution ?? '')
+    if (paper?.status === 'published') {
+      try {
+        shownSol = String(peelOfficialPyqCardForDisplay(q, ocr)?.solution ?? '')
+      } catch {
+        shownSol = String(q?.solution ?? '')
+      }
+    }
     const nextStem = String(questions[index + 1]?.text ?? '')
     const nextHasOwnFigure = /\\includegraphics|!\[[^\]]*\]\(|cdn\.mathpix|\/original\/crops\//i.test(nextStem)
     const lostShownSolFig =
@@ -3593,7 +3693,7 @@ export function persistOfficialPyqQualityRun(paper) {
           ) {
             return q
           }
-          return repairFailingCard(q, ocr || String(saved.preparedText ?? ''))
+          return repairFailingCard(withLayoutRepaired(q), ocr || String(saved.preparedText ?? ''))
         })
         const source = ocr || String(saved.preparedText ?? '')
         const kept = healed.map((q, index) => withScanAnswerBlankRestored(q, freshCardFor(healed, index, source)))

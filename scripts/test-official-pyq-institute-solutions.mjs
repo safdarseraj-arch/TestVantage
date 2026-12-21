@@ -2406,6 +2406,289 @@ test('2020 P2 Q33: broken $ holes, stray $$ before \\times, and bare \\mathrm{H}
   assert.deepEqual(hits, [], `healed Q33 solution has no visible raw LaTeX (got ${JSON.stringify(hits)})\n${healed}`)
 })
 
+/** One "(P) → …" mapping per option, with no other option's label glued in. */
+function assertMatchListOptions(options, firsts) {
+  assert.equal(options?.length, 4, JSON.stringify(options))
+  options.forEach((o, i) => {
+    const plain = String(o)
+      .replace(/\$/g, '')
+      .replace(/\\quad/g, ' ')
+      .replace(/\\mathrm\{([A-Z])\}/g, '$1')
+      .replace(/\\rightarrow/g, '→')
+      .replace(/\s+/g, ' ')
+      .trim()
+    assert.match(plain, /^\(P\)\s*→\s*\(\d\)/, `option ${'ABCD'[i]} starts with its (P) row: ${o}`)
+    assert.equal((plain.match(/\(P\)/g) || []).length, 1, `option ${'ABCD'[i]} is one mapping: ${o}`)
+    assert.match(plain, /\(S\)\s*→\s*\(\d\)\s*$/, `option ${'ABCD'[i]} ends with its (S) row: ${o}`)
+    assert.doesNotMatch(String(o), /\\item|\\(?:begin|end)\{/, `option ${'ABCD'[i]} has no list markup: ${o}`)
+    assert.match(plain, new RegExp(`^\\(P\\)\\s*→\\s*\\(${firsts[i]}\\)`))
+  })
+}
+
+await test('2024 P1 Math Q17: \\item[(A)]–(D) match-list options with no itemize are four separate options', async () => {
+  const { instituteOptionsOf } = await import('../src/utils/instituteSolutionsMatch.js')
+  const q = [
+    'Let a, b, c, d be real. Match each entry in List-I to the correct entries in List-II.',
+    '\\begin{tabular}[t]{|l|l|l|l|}',
+    '\\hline (P) & If $\\mathrm{a}=0$, then & (1) & h is one-one. \\\\',
+    '\\hline (Q) & If $\\mathrm{a}=1$, then & (2) & h is onto. \\\\',
+    '\\hline (R) & If $\\mathrm{c}=1$, then & (3) & h is differentiable on R. \\\\',
+    '\\hline (S) & If $\\mathrm{d}=1$, then & (4) & the range of h is [0, 1]. \\\\',
+    '\\hline & & (5) & the range of h is \\{0, 1\\}. \\\\',
+    '\\hline',
+    '\\end{tabular}',
+    'The correct option is:',
+    '\\item[(A)] (P) → (4) (Q) → (3) (R) → (1) (S) → (2)',
+    '\\item[(B)] (P) → (5) (Q) → (2) (R) → (4) (S) → (3)',
+    '\\item[(C)] $\\quad(\\mathrm{P}) \\rightarrow(5) \\quad(\\mathrm{Q}) \\rightarrow(3) \\quad(\\mathrm{R}) \\rightarrow(2) \\quad(\\mathrm{S}) \\rightarrow(4)$',
+    '\\item[(D)] $\\quad(\\mathrm{P}) \\rightarrow(4) \\quad(\\mathrm{Q}) \\rightarrow(2) \\quad(\\mathrm{R}) \\rightarrow(1) \\quad(\\mathrm{S}) \\rightarrow(3)$',
+  ].join('\n')
+  assertMatchListOptions(instituteOptionsOf(q), [4, 5, 5, 4])
+})
+
+await test('2024 P1 Math Q16: List-I / List-II \\item rows in the first itemize are not read as the options', async () => {
+  const { instituteOptionsOf } = await import('../src/utils/instituteSolutionsMatch.js')
+  const q = [
+    'Let the lines L1 and L2 intersect. Match each entry in List-I to the correct entries in List-II.',
+    '\\end{itemize}',
+    'List - I',
+    'List - II',
+    '\\begin{itemize}',
+    '\\item[(P)] $\\quad \\gamma$ equals',
+    '\\item[(1)] $-\\hat{\\mathrm{i}}-\\hat{\\mathrm{j}}+\\hat{\\mathrm{k}}$',
+    '\\item[(Q)] A possible choice for $\\hat{\\mathrm{n}}$ is',
+    '\\item[(2)] $\\sqrt{\\frac{3}{2}}$',
+    '\\item[(R)] $\\overrightarrow{\\mathrm{OR}_{1}}$ equals',
+    '\\item[(3)] 1',
+    '\\item[(S)] A possible value is',
+    '\\item[(4)] $\\frac{1}{\\sqrt{6}}$',
+    '\\item[(5)] $\\sqrt{\\frac{2}{3}}$',
+    '\\end{itemize}',
+    '',
+    'The correct option is:',
+    '\\begin{itemize}',
+    '\\item[(A)] (P) → (3) (Q) → (4) (R) → (1) (S) → (2)',
+    '\\item[(B)] (P) → (5) (Q) → (4) (R) → (1) (S) → (2)',
+    '\\item[(C)] (P) → (3) (Q) → (4) (R) → (1) (S) → (5)',
+    '\\item[(D)] $\\quad(\\mathrm{P}) \\rightarrow(3) \\quad(\\mathrm{Q}) \\rightarrow(1) \\quad(\\mathrm{R}) \\rightarrow(4) \\quad(\\mathrm{S}) \\rightarrow(5)$',
+    '\\end{itemize}',
+  ].join('\n')
+  assertMatchListOptions(instituteOptionsOf(q), [3, 5, 3, 3])
+})
+
+await test('2024 P1 Physics Q15: plain (A)–(D) lines after a List tabular beat the table (1)–(4) cells', async () => {
+  const { instituteOptionsOf } = await import('../src/utils/instituteSolutionsMatch.js')
+  const q = [
+    'Match the quantities mentioned in List-I with their values in List-II and choose the correct option.',
+    '\\begin{tabular}[t]{|l|l|l|l|}',
+    '\\hline (P) & The capacitance between S1 and S4 is & (1) & $3 \\mathrm{C}_{0}$ \\\\',
+    '\\hline (Q) & The capacitance with S2 shorted to S3 is & (2) & $\\mathrm{C}_{0} / 2$ \\\\',
+    '\\hline (R) & The capacitance between S1 and S3 is & (3) & $\\mathrm{C}_{0} / 3$ \\\\',
+    '\\hline (S) & The capacitance between S1 and S2 is & (4) & $2 \\mathrm{C}_{0} / 3$ \\\\',
+    '\\hline & & (5) & $2 \\mathrm{C}_{0}$ \\\\',
+    '\\hline',
+    '\\end{tabular}',
+    '(A) P → 3; Q → 2; R → 4; S → 5',
+    '(B) P → 2; Q → 3; R → 2; S → 1',
+    '(C) P → 3; Q → 2; R → 4; S → 1',
+    '(D) P → 3; Q → 2; R → 2; S → 5',
+    '\\end{itemize}',
+  ].join('\n')
+  assert.deepEqual(instituteOptionsOf(q), [
+    'P → 3; Q → 2; R → 4; S → 5',
+    'P → 2; Q → 3; R → 2; S → 1',
+    'P → 3; Q → 2; R → 4; S → 1',
+    'P → 3; Q → 2; R → 2; S → 5',
+  ])
+})
+
+await test('statements (A)–(D) with "(1) A and B only" choices keep the digit options', async () => {
+  const { instituteOptionsOf } = await import('../src/utils/instituteSolutionsMatch.js')
+  const q = [
+    'Given below are four statements.',
+    '(A) Statement about alpha.',
+    '(B) Statement about beta.',
+    '(C) Statement about gamma.',
+    '(D) Statement about delta.',
+    'Choose the correct answer from the options given below:',
+    '(1) A and B only',
+    '(2) B and C only',
+    '(3) C and D only',
+    '(4) A and D only',
+  ].join('\n')
+  assert.deepEqual(instituteOptionsOf(q), ['A and B only', 'B and C only', 'C and D only', 'A and D only'])
+})
+
+await test('2024 P1 Chem Q3: two stem SMILES then four trailing SMILES become options A–D', async () => {
+  const { unlabeledFigureOptions } = await import('../src/utils/instituteSolutionsMatch.js')
+  const q = [
+    'Aspartame, an artificial sweetener, is a dipeptide aspartyl phenylalanine methyl ester. The structure of aspartame is',
+    'Structure of phenylalanine and aspartic acid are given below.',
+    '<smiles>N[C@H](Cc1ccccc1)C(=O)O</smiles>',
+    '',
+    'Phenylalanine',
+    '<smiles>N[C@@H](CC(=O)O)C(=O)O</smiles>',
+    '',
+    'Aspartic acid',
+    '<smiles>COC(=O)[C@H](Cc1ccccc1)NC(=O)C[C@H](N)C(=O)O</smiles>',
+    '<smiles>COC(=O)[C@H](Cc1ccccc1)NC(=O)[C@H](N)CC(=O)O</smiles>',
+    '<smiles>COC(=O)[C@H](CC(=O)O)NC(=O)[C@@H](N)Cc1ccccc1</smiles>',
+    '<smiles>COC(=O)C[C@H](N)C(=O)N[C@@H](Cc1ccccc1)C(=O)O</smiles>',
+    '\\end{itemize}',
+  ].join('\n')
+  const lifted = unlabeledFigureOptions(q)
+  assert.ok(lifted, 'four trailing SMILES are read as options')
+  assert.equal(lifted.options.length, 4)
+  lifted.options.forEach((o) => assert.match(o, /^<smiles>COC\(=O\)[^<]+<\/smiles>$/))
+  assert.match(lifted.stem, /Phenylalanine/)
+  assert.match(lifted.stem, /Aspartic acid/)
+  assert.doesNotMatch(lifted.stem, /COC\(=O\)/)
+  const compounds = [
+    'The correct order of acidity for the following compounds is',
+    '<smiles>O=C(O)c1c(O)cccc1O</smiles>',
+    'I',
+    '<smiles>O=C(O)c1ccccc1O</smiles>',
+    'II',
+    '<smiles>O=C(O)c1cccc(O)c1</smiles>',
+    'III',
+    '<smiles>O=C(O)c1ccc(O)cc1</smiles>',
+    'IV',
+  ].join('\n')
+  assert.equal(unlabeledFigureOptions(compounds), null, 'four labelled compounds are the question (2016 P2 Q23)')
+  assert.equal(unlabeledFigureOptions(compounds.replace(/\n(?:I{1,3}|IV)(?=\n|$)/g, '')), null, 'four structures alone stay on the stem')
+})
+
+await test('2024 P1 Chem Q4: "\\section*{Ans. (C) \\\\ Sol.}" is the key, not text glued onto option D', () => {
+  const text = [
+    '\\section*{CHEMISTRY}',
+    '\\item[Q.] 3 Pick the option. Working text is long enough here.',
+    '\\begin{itemize}',
+    '\\item[(A)] one',
+    '\\item[(B)] two',
+    '\\item[(C)] three',
+    '\\item[(D)] four',
+    '\\end{itemize}',
+    'Ans. (B)',
+    'Sol. The structure is the second one, as the working shows.',
+    '\\begin{itemize}',
+    '\\item[Q.] 4 Among the following options, select the option in which each complex in Set-I shows geometrical isomerism.',
+    '\\begin{itemize}',
+    '\\item[(A)] Set - I: $\\left[\\mathrm{Ni}(\\mathrm{CO})_{4}\\right]$',
+    '\\item[(B)] Set - I: $\\left[\\mathrm{PdCl}_{2}\\right]$',
+    '\\item[(C)] Set - I: $\\left[\\mathrm{Co}(\\mathrm{en})_{2} \\mathrm{Cl}_{2}\\right]$',
+    '\\item[(D)] Set - II: $\\left[\\mathrm{Cr}\\left(\\mathrm{H}_{2} \\mathrm{O}\\right)_{6}\\right] \\mathrm{Cl}_{3}$',
+    '\\end{itemize}',
+    '\\end{itemize}',
+    '',
+    '\\section*{Ans. (C) \\\\ Sol.}',
+    'The complexes in Set-II are ionization isomers, so the working picks option C.',
+    '\\item[Q.] 5 Next question text that is long enough to start a new block.',
+    '(A) one (B) two (C) three (D) four',
+    'Ans. A',
+    'Sol. Working for the next question.',
+  ].join('\n')
+  const read = readInstituteSolutions(text, { institute: 'Official JEE Advanced archive' })
+  const q4 = read?.entries?.get('chemistry:4')
+  assert.ok(q4, 'Chem Q4 is read')
+  assert.equal(q4.answer, 'C')
+  assert.match(q4.solution, /ionization isomers/)
+  assert.doesNotMatch(q4.question, /Ans\./)
+})
+
+await test('2024 P1 booklet match lists: \\item rows and a one-page tabular become List-I / List-II on the card', async () => {
+  resetAll()
+  const mathPad = Array.from({ length: 12 }, (_, i) => [
+    `\\item[Q.] ${i + 1} Find the value of the expression number ${i + 1} in this question.`,
+    `Ans. ${(i % 9) + 1}`,
+    `Sol. Working for question ${i + 1} is long enough to keep as a solution.`,
+  ].join('\n')).join('\n')
+  const ocr = [
+    'JEE ADVANCED 2024 PAPER 1 SOLUTIONS',
+    '\\section*{MATHEMATICS}',
+    mathPad,
+    '\\item[Q.] 13 Let the straight line touch a circle with centre $(0, \\alpha)$ and radius r.',
+    'Match each entry in List-I to the correct entries in List-II.',
+    'List - I',
+    '\\begin{tabular}[t]{|l|l|l|l|}',
+    '\\hline (P) & $\\alpha$ equals & (1) & (-2, 4) \\\\',
+    '\\hline (Q) & r equals & (2) & $\\sqrt{5}$ \\\\',
+    '\\hline (R) & $\\mathrm{A}_{1}$ equals & (3) & (-2, 6) \\\\',
+    '\\hline (S) & $\\mathrm{B}_{1}$ equals & (4) & 5 \\\\',
+    '\\hline & & (5) & $(2,4)$ \\\\',
+    '\\hline',
+    '\\end{tabular}',
+    'The correct option is:',
+    '\\begin{itemize}',
+    '\\item[(A)] (P) → (4) (Q) → (2) (R) → (1) (S) → (3)',
+    '\\item[(B)] (P) → (2) (Q) → (4) (R) → (1) (S) → (3)',
+    '\\item[(C)] (P) → (4) (Q) → (2) (R) → (5) (S) → (3)',
+    '\\item[(D)] (P) → (2) (Q) → (4) (R) → (3) (S) → (5)',
+    '\\end{itemize}',
+    '',
+    'Ans. C',
+    'Sol. The working gives alpha = 5 and r = root 5, so the circle points follow.',
+    '\\item[Q.] 14 Let the lines L1 and L2 intersect at R1 with a unit normal n.',
+    'Match each entry in List-I to the correct entries in List-II.',
+    '\\end{itemize}',
+    '',
+    'List - I',
+    'List - II',
+    '\\begin{itemize}',
+    '\\item[(P)] $\\quad \\gamma$ equals',
+    '\\item[(1)] $-\\hat{\\mathrm{i}}-\\hat{\\mathrm{j}}+\\hat{\\mathrm{k}}$',
+    '\\item[(Q)] A possible choice for $\\hat{\\mathrm{n}}$ is',
+    '\\item[(2)] $\\sqrt{\\frac{3}{2}}$',
+    '\\item[(R)] $\\overrightarrow{\\mathrm{OR}_{1}}$ equals',
+    '\\item[(3)] 1',
+    '\\item[(S)] A possible value of the dot product is',
+    '\\item[(4)] $\\frac{1}{\\sqrt{6}}$',
+    '\\item[(5)] $\\sqrt{\\frac{2}{3}}$',
+    '\\end{itemize}',
+    '',
+    'The correct option is:',
+    '\\begin{itemize}',
+    '\\item[(A)] (P) → (3) (Q) → (4) (R) → (1) (S) → (2)',
+    '\\item[(B)] (P) → (5) (Q) → (4) (R) → (1) (S) → (2)',
+    '\\item[(C)] (P) → (3) (Q) → (4) (R) → (1) (S) → (5)',
+    '\\item[(D)] (P) → (3) (Q) → (1) (R) → (4) (S) → (5)',
+    '\\end{itemize}',
+    '',
+    'Ans. C',
+    'Sol. The working gives gamma = 1 and the normal from the cross product.',
+  ].join('\n')
+  const paper = addOfficialPyqPendingPaper({
+    exam: 'jee-advanced',
+    year: 2024,
+    paper: 'Paper 1',
+    status: 'pending_review',
+    expectedQuestionCount: 14,
+    uploadConfirmedExpected: 14,
+    preparedText: ocr,
+    questions: [{ id: 'seed', text: 'seed', printedNumber: 1 }],
+  })
+  const rebuilt = rebuildOfficialPyqFromInstituteSolutionsOcr(paper.id, { institute: 'Official JEE Advanced archive', ocrText: ocr })
+  assert.equal(rebuilt.ok, true, rebuilt.error || 'rebuild ok')
+  const qs = rebuilt.paper?.questions || []
+  const circle = qs.find((q) => /touch a circle/.test(String(q?.text || '')))
+  const lines = qs.find((q) => /lines L1 and L2/.test(String(q?.text || '')))
+  assert.ok(circle && lines, 'both match-list cards are built')
+  for (const [card, rowP, rowFive] of [
+    [circle, /\(P\) \$\\alpha\$ equals/, /\(5\) \$\(2,4\)\$/],
+    [lines, /\(P\) \$\\quad \\gamma\$ equals/, /\(5\) \$\\sqrt\{\\frac\{2\}\{3\}\}\$/],
+  ]) {
+    const text = String(card.text)
+    assert.doesNotMatch(text, /\\begin\{tabular\}|\\item\b|\\hline/, text)
+    assert.match(text, /List-I\n/, text)
+    assert.match(text, /List-II\n/, text)
+    assert.match(text, rowP, text)
+    assert.match(text, rowFive, text)
+    assert.equal(card.options?.length, 4)
+    assert.equal(card.correctIndex, 2)
+  }
+  assert.ok(String(circle.text).indexOf('(S)') < String(circle.text).indexOf('\nList-II\n'), String(circle.text))
+  assert.doesNotMatch(String(lines.text), /\(1\)[^\n]*\n\(Q\)/, 'List-I and List-II rows are not interleaved')
+})
+
 resetAll()
 if (failed) {
   console.error(`\n${failed} institute solutions test(s) failed`)

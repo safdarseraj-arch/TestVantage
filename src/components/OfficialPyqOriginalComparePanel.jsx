@@ -1,8 +1,8 @@
 /**
  * "Compare with original paper" for one PENDING Official PYQ paper.
  * Prefer flagged (red banner) cards; when none are flagged, offers a whole-paper
- * Gemini pass (gemini-3.7-flash). Results go onto each card. Never rewrites
- * questions and never publishes.
+ * Gemini pass (gemini-3.7-flash). Results go onto each card; on a flagged run the clean
+ * corrections are then applied through the Auto-fix checks (Undo on each card). Never publishes.
  */
 
 import { useCallback, useEffect, useRef, useState } from 'react'
@@ -183,7 +183,7 @@ export default function OfficialPyqOriginalComparePanel({ paperId, flaggedGoTo =
       if (
         typeof window !== 'undefined' &&
         !window.confirm(
-          `Compare ${flaggedLabel} (Q ${flagged.slice(0, 24).join(', ')}) with the original paper? This sends one Gemini request per flagged question (gemini-3.7-flash). Unflagged questions are not sent. Questions are not changed.`,
+          `Compare ${flaggedLabel} (Q ${flagged.slice(0, 24).join(', ')}) with the original paper? This sends one Gemini request per flagged question (gemini-3.7-flash). Unflagged questions are not sent. A correction that draws cleanly, keeps every printed word and adds no new alert is saved with Undo; the rest stay as suggestions on the card.`,
         )
       ) {
         return
@@ -215,14 +215,25 @@ export default function OfficialPyqOriginalComparePanel({ paperId, flaggedGoTo =
         setError(out.error || 'Compare stopped.')
         return
       }
+      // Suggestions saved by Compare go through the Auto-fix checks now (no second Gemini request).
+      let applied = null
+      if (scope === 'flagged' && out.differsGoTo?.length) {
+        setProgress('Applying clean corrections from the original page…')
+        applied = await autoFixFlaggedOfficialPyqCards(paperId, { signal: ctl.signal, storedOnly: true })
+        onChanged?.()
+      }
       const t = out.tally
       const kind = scope === 'all' ? 'question(s)' : 'flagged question(s)'
+      const appliedLines = applied?.ok ? autoFixResultLines({ ...applied, notTried: [] }) : []
       setSummary(
         `Compared ${t.matches + t.differs + t.error} ${kind}: ${t.matches} match, ${t.differs} differ` +
           (out.differsGoTo?.length ? ` (Go to Q ${out.differsGoTo.join(', ')})` : '') +
           `, ${t.error} could not compare` +
           (out.failedGoTo?.length ? ` (Q ${out.failedGoTo.join(', ')})` : '') +
-          '. Nothing was rewritten — open a card to accept or change a suggestion.',
+          '.' +
+          (appliedLines.length
+            ? ` ${appliedLines.join(' ')} Wrong fix? Open the card and click Undo last edit.`
+            : ' Nothing was rewritten — open a card to accept or change a suggestion.'),
       )
     } finally {
       abortRef.current = null

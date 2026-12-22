@@ -458,6 +458,9 @@ function wrapExistingAlignedEnvs(text) {
   return String(text ?? '').replace(
     /(?<!\$\$)\\begin\{(aligned|align\*?|eqnarray)\}([\s\S]*?)\\end\{\1\}(?!\$\$)/g,
     (full, name, body, offset, str) => {
+      // Nested inside an open `$$…$$` (aligned within aligned, 2024 P2 Chem Q49) — wrapping
+      // it would close the outer display early.
+      if ((String(str).slice(0, offset).match(/\$\$/g) || []).length % 2 === 1) return full
       const before = String(str).slice(Math.max(0, offset - 2), offset)
       // `$…$\begin{aligned}` must not become `$…$$\begin` (one $ eaten by parsers).
       const sep = before.endsWith('$') && !before.endsWith('$$') ? '\n' : ''

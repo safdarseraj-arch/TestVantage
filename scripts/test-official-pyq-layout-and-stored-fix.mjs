@@ -248,6 +248,122 @@ await test('2022 P1 Phys Q5: another subject\'s printed working is not put back 
   assert.equal(printedSolutionWasChanged(card, short), true)
 })
 
+await test('2024 P2 Chem Q49: nested aligned closed early + trailing PARAGRAPH II heals cleanly', async () => {
+  const { healInstituteSolutionMath } = await import('../src/utils/instituteSolutionsParse.js')
+  const { wrapBareLatexRuns } = await import('../src/utils/wrapBareLatexRuns.js')
+  const { mathDrawFailure } = await import('../src/utils/mathDrawCheck.js')
+  const raw = String.raw`Weight of 'U' = Weight of (Q + R) - Weight of water
+$$\begin{aligned}
+& \text { Weight of 'Q' }=500 \times 104=52,000 \mathrm{~g} \\
+& \begin{aligned}
+\text { Weight of polymer } & =52000+59000-17982 \\
+& =93018 \mathrm{~g} / \mathrm{mol}
+\end{aligned}$$
+$\end{aligned}$
+
+"PARAGRAPH II"`
+  const healed = healInstituteSolutionMath(wrapBareLatexRuns(healInstituteSolutionMath(raw)))
+  assert.equal(mathDrawFailure(healed), '')
+  assert.doesNotMatch(healed, /PARAGRAPH II/)
+})
+
+await test('2024 P2 Chem Q41: printed-crop replacement of SMILES is not overwritten back with SMILES', () => {
+  const saved = {
+    questionType: 'single_correct',
+    subject: 'chemistry',
+    solution: '\\includegraphics{/api/official-pyq/original/crops/p26.png}\n$$\\mathrm{H}_{2}\\mathrm{S}_{2}\\mathrm{O}_{7}$$',
+  }
+  const fresh = {
+    solutionSource: 'from_paper',
+    solution: '<smiles>O=S(=O)(O)OS(=O)(=O)O</smiles>\n$$\\mathrm{H}_{2}\\mathrm{S}_{2}\\mathrm{O}_{7}$$',
+  }
+  assert.equal(printedSolutionWasChanged(saved, fresh), false)
+  const figure = { solutionSource: 'from_paper', solution: '\\includegraphics{https://cdn.mathpix.com/cropped/abc-26.jpg?height=200&width=300&top_left_y=10&top_left_x=20}' }
+  assert.equal(printedSolutionWasChanged(saved, figure), false)
+  const prose = { solutionSource: 'from_paper', solution: 'Peroxide linkage O-O is present in Caro acid and Marshall acid, so B and D are correct here.' }
+  assert.equal(printedSolutionWasChanged({ ...saved, solution: 'Only one acid has it.' }, prose), true)
+})
+
+await test('2024 P2 Chem Q41: Quality keeps original-page crops over the booklet\'s structure codes', async () => {
+  const { repairOfficialPyqUntilQuality } = await import('../src/utils/officialPyqLocalQuality.js')
+  const entry = (n, sol) =>
+    [`*Q. ${n} A chemistry question number ${n} asks which compound fits the test.`, '(A) alpha', '(B) beta', '(C) gamma', '(D) delta', '', 'Ans. B, D', '', 'Sol.', sol, ''].join('\n')
+  const smiles = '<smiles>O=S(=O)(O)OS(=O)(=O)O</smiles>\n$$\\mathrm{H}_{2} \\mathrm{~S}_{2} \\mathrm{O}_{7}$$\n<smiles>O=S(=O)(O)OOS(=O)(=O)O</smiles>'
+  const ocr = [
+    '\\section*{FIITJ EE \\\\ SOLUTIONS TOJEE (ADVANCED) - 2024 (PAPER-2) Chemistry}',
+    ...Array.from({ length: 12 }, (_, i) =>
+      entry(i + 1, i === 6 ? smiles : `The chemistry working for question ${i + 1} uses the given data.`),
+    ),
+  ].join('\n')
+  const crop = (page, y0) =>
+    `\\includegraphics{/api/official-pyq/original/crops/opyq-t-p${page}-abc.png?page=${page}&x0=0.1779&y0=${y0}&x1=0.5775&y1=0.9357}`
+  const cropped = `${crop(26, '0.8214')}\n$$\\mathrm{H}_{2} \\mathrm{~S}_{2} \\mathrm{O}_{7}$$\n${crop(27, '0.1029')}`
+  const card = (n) => ({
+    subject: 'chemistry',
+    questionType: 'multiple_correct',
+    printedNumber: n,
+    text: `A chemistry question number ${n} asks which compound fits the test.`,
+    options: ['alpha', 'beta', 'gamma', 'delta'],
+    correctIndices: [1, 3],
+    answerSource: 'institute',
+    solution: n === 7 ? cropped : `The chemistry working for question ${n} uses the given data.`,
+    solutionSource: n === 7 ? 'from_paper' : 'institute',
+  })
+  const out = repairOfficialPyqUntilQuality({ id: 'opyq-t', status: 'pending_review', preparedText: ocr, questions: Array.from({ length: 12 }, (_, i) => card(i + 1)) })
+  assert.equal(out.paper.questions[6].solution, cropped)
+  assert.doesNotMatch(out.quality.lines.join(' '), /Go to Q 7\b/)
+})
+
+await test('2024 P2 Chem Q49: the local card repair redraws both stored forms of the nested-aligned Sol.', async () => {
+  const { applyCheapOfficialPyqCardRepairs } = await import('../src/utils/officialPyqCheapLocalRepair.js')
+  const { mathDrawFailure } = await import('../src/utils/mathDrawCheck.js')
+  const body = String.raw`$\quad \mathrm{Q}+\mathrm{R} \longrightarrow$ Polymer $(\mathrm{U})$
+Since moles of $\mathrm{U}=1$.
+Moles =$\frac{\text { Weight }}{\text { Molar mass }}$
+Weight of 'U' = Weight of (Q + R) - Weight of water
+$$\begin{aligned}
+& \text { Weight of 'Q' }=500 \times 104=52,000 \mathrm{~g} \\
+& \text { Weight of 'R' }=500 \times 118=59,000 \mathrm{~g} \\
+& \text { Weight of ' } \mathrm{H}_{2} \mathrm{O} \text { ' }=999 \times 18=17982 \mathrm{~g} \\
+& \begin{aligned}
+\text { Weight of polymer } & =52000+59000-17982 \\
+& =93018 \mathrm{~g} / \mathrm{mol}
+\end{aligned}`
+  const closedEarly = `${body}$$\n$\\end{aligned}$\n\n"PARAGRAPH II"`
+  const strayCloser = `${body}\n\\end{aligned}$$\n\n"PARAGRAPH II"$$`
+  for (const solution of [closedEarly, strayCloser]) {
+    assert.notEqual(mathDrawFailure(solution), '')
+    const card = { questionType: 'numerical', subject: 'chemistry', text: 'The molecular weight of U is \\_\\_\\_\\_.', correctNumerical: 93018, solutionSource: 'institute', solution }
+    const { card: fixed, sources } = applyCheapOfficialPyqCardRepairs(card, '')
+    assert.deepEqual(sources, ['auto_solution_tex'])
+    assert.equal(mathDrawFailure(fixed.solution), '')
+    assert.doesNotMatch(fixed.solution, /PARAGRAPH/)
+    assert.match(fixed.solution, /=93018 \\mathrm\{~g\} \/ \\mathrm\{mol\}\n\\end\{aligned\}\n\\end\{aligned\}\$\$$/)
+  }
+})
+
+await test('2024 P2: Mathematics named in the booklet title line gives the order Mathematics, Physics, Chemistry', () => {
+  const block = (subject, n) =>
+    Array.from({ length: 8 }, (_, i) =>
+      [`*Q. ${i + 1} A ${subject} question number ${n + i} asks for a value.`, '(A) 1', '(B) 2', '(C) 3', '(D) 4', '', 'Ans. A', '', `Sol. The ${subject} working for question ${n + i}.`, ''].join('\n'),
+    ).join('\n')
+  const scan = [
+    '\\section*{FIITJ EE \\\\ SOLUTIONS TOJEE (ADVANCED) - 2024 (PAPER-2) Mathematics}',
+    block('maths', 1),
+    '\\section*{Physics}',
+    block('physics', 20),
+    '\\section*{Chemistry}',
+    block('chemistry', 40),
+  ].join('\n')
+  const card = (subject, i) => ({ subject, questionType: 'single_correct', text: `A ${subject} question number ${i} asks for a value.`, options: ['1', '2', '3', '4'], correctIndex: 0, printedNumber: 1 })
+  const paper = (order) => ({ status: 'pending_review', preparedText: scan, questions: order.map((s, i) => card(s, i * 20 + 1)) })
+  assert.doesNotMatch(localOfficialPyqQualityCheck(paper(['mathematics', 'physics', 'chemistry'])).lines.join(' '), /Booklet order/)
+  assert.match(
+    localOfficialPyqQualityCheck(paper(['physics', 'chemistry', 'mathematics'])).lines.join(' '),
+    /Booklet order is Mathematics, Physics, Chemistry\. This paper starts with Physics/,
+  )
+})
+
 if (failed) {
   console.error(`\n${failed} layout / stored-fix test(s) failed`)
   process.exit(1)

@@ -830,9 +830,71 @@ export function extractOfficialPyqParagraphsFromOcr(raw) {
       nums,
       passageText: stripOfficialPyqPaperChrome(peeled.passageText),
       group: peeled.group || passageGroupId(nums, peeled.passageText),
+      subject: ocrSubjectAt(t, starts[i]),
     })
   }
   return out
+}
+
+const OCR_SUBJECT_HEAD_RE =
+  /\\section\*?\{[^}\n]*\b(PHYSICS|CHEMISTRY|MATHEMATICS|MATHS?)\b[^}\n]*\}|(?:^|\n)[ \t]*(?:PART[ \t]*[-–:]?[ \t]*[IVX\d]+[ \t]*[-–:]?[ \t]*)?(PHYSICS|CHEMISTRY|MATHEMATICS)[ \t]*(?=\n|$)/gi
+
+/** Subject sections of the OCR in page order, from the printed subject headings. */
+function ocrSubjectSections(text) {
+  const t = String(text ?? '')
+  const heads = [...t.matchAll(OCR_SUBJECT_HEAD_RE)].map((m) => {
+    const name = String(m[1] || m[2]).toLowerCase()
+    return { subject: name.startsWith('math') ? 'mathematics' : name, index: m.index ?? 0 }
+  })
+  return heads.map((h, i) => ({ subject: h.subject, start: h.index, end: heads[i + 1]?.index ?? t.length }))
+}
+
+/** Subject heading the OCR prints above `index` ('' when the OCR has no subject headings). */
+function ocrSubjectAt(text, index) {
+  let subject = ''
+  for (const s of ocrSubjectSections(text)) {
+    if (s.start <= index) subject = s.subject
+  }
+  return subject
+}
+
+/**
+ * Subject part of the paper the card's paragraph is printed in, when that differs from the
+ * card's own subject (a Mathematics paragraph on a Chemistry question). '' when they agree,
+ * the OCR has no subject headings, or the paragraph is not found in the OCR.
+ * @param {any} q
+ * @param {unknown} source
+ */
+export function officialPyqPassageSubjectMismatch(q, source) {
+  if (!q || typeof q !== 'object' || q.passageSource === 'admin_edit') return ''
+  const want = String(q.subject ?? '').trim().toLowerCase()
+  const prefix = foldPassageCompare(stripOfficialPyqPaperChrome(q.passageText)).slice(0, 48)
+  if (!want || prefix.length < 24) return ''
+  const src = String(source ?? '')
+  const printedIn = new Set(
+    ocrSubjectSections(src)
+      .filter((s) => foldPassageCompare(src.slice(s.start, s.end)).includes(prefix))
+      .map((s) => s.subject),
+  )
+  if (!printedIn.size || printedIn.has(want)) return ''
+  return [...printedIn][0]
+}
+
+/**
+ * Card whose paragraph is printed under another subject: take this card's own paragraph
+ * from the OCR, or drop the foreign one. Never rewrites the question.
+ * @param {any} q
+ * @param {unknown} source
+ */
+export function withOfficialPyqPassageSubjectRepaired(q, source) {
+  if (!officialPyqPassageSubjectMismatch(q, source)) return q
+  const { passageText: _t, passageSource: _s, ...rest } = q
+  const recovered = recoverOfficialPyqPassageFromSource({ ...rest, passageText: '' }, source)
+  const pt = String(recovered?.passageText ?? '').trim()
+  if (pt && !officialPyqPassageSubjectMismatch({ ...rest, passageText: pt }, source)) {
+    return { ...rest, passageText: pt, passageSource: 'ocr-header', passageRole: rest.passageRole || 'comprehension_child' }
+  }
+  return { ...rest, passageText: '' }
 }
 
 /**
@@ -892,7 +954,9 @@ export function recoverOfficialPyqPassageFromSource(q, source) {
     }
     if (at >= 8) {
       const headerAt = lastParagraphHeaderIndex(src.slice(0, at))
-      if (headerAt >= 0) {
+      const cardSubject = String(q.subject ?? '').trim().toLowerCase()
+      const headerSubject = headerAt >= 0 ? ocrSubjectAt(src, headerAt) : ''
+      if (headerAt >= 0 && !(cardSubject && headerSubject && headerSubject !== cardSubject)) {
         const peeled = peelOfficialPyqParagraph(src.slice(headerAt, at + 4))
         if (
           peeled.passageText &&
@@ -1043,11 +1107,11 @@ export function cleanOfficialPyqPassageBody(text) {
 const PHYS_COMPREHENSION_RE =
   /Young(?:['’]s)?\s+double|double\s+slit|oscil|interferenc|spring(?:-|\s*)mass|amplitud|particles?\s*[123](?:\s*[,–-]\s*[123]){1,2}|as shown in th/i
 const MATH_COMPREHENSION_RE =
-  /set of all relations\s+R\s+from|Let\s*\$?\s*S\s*=\s*\\?\{?\s*1\s*,\s*2\s*,\s*3|sin\s*\^\s*\{?\s*2\s*\}?\s*x|n\s*\(\s*X\s*\)|n\s*\(\s*Y\s*\)|range of\s+R\s+has exactly/i
+  /set of all relations\s+R\s+from|Let\s*\$?\s*S\s*=\s*\\?\{?\s*1\s*,\s*2\s*,\s*3|sin\s*\^\s*\{?\s*2\s*\}?\s*(?:\\mathrm\s*\{\s*)?x|n\s*\(\s*X\s*\)|n\s*\(\s*Y\s*\)|range of\s+R\s+has exactly/i
 const CHEM_ORGANIC_RE =
-  /C_?\{?9\}?H_?\{?18\}?O_?\{?2\}?|organic compound\s+P\b|oxygen atoms in\s+S\s+and\s+T/i
+  /C_?\{?9\}?H_?\{?18\}?O_?\{?2\}?|organic compound\s+P\b|oxygen atoms in\s+S\s+and\s+T|molecular weight of\s+U|copolymer/i
 const CHEM_INORG_RE =
-  /ferricyanide|molecular weight of\s+U|moles of\s+KI|zinc ions|formula of\s+Q/i
+  /ferricyanide|moles of\s+KI|zinc ions|formula of\s+Q/i
 const CHEM_COMPREHENSION_RE = new RegExp(
   `${CHEM_ORGANIC_RE.source}|${CHEM_INORG_RE.source}|van'?t\\s*Hoff|boiling point`,
   'i',
@@ -1160,7 +1224,12 @@ function pickOcrParagraphForCard(q, source, stored = '') {
   const paras = extractOfficialPyqParagraphsFromOcr(src)
   const n = Number(q?.printedNumber || q?.questionNumber || q?.pyqSlot)
   const blob = `${q?.text || ''} ${q?.subject || ''} ${stored}`
-  const noConflict = (p) => p?.passageText && !passageConflictsCard(blob, p.passageText)
+  const cardSubject = String(q?.subject ?? '').trim().toLowerCase()
+  // Printed numbers 14–17 repeat in every subject; a paragraph never crosses its subject part.
+  const noConflict = (p) =>
+    p?.passageText &&
+    !(cardSubject && p.subject && p.subject !== cardSubject) &&
+    !passageConflictsCard(blob, p.passageText)
   // Prefer the paragraph that sits just above this stem in OCR when subjects
   // reuse printed numbers 14–17.
   let hit = null

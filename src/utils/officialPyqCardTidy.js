@@ -12,7 +12,7 @@ const compact = (text) =>
     .replace(/[\s${}~]/g, '')
     .toLowerCase()
 
-const MARKER_LEAD_RE = /^\s*(?:\\item\s*\[\s*Q\s*\.?\s*\]\s*|Q\s*\.\s*)(\d{1,3})\b[ \t]*[.:)]?[ \t]*/
+const MARKER_LEAD_RE = /^\s*\*?\s*(?:\\item\s*\[\s*Q\s*\.?\s*\]\s*|Q\s*\.\s*)(\d{1,3})\b[ \t]*[.:)]?[ \t]*/
 const NUMBER_LEAD_RE = /^\s*(\d{1,3})(?:[ \t]*[.)])?[ \t]+(?=\S)/
 
 /** The first two words of the text, as a pattern that tolerates any spacing. */

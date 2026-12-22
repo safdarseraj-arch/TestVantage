@@ -927,11 +927,443 @@ def _crop_box(box: dict[str, Any]) -> tuple[float, float, float, float]:
     return x0, y0, x1, y1
 
 
-def crop_original_page(paper_id: str, page: int, box: dict[str, Any]) -> dict[str, Any]:
+# Auto-crop refinement: every machine box is re-fitted to the drawing's own ink.
+# Ink pieces closer than _REFINE_JOIN_PT count as one piece (bond + atom label);
+# neighbour text / option letters / the next question sit further away.
+_REFINE_DPI = 144
+_REFINE_INK_LEVEL = 200
+_REFINE_SPECK_PX = 5
+_REFINE_JOIN_PT = 3.0
+_REFINE_PAD_PT = 4.0
+_REFINE_REACH_MIN_PT = 18.0
+_REFINE_REACH_MAX_PT = 72.0
+_REFINE_REACH_SHARE = 0.8
+_REFINE_KEEP_FRAC = 0.75
+_REFINE_PART_FRAC = 0.25
+_REFINE_PART_SHARE = 0.2
+_REFINE_LINE_GAP_PT = 3.5
+_REFINE_TEXT_LINE_PT = 13.0
+_REFINE_TEXT_MIN_GLYPHS = 6
+# Stem / next-question lines run across the crop; reagent lines over a scheme arrow do not.
+_REFINE_TEXT_MIN_WIDTH = 0.8
+# Prose lines cover most of their span (small word gaps); label rows such as (i) (ii) (iii) do not.
+_REFINE_TEXT_MIN_COVER = 0.6
+# Prose mixes x-height and tall letters; ground hatching and dotted rows are uniform.
+_REFINE_TEXT_HEIGHT_MIX = 1.25
+# Pages under a grey hatch stamp: only dark ink (and its anti-aliased rim) counts.
+_REFINE_DARK_LEVEL = 160
+_REFINE_MID_LEVEL = 215
+_REFINE_STAMP_SHARE = 1.5
+_REFINE_CORE_MIN_PT = 18.0
+_REFINE_RULE_PT = 2.5
+
+
+def _refine_reach(size_pt: float) -> float:
+    return min(_REFINE_REACH_MAX_PT, max(_REFINE_REACH_MIN_PT, _REFINE_REACH_SHARE * size_pt))
+
+
+def _label_mask(mask: Any) -> Any:
+    """8-connected component labels (0 = background) of a 2-D bool array, via row runs + union-find."""
+    import numpy as np
+
+    rows, cols = mask.shape
+    labels = np.zeros((rows, cols), dtype=np.int32)
+    parent: list[int] = []
+
+    def find(i: int) -> int:
+        while parent[i] != i:
+            parent[i] = parent[parent[i]]
+            i = parent[i]
+        return i
+
+    runs: list[tuple[int, int, int]] = []
+    prev: list[tuple[int, int, int]] = []
+    for y in range(rows):
+        row = mask[y]
+        if not row.any():
+            prev = []
+            continue
+        edges = np.diff(np.concatenate(([0], row.astype(np.int8), [0])))
+        starts = np.flatnonzero(edges == 1).tolist()
+        ends = np.flatnonzero(edges == -1).tolist()
+        cur: list[tuple[int, int, int]] = []
+        j = 0
+        for s, e in zip(starts, ends):
+            idx = len(parent)
+            parent.append(idx)
+            while j < len(prev) and prev[j][1] < s:
+                j += 1
+            k = j
+            while k < len(prev) and prev[k][0] <= e:
+                a, b = find(idx), find(prev[k][2])
+                if a != b:
+                    parent[max(a, b)] = min(a, b)
+                k += 1
+            cur.append((s, e, idx))
+            runs.append((y, s, e))
+        prev = cur
+    roots: dict[int, int] = {}
+    for idx, (y, s, e) in enumerate(runs):
+        root = find(idx)
+        lab = roots.setdefault(root, len(roots) + 1)
+        labels[y, s:e] = lab
+    return labels
+
+
+def _dilate_mask(mask: Any, radius: int) -> Any:
+    out = mask.copy()
+    for d in range(1, radius + 1):
+        out[:, d:] |= mask[:, :-d]
+        out[:, :-d] |= mask[:, d:]
+    wide = out.copy()
+    for d in range(1, radius + 1):
+        out[d:, :] |= wide[:-d, :]
+        out[:-d, :] |= wide[d:, :]
+    return out
+
+
+def _ink_pieces(ink: Any, join_px: int) -> tuple[Any, Any]:
+    """(piece labels, glyph labels) per ink pixel; pieces join ink closer than join_px, specks are 0."""
+    import numpy as np
+
+    raw = _label_mask(ink)
+    if raw.max() == 0:
+        return raw, raw
+    sizes = np.bincount(raw.ravel())
+    keep = sizes >= _REFINE_SPECK_PX
+    keep[0] = False
+    solid = keep[raw]
+    if not solid.any():
+        empty = np.zeros_like(raw)
+        return empty, empty
+    joined = _label_mask(_dilate_mask(solid, max(1, join_px // 2)))
+    return np.where(solid, joined, 0).astype(np.int32), np.where(solid, raw, 0)
+
+
+def _strip_rules(ink: Any, box: tuple[int, int, int, int], rule_px: float) -> Any:
+    """Ink without thin straight lines that run past both opposite box edges (table borders, separators)."""
+    import numpy as np
+
+    bx0, by0, bx1, by1 = box
+
+    def long_runs(mask: Any, lo: int, hi: int) -> Any:
+        out = np.zeros_like(mask)
+        for y in range(mask.shape[0]):
+            row = mask[y]
+            if not row[lo:hi].all():
+                continue
+            edges = np.diff(np.concatenate(([0], row.astype(np.int8), [0])))
+            for s, e in zip(np.flatnonzero(edges == 1).tolist(), np.flatnonzero(edges == -1).tolist()):
+                if s < lo and e > hi:
+                    out[y, s:e] = True
+        return out
+
+    def thin(mark: Any) -> Any:
+        keep = mark.copy()
+        for x in np.flatnonzero(mark.any(axis=0)).tolist():
+            col = mark[:, x]
+            edges = np.diff(np.concatenate(([0], col.astype(np.int8), [0])))
+            for s, e in zip(np.flatnonzero(edges == 1).tolist(), np.flatnonzero(edges == -1).tolist()):
+                if e - s > rule_px:
+                    keep[s:e, x] = False
+        return keep
+
+    horizontal = thin(long_runs(ink, bx0, bx1))
+    vertical = thin(long_runs(ink.T, by0, by1)).T
+    return ink & ~(horizontal | vertical)
+
+
+def refine_ink_box(
+    ink: Any,
+    box: tuple[int, int, int, int],
+    *,
+    px_per_pt: float = _REFINE_DPI / 72.0,
+    grow: str = "lrtb",
+) -> tuple[int, int, int, int] | None:
+    """Fit a crop box (pixels, end-exclusive) to the drawing it holds.
+
+    Keeps the main ink piece and pieces that sit mostly inside the box, grows sides
+    (listed in ``grow``) where those pieces run past the edge, drops slivers of
+    neighbouring pieces, peels a separate printed text line glued on the top/bottom,
+    then pads uniformly without touching outside ink. None when the box holds no ink.
+    """
+    import numpy as np
+
+    rows, cols = ink.shape
+    bx0 = max(0, min(cols - 1, int(box[0])))
+    by0 = max(0, min(rows - 1, int(box[1])))
+    bx1 = max(bx0 + 1, min(cols, int(box[2])))
+    by1 = max(by0 + 1, min(rows, int(box[3])))
+    ppt = max(float(px_per_pt), 0.1)
+    rule_px = _REFINE_RULE_PT * ppt
+    body = _strip_rules(ink, (bx0, by0, bx1, by1), rule_px)
+    labels, glyphs = _ink_pieces(body, max(2, int(round(_REFINE_JOIN_PT * ppt))))
+    ys, xs = np.nonzero(labels)
+    if ys.size == 0:
+        return None
+    lab = labels[ys, xs]
+    glyph = glyphs[ys, xs]
+    n = int(lab.max()) + 1
+    total = np.bincount(lab, minlength=n)
+    inside_px = (xs >= bx0) & (xs < bx1) & (ys >= by0) & (ys < by1)
+    inside = np.bincount(lab[inside_px], minlength=n)
+    if not inside[1:].any():
+        return None
+    big = max(rows, cols) + 1
+    min_x = np.full(n, big)
+    min_y = np.full(n, big)
+    max_x = np.full(n, -1)
+    max_y = np.full(n, -1)
+    np.minimum.at(min_x, lab, xs)
+    np.minimum.at(min_y, lab, ys)
+    np.maximum.at(max_x, lab, xs)
+    np.maximum.at(max_y, lab, ys)
+    width = max_x - min_x + 1
+    height = max_y - min_y + 1
+    frac = inside / np.maximum(total, 1)
+    rule = ((height <= rule_px) & (width > 2 * (bx1 - bx0))) | ((width <= rule_px) & (height > 2 * (by1 - by0)))
+    candidate = (inside > 0) & ~(rule & (frac < 0.5))
+    candidate[0] = False
+    if not candidate.any():
+        return None
+    core = int(np.argmax(np.where(candidate, inside, -1)))
+    keep = candidate & (
+        (frac >= _REFINE_KEEP_FRAC) | ((inside >= _REFINE_PART_SHARE * inside[core]) & (frac >= _REFINE_PART_FRAC))
+    )
+    keep[core] = True
+
+    reach_x = int(round(_refine_reach((bx1 - bx0) / ppt) * ppt))
+    reach_y = int(round(_refine_reach((by1 - by0) / ppt) * ppt))
+    lim_x0 = bx0 - reach_x if "l" in grow else bx0
+    lim_x1 = bx1 + reach_x if "r" in grow else bx1
+    lim_y0 = by0 - reach_y if "t" in grow else by0
+    lim_y1 = by1 + reach_y if "b" in grow else by1
+
+    def extent(kept: Any) -> tuple[int, int, int, int]:
+        sel = kept[lab]
+        sx, sy = xs[sel], ys[sel]
+        ok = (sx >= lim_x0) & (sx < lim_x1) & (sy >= lim_y0) & (sy < lim_y1)
+        sx, sy = sx[ok], sy[ok]
+        if sx.size == 0:
+            return bx0, by0, bx1, by1
+        return int(sx.min()), int(sy.min()), int(sx.max()) + 1, int(sy.max()) + 1
+
+    gn = int(glyph.max()) + 1
+    g_x0 = np.full(gn, big)
+    g_y0 = np.full(gn, big)
+    g_x1 = np.full(gn, -1)
+    g_y1 = np.full(gn, -1)
+    np.minimum.at(g_x0, glyph, xs)
+    np.minimum.at(g_y0, glyph, ys)
+    np.maximum.at(g_x1, glyph, xs)
+    np.maximum.at(g_y1, glyph, ys)
+    g_h = g_y1 - g_y0 + 1
+    line_px = _REFINE_TEXT_LINE_PT * ppt
+
+    def prose_line(ids: Any, span: int) -> bool:
+        """Printed words: many glyphs, mixed letter heights, few gaps, a good share of the crop width."""
+        ids = np.asarray(ids)
+        if ids.size < _REFINE_TEXT_MIN_GLYPHS:
+            return False
+        heights = g_h[ids]
+        if np.percentile(heights, 90) < _REFINE_TEXT_HEIGHT_MIX * np.percentile(heights, 10):
+            return False
+        lx0, lx1 = int(g_x0[ids].min()), int(g_x1[ids].max()) + 1
+        if lx1 - lx0 < _REFINE_TEXT_MIN_WIDTH * span:
+            return False
+        covered = np.zeros(lx1 - lx0, dtype=bool)
+        for i in ids.tolist():
+            covered[int(g_x0[i]) - lx0 : int(g_x1[i]) + 1 - lx0] = True
+        return bool(covered.mean() >= _REFINE_TEXT_MIN_COVER)
+
+    def clamp_grown_line(kept: Any, top: bool) -> bool:
+        """Stop growth before a prose line that touches the drawing just past the box edge."""
+        nonlocal lim_y0, lim_y1
+        ex0, ey0, ex1, ey1 = extent(kept)
+        if (top and ey0 >= by0) or (not top and ey1 <= by1):
+            return False
+        sel = (xs >= lim_x0) & (xs < lim_x1) & (ys >= lim_y0) & (ys < lim_y1)
+        ids = np.unique(glyph[sel])
+        ids = ids[(ids > 0) & (g_h[ids] <= line_px)]
+        if top:
+            ids = ids[(g_y0[ids] < by0) & (g_y0[ids] < ey0 + line_px) & (g_y1[ids] >= ey0)]
+        else:
+            ids = ids[(g_y1[ids] >= by1) & (g_y1[ids] >= ey1 - line_px) & (g_y0[ids] < ey1)]
+        if not prose_line(ids, ex1 - ex0):
+            return False
+        if top:
+            lim_y0 = int(g_y1[ids].max()) + 1
+        else:
+            lim_y1 = int(g_y0[ids].min())
+        return True
+
+    for top in (True, False):
+        for _ in range(2):
+            if not clamp_grown_line(keep, top):
+                break
+
+    def peel_line(kept: Any, top: bool) -> bool:
+        ex0, ey0, ex1, ey1 = extent(kept)
+        sel = kept[lab] & (xs >= ex0) & (xs < ex1) & (ys >= ey0) & (ys < ey1)
+        occupied = np.zeros(ey1 - ey0, dtype=bool)
+        occupied[ys[sel] - ey0] = True
+        gap_px = max(2, int(round(_REFINE_LINE_GAP_PT * ppt)))
+        bands: list[list[int]] = []
+        blank = 0
+        for i, used in enumerate(occupied.tolist()):
+            if used:
+                if bands and blank < gap_px:
+                    bands[-1][1] = i + 1
+                else:
+                    bands.append([i, i + 1])
+                blank = 0
+            else:
+                blank += 1
+        if len(bands) < 2:
+            return False
+        a, b = bands[0] if top else bands[-1]
+        a, b = a + ey0, b + ey0
+        if b - a > line_px:
+            return False
+        pieces = [i for i in np.flatnonzero(kept).tolist() if min_y[i] >= a and max_y[i] < b]
+        if not pieces or core in pieces:
+            return False
+        if height[core] < max(_REFINE_CORE_MIN_PT * ppt, 1.6 * (b - a)):
+            return False
+        ids = np.unique(glyph[np.isin(lab, pieces)])
+        if not prose_line(ids[ids > 0], ex1 - ex0):
+            return False
+        kept[pieces] = False
+        return True
+
+    for top in (True, False):
+        for _ in range(2):
+            if not peel_line(keep, top):
+                break
+    x0, y0, x1, y1 = extent(keep)
+
+    pad = max(1, int(round(_REFINE_PAD_PT * ppt)))
+
+    def clear_cols(c: int, r0: int, r1: int) -> bool:
+        return 0 <= c < cols and not ink[max(0, r0) : max(0, r1), c].any()
+
+    def clear_rows(r: int, c0: int, c1: int) -> bool:
+        return 0 <= r < rows and not ink[r, max(0, c0) : max(0, c1)].any()
+
+    stop_x0 = 0 if "l" in grow else bx0
+    stop_x1 = cols if "r" in grow else bx1
+    stop_y0 = 0 if "t" in grow else by0
+    stop_y1 = rows if "b" in grow else by1
+    for _ in range(pad):
+        if y0 - 1 >= stop_y0 and clear_rows(y0 - 1, x0, x1):
+            y0 -= 1
+        if y1 + 1 <= stop_y1 and clear_rows(y1, x0, x1):
+            y1 += 1
+    for _ in range(pad):
+        if x0 - 1 >= stop_x0 and clear_cols(x0 - 1, y0, y1):
+            x0 -= 1
+        if x1 + 1 <= stop_x1 and clear_cols(x1, y0, y1):
+            x1 += 1
+    return x0, y0, x1, y1
+
+
+def _refine_ink(gray: Any) -> Any:
+    dark = gray < _REFINE_DARK_LEVEL
+    mid = (gray >= _REFINE_DARK_LEVEL) & (gray < _REFINE_MID_LEVEL)
+    if int(mid.sum()) > _REFINE_STAMP_SHARE * max(int(dark.sum()), 1):
+        return dark | ((gray < _REFINE_INK_LEVEL) & _dilate_mask(dark, 1))
+    return gray < _REFINE_INK_LEVEL
+
+
+def refine_crop_box(page: fitz.Page, box: Box, *, grow: str = "lrtb") -> Box:
+    """Machine crop box (page fractions) fitted to the drawing's ink on ``page``; the box itself if unsure."""
+    import numpy as np
+
+    rect = page.rect
+    pw, ph = rect.width or 1.0, rect.height or 1.0
+    x0, y0, x1, y1 = (float(v) for v in box)
+    reach_x = _refine_reach((x1 - x0) * pw) + _REFINE_PAD_PT
+    reach_y = _refine_reach((y1 - y0) * ph) + _REFINE_PAD_PT
+    region = fitz.Rect(
+        rect.x0 + x0 * pw - reach_x,
+        rect.y0 + y0 * ph - reach_y,
+        rect.x0 + x1 * pw + reach_x,
+        rect.y0 + y1 * ph + reach_y,
+    ) & rect
+    if region.is_empty or region.width < 2 or region.height < 2:
+        return box
+    scale = _REFINE_DPI / 72.0
+    try:
+        pix = page.get_pixmap(matrix=fitz.Matrix(scale, scale), clip=region, colorspace=fitz.csGRAY, alpha=False)
+    except Exception:
+        logger.debug("Crop refine render failed", exc_info=True)
+        return box
+    gray = np.frombuffer(pix.samples, dtype=np.uint8).reshape(pix.height, pix.stride)[:, : pix.width]
+    sx = pix.width / region.width
+    sy = pix.height / region.height
+    px_box = (
+        int(round((rect.x0 + x0 * pw - region.x0) * sx)),
+        int(round((rect.y0 + y0 * ph - region.y0) * sy)),
+        int(round((rect.x0 + x1 * pw - region.x0) * sx)),
+        int(round((rect.y0 + y1 * ph - region.y0) * sy)),
+    )
+    fitted = refine_ink_box(_refine_ink(gray), px_box, px_per_pt=(sx + sy) / 2.0, grow=grow)
+    if fitted is None:
+        return box
+    out = (
+        max(0.0, (region.x0 + fitted[0] / sx - rect.x0) / pw),
+        max(0.0, (region.y0 + fitted[1] / sy - rect.y0) / ph),
+        min(1.0, (region.x0 + fitted[2] / sx - rect.x0) / pw),
+        min(1.0, (region.y0 + fitted[3] / sy - rect.y0) / ph),
+    )
+    if out[2] - out[0] < _MIN_CROP_FRACTION or out[3] - out[1] < _MIN_CROP_FRACTION:
+        return box
+    return out
+
+
+def _refined_clip(pdf_page: fitz.Page, look_page: fitz.Page | None, box: Box, grow: str) -> tuple[fitz.Rect, Box]:
+    """Refine ``box`` on ``look_page`` (washed view when present) and return the clip on ``pdf_page``."""
+    try:
+        box = refine_crop_box(look_page or pdf_page, box, grow=grow)
+    except Exception:
+        logger.debug("Crop refine skipped", exc_info=True)
+    rect = pdf_page.rect
+    clip = fitz.Rect(
+        rect.x0 + box[0] * rect.width,
+        rect.y0 + box[1] * rect.height,
+        rect.x0 + box[2] * rect.width,
+        rect.y0 + box[3] * rect.height,
+    ) & rect
+    return clip, box
+
+
+def _look_doc(view: Path | None, cut: Path) -> fitz.Document | None:
+    """The washed view file, opened for ink analysis, when it is a different file with the same pages."""
+    if view is None or view == cut or view.suffix != cut.suffix:
+        return None
+    try:
+        return fitz.open(str(view))
+    except Exception:
+        return None
+
+
+def _look_page(look: fitz.Document | None, page: int, pdf_page: fitz.Page) -> fitz.Page | None:
+    if look is None or not 1 <= page <= look.page_count:
+        return None
+    candidate = look[page - 1]
+    if abs(candidate.rect.width - pdf_page.rect.width) > 1 or abs(candidate.rect.height - pdf_page.rect.height) > 1:
+        return None
+    return candidate
+
+
+def crop_original_page(
+    paper_id: str, page: int, box: dict[str, Any], *, refine: bool = True, grow: str = "lrtb"
+) -> dict[str, Any]:
     """Cut one box (page fractions) out of the original page as a PNG. Copies pixels only; nothing is redrawn.
 
     Prefer the unwashed ``.raw`` upload when present so crop wash sees true hatch stipple
     (already-washed view files can leave stamp residue that looks like ink).
+    ``refine`` fits machine boxes to the drawing's ink (admin hand-drawn boxes pass False).
     """
     path = _raw_original_file(paper_id) or _original_file(paper_id)
     if path is None:
@@ -948,6 +1380,13 @@ def crop_original_page(paper_id: str, page: int, box: dict[str, Any]) -> dict[st
             rect.x0 + x1 * rect.width,
             rect.y0 + y1 * rect.height,
         )
+        if refine:
+            look = _look_doc(_original_file(paper_id), path)
+            try:
+                clip, (x0, y0, x1, y1) = _refined_clip(pdf_page, _look_page(look, page, pdf_page), (x0, y0, x1, y1), grow)
+            finally:
+                if look is not None:
+                    look.close()
         scale = (_CROP_DPI / 72.0) if path.suffix == ".pdf" else 1.0
         return _save_crop(paper_id, page, pdf_page, clip, scale, (x0, y0, x1, y1))
 
@@ -1274,6 +1713,7 @@ def crops_for_mathpix_links(paper_id: str, urls: list[str], institute: bool = Fa
     skipped: list[str] = []
     seen_ids: set[str] = set()
     letter_cache: dict[int, list[tuple[str, Box]]] = {}
+    look = _look_doc(None if institute else _original_file(paper_id), path)
     with fitz.open(str(path)) as doc:
         for url in list(dict.fromkeys(str(u or "") for u in urls))[:_MAX_MATHPIX_URLS]:
             box = _mathpix_box(url)
@@ -1299,21 +1739,20 @@ def crops_for_mathpix_links(paper_id: str, urls: list[str], institute: bool = Fa
                 (clip.y1 - rect.y0) / rect.height,
             )
             # Option-sized Mathpix cuts often keep the printed (A). The card already shows A.
+            grow = "lrtb"
             if not institute and (box[3] - box[1]) <= _OPTION_LETTER_CROP_MAX_H:
                 if page not in letter_cache:
                     letter_cache[page] = _page_option_letters(path, page)
                 peeled = peel_option_letter_from_figure_box(box, letter_cache[page], "")
                 if peeled[0] > box[0] + 0.001:
                     box = peeled
-                    clip = fitz.Rect(
-                        rect.x0 + box[0] * rect.width,
-                        rect.y0 + box[1] * rect.height,
-                        rect.x0 + box[2] * rect.width,
-                        rect.y0 + box[3] * rect.height,
-                    ) & rect
+                    grow = "rtb"
+            clip, box = _refined_clip(pdf_page, _look_page(look, page, pdf_page), box, grow)
             crop_id = f"{paper_id}-institute" if institute else paper_id
             out[url] = _save_crop(crop_id, page, pdf_page, clip, _CROP_DPI / 72.0, box)["url"]
             keyed[str(_mathpix_key(url))] = out[url]
+    if look is not None:
+        look.close()
     if institute and seen_ids - _institute_picture_ids(paper_id):
         meta = _read_institute_meta(paper_id)
         meta["picture_ids"] = sorted(_institute_picture_ids(paper_id) | seen_ids)
@@ -1454,6 +1893,7 @@ def crop_institute_solution_figures(paper_id: str) -> dict[str, Any]:
         raise OriginalMissingError(INSTITUTE_MISSING_MESSAGE)
     figures: list[dict[str, Any]] = []
     seen: set[tuple[str, int]] = set()
+    look = _look_doc(_institute_file(paper_id), path)
     with fitz.open(str(path)) as doc:
         for page_index, page in enumerate(doc):
             owners = _institute_page_sol_owners(page)
@@ -1487,6 +1927,7 @@ def crop_institute_solution_figures(paper_id: str) -> dict[str, Any]:
                 )
                 if frac[2] - frac[0] < _MIN_CROP_FRACTION or frac[3] - frac[1] < _MIN_CROP_FRACTION:
                     continue
+                box, frac = _refined_clip(page, _look_page(look, page_index + 1, page), frac, "lrtb")
                 crop = _save_crop(
                     f"{paper_id}-institute",
                     page_index + 1,
@@ -1506,6 +1947,8 @@ def crop_institute_solution_figures(paper_id: str) -> dict[str, Any]:
                         "height": crop["height"],
                     }
                 )
+    if look is not None:
+        look.close()
     return {"figures": figures, "count": len(figures)}
 
 
@@ -1738,8 +2181,13 @@ def snap_box_to_ink(
             break
     for lx0, ly0, lx1, ly1 in labels or []:
         overlaps = lx1 > x0 and lx0 < x1 and ly1 > y0 and ly0 < y1
-        if overlaps and (lx0 + lx1) / 2 < x0 + 0.35 * (x1 - x0):
+        if not overlaps:
+            continue
+        mid = (lx0 + lx1) / 2
+        if mid < x0 + 0.35 * (x1 - x0):
             x0 = max(x0, lx1 + 0.002)
+        elif mid > x0 + 0.65 * (x1 - x0):
+            x1 = min(x1, lx0 - 0.002)
     if x1 - x0 < _MIN_FIGURE_W:
         return None
     c0, c1, r0, r1 = px(x0, cols), px(x1, cols), px(y0, rows), px(y1, rows)
@@ -1758,8 +2206,11 @@ def snap_box_to_ink(
     )
     for lx0, ly0, lx1, ly1 in labels or []:
         if lx1 > snapped[0] and lx0 < snapped[2] and ly1 > snapped[1] and ly0 < snapped[3]:
-            if (lx0 + lx1) / 2 < snapped[0] + 0.35 * (snapped[2] - snapped[0]):
+            mid = (lx0 + lx1) / 2
+            if mid < snapped[0] + 0.35 * (snapped[2] - snapped[0]):
                 snapped = (max(snapped[0], lx1 + 0.002), *snapped[1:])
+            elif mid > snapped[0] + 0.65 * (snapped[2] - snapped[0]):
+                snapped = (snapped[0], snapped[1], min(snapped[2], lx0 - 0.002), snapped[3])
     if snapped[2] - snapped[0] < _MIN_CROP_FRACTION or snapped[3] - snapped[1] < _MIN_CROP_FRACTION:
         return None
     return tuple(float(v) for v in snapped)
@@ -2169,15 +2620,35 @@ def crop_suggested_figures(paper_id: str, pages: list[int], figures: list[Any]) 
             ink_cache[page] = _page_ink_and_labels(path, page)
             letter_cache[page] = _page_option_letters(letter_path or path, page)
         ink, labels = ink_cache[page]
+        grow = "lrtb"
         # Stem/passage: tighten Gemini's box first so a loose snap cannot merge the ask
         # line + diagram + option scraps into one crop (2021 P1 Phys Q12).
         if place in ("text", "passage", "solution"):
             tightened = tighten_stem_figure_box(ink, box)
-            snapped = tightened if tightened is not None else snap_box_to_ink(ink, box, labels, place=place)
+            if tightened is not None:
+                # Allow horizontal snap to recover clipped diagram edges without pulling back
+                # peeled ask-line text above or option scraps below.
+                grow = "lr"
+                try:
+                    import numpy as np
+
+                    masked = np.array(ink, copy=True)
+                    ink_rows = int(ink.shape[0])
+                    r_top = max(0, min(ink_rows, int(round(tightened[1] * ink_rows)) - 1))
+                    r_bot = max(r_top, min(ink_rows, int(round(tightened[3] * ink_rows)) + 1))
+                    masked[:r_top, :] = False
+                    masked[r_bot:, :] = False
+                    snapped = snap_box_to_ink(masked, tightened, labels, place=place) or tightened
+                except Exception:
+                    snapped = tightened
+            else:
+                snapped = snap_box_to_ink(ink, box, labels, place=place)
         elif re.fullmatch(r"[A-H]", place or ""):
             # Peel stem scrap on Gemini's box first — upward snap grow merges "diol is" into the Newman.
             tightened_opt = tighten_option_figure_box(ink, box)
             seed = tightened_opt if tightened_opt is not None else box
+            # Refine must not grow back into a peeled stem scrap or printed (A).
+            grow = "rb"
             # Snap sides/bottom only: mask ink above the seed so stem prose cannot return.
             # Also clamp y0 — option V-margin alone can re-include the peeled stem line.
             try:
@@ -2242,7 +2713,7 @@ def crop_suggested_figures(paper_id: str, pages: list[int], figures: list[Any]) 
                 logger.info("Compare figure box looks clubbed/watermark slab: %s", data)
                 continue
         try:
-            crop = crop_original_page(paper_id, page, dict(zip(("x0", "y0", "x1", "y1"), snapped)))
+            crop = crop_original_page(paper_id, page, dict(zip(("x0", "y0", "x1", "y1"), snapped)), grow=grow)
         except (ValueError, OriginalMissingError) as exc:
             logger.warning("Compare figure crop failed (%s): %s", exc, data)
             continue
@@ -2573,8 +3044,9 @@ def auto_crop_reaction_scheme(
             last_reason = "no_scheme_ink"
             continue
         try:
+            # Top/bottom stay inside the lead line and the option drawings.
             crop = crop_original_page(
-                paper_id, pno, {"x0": box[0], "y0": box[1], "x1": box[2], "y1": box[3]}
+                paper_id, pno, {"x0": box[0], "y0": box[1], "x1": box[2], "y1": box[3]}, grow="lr"
             )
         except (ValueError, OriginalMissingError) as exc:
             last_reason = str(exc)[:120]

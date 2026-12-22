@@ -437,7 +437,7 @@ export function factsForPaper(paper) {
 }
 
 const PASSAGE_HEADER_RE =
-  /\\section\*?\{\s*(?:Question\s+Stem|Paragraph|Passage|Comprehension)[^}]*\}|(?:^|\n)[ \t]*(?:Question\s+Stem(?:\s+for\s+Question\s+Nos?\.?\s*\d{1,3}\s*(?:and|&|to|-|–|,)\s*\d{1,3})?|PARAGRAPH\b[^\n]{0,30}|Paragraph[ \t]*[A-Z0-9'"“”‘’]{0,6}|Passage[ \t]*[A-Z0-9'"“”‘’]{0,6}|Comprehension[ \t]*[A-Z0-9'"“”‘’]{0,6})[ \t]*(?=\n|$)/g
+  /\\section\*?\{\s*["“”'‘’]?\s*(?:Question\s+Stem|Paragraph|PARAGRAPH|Passage|PASSAGE|Comprehension|COMPREHENSION)[^}]*\}|(?:^|\n)[ \t]*["“”'‘’]?(?:Question\s+Stem(?:\s+for\s+Question\s+Nos?\.?\s*\d{1,3}\s*(?:and|&|to|-|–|,)\s*\d{1,3})?|PARAGRAPH\b[^\n]{0,30}|Paragraph[ \t]*[A-Z0-9'"“”‘’]{0,6}|Passage[ \t]*[A-Z0-9'"“”‘’]{0,6}|Comprehension[ \t]*[A-Z0-9'"“”‘’]{0,6})[ \t]*(?=\n|$)/g
 
 const ANY_Q_MARKER_RE =
   /\\item\s*\[\s*Q\.?\s*\]\s*\d{1,3}(?!\d)|\\item\s*\[\s*Q\.?\s*\d{1,3}\s*\]|\\item\s*\[\s*\d{1,3}\s*\.?]\s*(?=[A-Za-z$\\*])|\\item\s*\[\s*\]\s*\*?\s*(?:Q\s*\.?\s*)?\d{1,3}(?!\d)(?!\s*[-–])|(?<![A-Za-z\\])\*?Q\s*\.\s*\d{1,3}(?!\d)|(?:^|\n)[ \t]*\*?\d{1,3}\.(?!\d)[ \t]+(?=[A-Za-z$\\])/gm

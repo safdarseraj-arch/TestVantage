@@ -533,7 +533,8 @@ export function officialPyqOriginalPageUrl(paperId, page) {
  * Cut a box out of one original page; the server copies the pixels (no Gemini).
  * @param {string} paperId
  * @param {number} page 1-based
- * @param {{ x0: number, y0: number, x1: number, y1: number }} box fractions of the page (0..1)
+ * @param {{ x0: number, y0: number, x1: number, y1: number, refine?: boolean }} box fractions of the page (0..1);
+ *   `refine: false` cuts the box exactly as drawn (otherwise the server fits it to the drawing's ink)
  * @returns {Promise<{ url: string, width: number, height: number }>}
  */
 export async function cropOfficialPyqOriginalPage(paperId, page, box) {

@@ -165,6 +165,7 @@ function CroppablePage({ paperId, page, mod, cropTargets, onCrop, onImgError }) 
         y0: Math.min(box.y0, box.y1),
         x1: Math.max(box.x0, box.x1),
         y1: Math.max(box.y0, box.y1),
+        refine: false,
       })
       if (!out?.url) throw new Error('The helper did not return the picture.')
       onCrop(target, out.url)

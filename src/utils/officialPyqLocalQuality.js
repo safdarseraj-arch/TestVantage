@@ -36,7 +36,11 @@ import {
   officialPyqCardIsMachineEdited,
   updateOfficialPyqPendingPaper,
 } from './officialPyqPendingStore.js'
-import { peelOfficialPyqCardForDisplay } from './passage.js'
+import {
+  officialPyqPassageSubjectMismatch,
+  peelOfficialPyqCardForDisplay,
+  withOfficialPyqPassageSubjectRepaired,
+} from './passage.js'
 import { sanitizeStemForDisplay, stemLooksIncompleteOnDisplay } from './sanitizeStemForDisplay.js'
 import {
   keepStructuredQuestionLines,
@@ -317,7 +321,7 @@ function hasScrapOption(q) {
   return scrapOpt || leftovers || blank || repeats || cut
 }
 
-export const LOCAL_QUALITY_REVISION = 74
+export const LOCAL_QUALITY_REVISION = 77
 
 /**
  * Layout slips that draw without errors but look wrong (2024 P1 Math Q14/Q15/Q17, Chem Q4):
@@ -1088,6 +1092,14 @@ export function printedSolutionWasChanged(q, fresh) {
   if (normalizeSolutionCompareText(saved) === normalizeSolutionCompareText(printed)) return false
   // Same Mathpix crops after heal (stem-span vs end-section layout) — keep as printed.
   if (sameSolutionCropSet(saved, printed)) return false
+  // Printed `<smiles>` / scan figures replaced by original-page crops (`/original/crops/`) is the
+  // desired repair, not a rewrite — never put them back over the printed drawing crops (2024 P2 Q41).
+  if (
+    /\/original\/crops\//i.test(saved) &&
+    (/<smiles>/i.test(printed) || [...extractMathpixImageUrls(printed)].some((u) => !/\/original\/crops\//i.test(u)))
+  ) {
+    return false
+  }
   // Dollar / aligned wrap, or stripping glued answer-key / next-Q Sol. bleed, is not a rewrite.
   try {
     const tidy = (s) => {
@@ -1203,7 +1215,9 @@ function withBookletPlacementNotes(result, paper, ocr, questions) {
     const probe = line.replace(/^\\(?:sub)*section\*?\{([\s\S]*)\}$/, '$1').trim()
     const name = /PART\s*[-\u2013\u2014]?\s*(?:IV|I{1,3}|[1-4])\s*[:.\-\u2013\u2014]\s*(PHYSICS|CHEMISTRY|MATHEMATICS)/i.exec(probe)
     const bare = /^(PHYSICS|CHEMISTRY|MATHEMATICS)$/i.exec(probe)
-    const subject = String(name?.[1] || bare?.[1] || '').toLowerCase()
+    // First subject named at the end of the booklet title ("… (PAPER-2) Mathematics", 2024 P2).
+    const titled = /\bPAPER\s*[-\u2013]?\s*\d\s*\)?\s*[:.\-\u2013]?\s*(PHYSICS|CHEMISTRY|MATHEMATICS)$/i.exec(probe)
+    const subject = String(name?.[1] || bare?.[1] || titled?.[1] || '').toLowerCase()
     if (subject && !heads.includes(subject)) heads.push(subject)
   }
   // FIITJEE page headers name the order ("…-2023-Paper-2-MPC-21"); the first subject's heading
@@ -1217,7 +1231,16 @@ function withBookletPlacementNotes(result, paper, ocr, questions) {
     const have = new Set(filled.map((q) => String(q?.subject ?? '').trim().toLowerCase()).filter(Boolean))
     const missing = heads.filter((s) => !have.has(s))
     const first = String(filled[0]?.subject ?? '').trim().toLowerCase()
-    if (missing.length || (first && first !== heads[0])) {
+    // When Mathpix skips the first subject's heading (often inside the cover title, 2024 P2),
+    // `heads` only has the 2nd and 3rd subjects (e.g. Physics, Chemistry) while the paper has
+    // all 3 subjects starting with the omitted 1st subject (Mathematics). Accept that order.
+    const omittedFirstHeading =
+      heads.length === 2 &&
+      !missing.length &&
+      have.size === 3 &&
+      first &&
+      !heads.includes(first)
+    if (missing.length || (first && first !== heads[0] && !omittedFirstHeading)) {
       const label = { physics: 'Physics', chemistry: 'Chemistry', mathematics: 'Mathematics' }
       lines.push(
         `Booklet order is ${heads.map((s) => label[s] || s).join(', ')}. This paper starts with ${label[first] || first || 'no subject'}${missing.length ? ` and is missing ${missing.map((s) => label[s] || s).join(', ')}` : ''}. Do not approve.`,
@@ -1591,6 +1614,11 @@ function cardDamageReason(q, fresh, passageLostFigure, solutionRules = true, ite
   if (/(?:^|\n)\s*\}\s*(?:\n|$)/.test(String(q?.text ?? ''))) {
     return 'A leftover brace from the page is still in the question'
   }
+  const passageSubject = officialPyqPassageSubjectMismatch(q, ocr)
+  if (passageSubject) {
+    const name = (s) => ({ physics: 'Physics', chemistry: 'Chemistry', mathematics: 'Mathematics' })[s] || s
+    return `The paragraph on this ${name(String(q.subject).toLowerCase())} question is printed in the ${name(passageSubject)} part of the paper; this question's own paragraph is put back from the scan`
+  }
   const layout = cardLayoutReason(q)
   if (layout) return layout
   const typeNow = String(q?.questionType ?? '').toLowerCase()
@@ -1843,6 +1871,7 @@ function withBookletSolutionRestored(q, ocr) {
   const wordsOf = (value) =>
     String(value ?? '')
       .toLowerCase()
+      .replace(/<smiles>[\s\S]*?<\/smiles>/gi, ' ')
       .replace(/!\[[^\]]*\]\([^)]*\)|\\includegraphics(?:\[[^\]]*\])?\{[^}]*\}|https?:\/\/\S+|\/api\/\S+/gi, ' ')
       .replace(/\$[^$]*\$/g, ' ')
       .replace(/\\[a-zA-Z]+/g, ' ')
@@ -1854,7 +1883,11 @@ function withBookletSolutionRestored(q, ocr) {
   const right = [...new Set(wordsOf(have))]
   const overlap =
     left.size && right.length ? right.filter((w) => left.has(w)).length / Math.min(left.size, right.length) : 0
+  // Boxes of the original page are the printed Sol. itself, drawn instead of the scan's
+  // structure codes / text (2024 P2 Chem Q41); never swap them back for the booklet's copy.
+  const pageCropsOnly = !right.length && /\/original\/crops\//i.test(have)
   const sameWorking =
+    pageCropsOnly ||
     (!left.size && !right.length && stripPrintedKeyHead(book) === stripPrintedKeyHead(have)) ||
     (left.size > 0 && right.length > 0 && overlap >= 0.25)
   const wrong = book.trim().length > 40 && have.trim().length > 20 && !sameWorking
@@ -1910,7 +1943,7 @@ function withLayoutRepaired(q) {
 }
 
 function withDamageRepaired(q, fresh, siblingPassage, items = [], ocr = '') {
-  let next = withLayoutRepaired(withPrintedNumericalKey(q))
+  let next = withOfficialPyqPassageSubjectRepaired(withLayoutRepaired(withPrintedNumericalKey(q)), ocr)
   if (answerLabelWithoutAnswer(next)) {
     const { answerConfidence: _confidence, ...rest } = next
     next = { ...rest, answerSource: 'unknown' }
@@ -2957,6 +2990,9 @@ function repairFailingCard(q, ocr) {
       /* keep the card; the scan slice did not display cleanly */
     }
   }
+  // The scan window starts at the printed marker ("\item[] *Q. 7 The …", 2024 P2 Chem Q41).
+  const unnumbered = stemWithoutPrintedNumber(next, ocr)
+  if (unnumbered) next = { ...next, text: unnumbered }
   next = withBookletSolutionRestored(next, ocr)
   // A scan rebuild can clear empty option boxes and still rewrite `$\_\_\_\_$` as `____` (2025 P2 Q11).
   next = withScanAnswerBlankRestored(next, freshPrintedCard(next, ocr))

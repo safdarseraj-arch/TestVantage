@@ -53,8 +53,11 @@ with tempfile.TemporaryDirectory() as tmp:
 
     name = result["crops"][LINK].split("?")[0][len(opc.CROP_URL_PREFIX):]
     pix = fitz.Pixmap(opc.read_crop(name))
-    # Crop DPI is 280 (sharper Newman / structure options); box is 144×72 pt → 560×280 px.
-    check("crop is the box at crop DPI", abs(pix.width - 560) <= 2 and abs(pix.height - 280) <= 2)
+    # Crop DPI is 280 (sharper Newman / structure options); the drawing fills the 144×72 pt box, so the
+    # refined crop is the drawing plus the even refine pad on every side.
+    pad_pt = 2 * opc._REFINE_PAD_PT
+    want_w, want_h = (144 + pad_pt) * 280 / 72, (72 + pad_pt) * 280 / 72
+    check("crop is the drawing at crop DPI plus an even pad", abs(pix.width - want_w) <= 6 and abs(pix.height - want_h) <= 6)
     centre = pix.pixel(pix.width // 2, pix.height // 2)
     check("crop covers the drawing on page 2 (1-based)", centre[:3] == (0, 0, 0))
     blank = fitz.Pixmap(opc.read_crop(result["crops"][other_page].split("?")[0][len(opc.CROP_URL_PREFIX):]))

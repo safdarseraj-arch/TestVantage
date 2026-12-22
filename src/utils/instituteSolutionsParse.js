@@ -22,6 +22,17 @@ const MERGED_Q_IN_SOL_RE =
 /** Next shared passage glued under this Sol. (2021 P1 Phys Q6 → "Question Stem for Nos. 7 and 8"). */
 const MERGED_STEM_IN_SOL_RE =
   /(?:^|\n)\s*(?:\\(?:sub)*section\*?\{\s*)?Question Stem for Question Nos?\.?\s*\d{1,3}\s+and\s+\d{1,3}\b/i
+/** A lone next-passage heading left as the last line of a Sol. */
+const TRAILING_PASSAGE_HEAD_RE =
+  /\n\s*["\u201c]?\s*(?:PARAGRAPH|PASSAGE|COMPREHENSION)\s*(?:[IVX]+|\d{1,2})?\s*["\u201d]?\s*(\$\$)?\s*$/
+
+/** Drop a trailing passage heading; a `$$` glued after it stays only when it closes an open display. */
+function stripTrailingPassageHead(text) {
+  const m = TRAILING_PASSAGE_HEAD_RE.exec(text)
+  if (!m) return text
+  const head = text.slice(0, m.index)
+  return m[1] && (head.match(/\$\$/g) || []).length % 2 === 1 ? `${head}$$` : head
+}
 const SMASHED_DELTA_RE =
   /(?:\\\\\s*Delta\s*\\mathrm\{ORT\}|(?:\\mathrm\{)?Delta\}?\s*\\mathrm\{ORT\}|(?<![A-Za-z\\])Delta\s*\\mathrm\{ORT\}|(?<![A-Za-z\\])Delta(?=\s*(?:ORT|\()))/i
 /**
@@ -683,6 +694,7 @@ export function cleanInstituteSolutionBody(text) {
   cutAt(MERGED_Q_IN_SOL_RE)
   // Next passage stem glued under this Sol. (Phys Q6 ends, then "Question Stem for Nos. 7 and 8").
   cutAt(MERGED_STEM_IN_SOL_RE)
+  s = stripTrailingPassageHead(s)
   // Glued answer-key / next-page / later-Q Venn blob after this card's Sol. (2022 P1 Q1).
   cutAt(/(?:^|\n)\s*(?:ANSWER\s+KEY\b|SOLUTIONS?\s+TO\b)/i)
   cutAt(/(?:^|\n)\s*---\s*page\s*---/)
@@ -736,6 +748,18 @@ export function cleanInstituteSolutionBody(text) {
 export function healInstituteSolutionMath(text) {
   let s = String(text ?? '')
   if (!s.trim()) return s
+  // Next passage heading glued after the last line (`"PARAGRAPH II"`, 2024 P2 Chem Q49).
+  s = stripTrailingPassageHead(s)
+  // Nested aligned closed early: `\end{aligned}$$\n$\end{aligned}$` — the outer closer fell
+  // outside the display (2024 P2 Chem Q49). A lone `$\end{…}$` never draws on its own.
+  for (let pass = 0; pass < 3; pass += 1) {
+    const before = s
+    s = s.replace(
+      /(\\end\{(?:aligned|array|cases|gathered|matrix|pmatrix|bmatrix)\})\$\$[ \t]*\n?[ \t]*\$\$?[ \t]*(\\end\{(?:aligned|array|cases|gathered|matrix|pmatrix|bmatrix)\})[ \t]*\$\$?/g,
+      (_, inner, outer) => `${inner}\n${outer}$$`,
+    )
+    if (s === before) break
+  }
   // `\mathrm{e}^{- }}` (extra brace) from a smashed integrating-factor line.
   s = s.replace(/\\mathrm\{e\}\^\{\s*-\s*\}\}/g, '\\mathrm{e}^{-}')
   s = s.replace(/\\mathrm\{e\}\^\{\s*-\s*\}(?=\s*=)/g, '\\mathrm{e}^{-}')

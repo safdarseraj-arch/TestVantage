@@ -163,4 +163,12 @@ check("scheme box prefers the top band under the lead", scheme_box is not None a
 check("scheme box pads below the ink (iii reagents)", scheme_box is not None and scheme_box[3] >= 0.21)
 check("blank scheme window rejected", find_reaction_scheme_box(np.zeros((1000, 800), dtype=bool), 0.10, 0.30) is None)
 
+# Neighbor option label on the right is kept out of the crop box.
+right_label_ink = np.zeros((1000, 800), dtype=bool)
+right_label_ink[300:400, 150:350] = True  # option A drawing
+right_label_ink[340:360, 380:405] = True  # neighbor (B) label on the right
+right_label = (380 / 800, 0.34, 405 / 800, 0.36)
+no_right_label = snap_box_to_ink(right_label_ink, (0.18, 0.29, 0.52, 0.41), [right_label])
+check("neighbor option letter on the right is kept out", no_right_label is not None and no_right_label[2] < 380 / 800)
+
 print("\nAll figure box tests passed")

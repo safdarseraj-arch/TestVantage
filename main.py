@@ -1312,6 +1312,8 @@ class OfficialPyqCropRequest(BaseModel):
     y0: float = Field(..., ge=0, le=1)
     x1: float = Field(..., ge=0, le=1)
     y1: float = Field(..., ge=0, le=1)
+    # Machine boxes are fitted to the drawing's ink; the admin's hand-drawn box is cut as drawn.
+    refine: bool = True
 
 
 class OfficialPyqAutoSchemeCropRequest(BaseModel):
@@ -1417,7 +1419,9 @@ async def official_pyq_original_crop(paper_id: str, body: OfficialPyqCropRequest
     import official_pyq_compare as opc
 
     try:
-        result = await asyncio.to_thread(opc.crop_original_page, paper_id, body.page, body.model_dump())
+        result = await asyncio.to_thread(
+            opc.crop_original_page, paper_id, body.page, body.model_dump(), refine=body.refine
+        )
     except (opc.OriginalMissingError, ValueError) as exc:
         raise _compare_http_error(exc) from exc
     return {"ok": True, **result}

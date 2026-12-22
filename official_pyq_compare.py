@@ -12,6 +12,7 @@ suggestion are boxes on the page that are cut out here, never redrawn.
 from __future__ import annotations
 
 import env_loader  # noqa: F401 - loads .env before genai.Client()
+from gemini_client import make_gemini_client
 
 import asyncio
 import hashlib
@@ -178,7 +179,7 @@ def _generate(*, retry_timeout: bool = False, **kwargs: Any) -> Any:
     key = _api_key()
     timed_out = False
     for attempt in range(_CONNECTION_TRIES):
-        client = genai.Client(api_key=key, http_options=types.HttpOptions(timeout=_GEMINI_TIMEOUT_MS))
+        client = make_gemini_client(key, _GEMINI_TIMEOUT_MS)
         try:
             return client.models.generate_content(**kwargs)
         except Exception as exc:

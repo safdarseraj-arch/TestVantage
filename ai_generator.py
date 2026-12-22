@@ -290,7 +290,9 @@ def _client() -> genai.Client:
         raise ValueError(
             "GEMINI_API_KEY is missing. Add it to onlinetest/.env, then press F5."
         )
-    return genai.Client(api_key=api_key)
+    from gemini_client import make_gemini_client
+
+    return make_gemini_client(api_key)
 
 
 def get_difficulty_instructions(

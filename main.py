@@ -333,6 +333,12 @@ async def on_startup() -> None:
     await ensure_hybrid_db_ready()
 
 
+import time as _time
+
+# Lets scripts/hybrid-api-background.mjs restart a helper older than the backend code.
+_HELPER_STARTED_AT = _time.time()
+
+
 @app.get("/health")
 @app.get("/api/health")
 async def hybrid_api_health() -> dict[str, Any]:
@@ -358,6 +364,7 @@ async def hybrid_api_health() -> dict[str, Any]:
         "api": True,
         "database": "ready" if db_ok else "unavailable",
         "pool_ai_count": pool_ai_count,
+        "started_at": _HELPER_STARTED_AT,
     }
 
 

@@ -990,4 +990,15 @@ assert.match(
   'Re-opening the same paper refreshes status from the saved list',
 )
 
+// Every Gemini client goes through gemini_client.py (IPv4 transport); a bare genai.Client()
+// hangs on broken-IPv6 networks and Hybrid AI fill sits on "Saved so far: 0".
+const backendRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
+for (const name of fs.readdirSync(backendRoot).filter((f) => f.endsWith('.py') && f !== 'gemini_client.py')) {
+  const py = fs.readFileSync(path.join(backendRoot, name), 'utf8').replace(/#[^\n]*/g, '')
+  assert.equal(/genai\.Client\(/.test(py), false, `${name} must use make_gemini_client, not genai.Client()`)
+}
+assert.match(fs.readFileSync(path.join(backendRoot, 'gemini_client.py'), 'utf8'), /local_address="0\.0\.0\.0"/)
+const starter = fs.readFileSync(path.join(backendRoot, 'scripts/hybrid-api-background.mjs'), 'utf8')
+assert.match(starter, /started_at/, 'F5 restarts a helper older than the backend code')
+
 console.log('official pyq replica ok')

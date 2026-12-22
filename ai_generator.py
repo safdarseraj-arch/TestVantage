@@ -1148,8 +1148,10 @@ def solution_as_lines(text: str) -> str:
 
 
 def published_fill_model(params: dict[str, Any] | None) -> str:
-    """Flash, except JEE Advanced and Hard, which uses Pro. Not the 8000 similar-paper cap."""
+    """Flash, except JEE Advanced and Hard, which uses Pro. Tags-only always uses Flash."""
     data = params or {}
+    if data.get("tags_only"):
+        return _MODEL_FLASH
     exam = str(data.get("exam") or "").strip().casefold().replace("_", " ").replace("-", " ")
     advanced = exam == "jee advanced" or exam == "advanced"
     raw = str(data.get("difficulty") or data.get("toughness_level") or "").strip()

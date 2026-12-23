@@ -367,7 +367,7 @@ test('Compare pictures cut from the original replace broken SMILES / pictures; F
           questionType: 'multiple_correct',
           text: 'Consider the following reaction scheme and choose the correct option(s) for the major products Q, R and S.\n\\includegraphics{https://cdn.mathpix.com/cropped/x-22.jpg?height=179&width=1074&top_left_y=348&top_left_x=345}\n$$\\mathbf{P} \\xrightarrow[\\text { (ii) } \\mathrm{NaCN}]{\\text { (i) } \\mathrm{SOCl}_{2}}$$',
           options: SMILES,
-          correctIndex: 0,
+          correctIndices: [0],
         }
       : q,
   )
@@ -771,7 +771,9 @@ const { labelNumberedQuestions } = await import('../src/utils/numberedQuestionMa
 test('2013 P2: a multiple-correct key printed as glued letters ("ANSWER : AD") is read', () => {
   assert.deepEqual(detectAnswerFromPaper('ANSWER : AD').correctIndices, [0, 3])
   assert.deepEqual(detectAnswerFromPaper('\\section*{ANSWER : ACD}').correctIndices, [0, 2, 3])
-  assert.equal(detectAnswerFromPaper('ANSWER : ABCD or BCD').answerSource, 'unknown')
+  const either = detectAnswerFromPaper('ANSWER : ABCD or BCD')
+  assert.deepEqual(either.correctIndices, [0, 1, 2, 3])
+  assert.deepEqual(either.correctIndicesAlternatives, [[1, 2, 3]])
   assert.equal(detectAnswerFromPaper('Answer: Bad luck').answerSource, 'unknown')
 })
 

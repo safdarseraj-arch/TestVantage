@@ -696,7 +696,10 @@ test('2014 P2: auto-fix rebuilds 63 scrambled cards to the 60 printed questions,
   // A machine fix that rewrote slot Q43 into Q52's question is placed by its current wording.
   assert.match(qs[42].text, /^Coefficient of \$x\^\{11\}\$/)
   assert.match(qs[51].text, /^If \$s ?t ?= ?1\$, then the tangent/)
-  assert.equal(qs[45].correctIndex, 3, 'a machine fix without an answer gets the printed key')
+  // The confirmed facts make Q46 one-or-more-correct, so its printed "D" is kept as the option-set key.
+  assert.equal(qs[45].questionType, 'multiple_correct')
+  assert.deepEqual(qs[45].correctIndices, [3], 'a machine fix without an answer gets the printed key')
+  assert.equal(qs[45].correctIndex, undefined)
   assert.doesNotMatch(qs[57].text, /^\s*58\./)
   assert.equal(String(qs[57].passageText ?? ''), '', 'section instructions are not a paragraph')
   const withPassage = qs.map((q, i) => (String(q.passageText ?? '').trim() ? i + 1 : 0)).filter(Boolean)

@@ -1167,14 +1167,26 @@ export default function OfficialPyqPending({ kind = 'official', embedded = false
         },
       })
       file = picked[manifest?.primaryFileIndex ?? 0] || file
+      let originalNote = ''
       if (paper?.id && /\.(pdf|png|jpe?g|webp)$/i.test(String(file.name || ''))) {
         // Auto-fix compares with this file, so it must be stored before the paper opens.
         setProgressLabel('Storing the original paper for Compare…')
-        await import('../utils/officialPyqOriginalCompare.js')
-          .then(({ uploadOfficialPyqOriginal }) => uploadOfficialPyqOriginal(paper.id, file))
-          .catch(() => {
-            /* compare can still use "Attach original PDF" later */
-          })
+        // A helper restart mid-upload dropped 2025 P2's original; without it Auto-fix cannot read missing keys or figures.
+        const { uploadOfficialPyqOriginal } = await import('../utils/officialPyqOriginalCompare.js')
+        let storeError = null
+        for (let attempt = 0; attempt < 3; attempt += 1) {
+          try {
+            await uploadOfficialPyqOriginal(paper.id, file)
+            storeError = null
+            break
+          } catch (err) {
+            storeError = err
+            await new Promise((resolve) => setTimeout(resolve, 2000 * (attempt + 1)))
+          }
+        }
+        if (storeError) {
+          originalNote = ` The original paper (${file.name}) could not be stored for Compare, so Auto-fix cannot read missing answers or figures from it. Open this paper and press “Attach original PDF”.`
+        }
       }
       // When the paper still has empty stems / missing figures and a PDF is on file,
       // Mathpix-fill those gaps only (same as “Fix gaps from saved PDF”). Skips if none.
@@ -1223,7 +1235,7 @@ export default function OfficialPyqPending({ kind = 'official', embedded = false
         setError(
           `Found only ${paper.questions.length} question(s)${countNote}; target is ${expected}. Do not approve if under ${min}. Use Re-parse stored OCR if the PDF text was saved, or upload again. If this was an institute solutions booklet, try “Add institute solutions” on a paper upload instead.`,
         )
-        setMessage((cloudNote || '') + partsNote)
+        setMessage((cloudNote || '') + partsNote + originalNote)
       } else if (confirmed >= 8 && paper.questions.length !== confirmed) {
         const under = paper.questions.length < confirmed
         setError(
@@ -1231,11 +1243,11 @@ export default function OfficialPyqPending({ kind = 'official', embedded = false
             ? `Landed ${paper.questions.length} question(s); you confirmed ${confirmed}. Under-count — check the PDF or Re-parse. Do not approve until the count matches.`
             : `Landed ${paper.questions.length} question(s); you confirmed ${confirmed}. Extra cards should have been trimmed — open the paper and run Quality check.`,
         )
-        setMessage((cloudNote || '') + partsNote)
+        setMessage((cloudNote || '') + partsNote + originalNote)
       } else {
         setError('')
         setMessage(
-          `Imported ${paper.questions.length} question(s) into Pending approval — not published yet.${countNote}.${cloudNote ? ` ${cloudNote}` : ''}${partsNote}`,
+          `Imported ${paper.questions.length} question(s) into Pending approval — not published yet.${countNote}.${cloudNote ? ` ${cloudNote}` : ''}${partsNote}${originalNote}`,
         )
       }
       bump()

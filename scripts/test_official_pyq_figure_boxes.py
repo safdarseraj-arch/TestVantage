@@ -150,6 +150,42 @@ check("stacked P–S reaction schemes are not clubbed", not text_figure_looks_cl
 check("wide watermark band is clubbed", text_figure_looks_clubbed(0.50, 0.15))
 check("near-page stem slab is clubbed", text_figure_looks_clubbed(0.60, 0.18))
 
+from official_pyq_compare import CompareVerdict, box_prose_word_count, needs_figure_boxes  # noqa: E402
+
+# 2025 P2 Phys Q7: two six-sheet configurations side by side (~0.63×0.18) hold no prose on the
+# text layer; the same-size box snapped onto the ask line and option (A) holds a sentence.
+sheet_words = [
+    (0.25, 0.40, 0.33, 0.41, "permittivity"),
+    (0.34, 0.40, 0.38, 0.41, "free"),
+    (0.39, 0.40, 0.43, 0.41, "space"),
+    (0.20, 0.50, 0.21, 0.51, "0"),
+    (0.25, 0.61, 0.30, 0.62, "region"),
+    (0.31, 0.61, 0.36, 0.62, "magnitude"),
+    (0.37, 0.61, 0.42, 0.62, "field"),
+]
+check("wide figure box holds no prose words", box_prose_word_count(sheet_words, (0.172, 0.421, 0.804, 0.604)) == 0)
+check("snapped slab around it holds the ask line and option", box_prose_word_count(sheet_words, (0.20, 0.39, 0.82, 0.63)) == 6)
+
+check(
+    "a missing figure without a box asks Gemini for boxes",
+    needs_figure_boxes(CompareVerdict(verdict="differs", differences=[{"kind": "missing_figure", "detail": "x"}])),
+)
+check("a [figure] placeholder without a box asks for boxes", needs_figure_boxes(CompareVerdict(verdict="differs", suggested_text="a [figure]")))
+check(
+    "a text-only difference does not",
+    not needs_figure_boxes(CompareVerdict(verdict="differs", differences=[{"kind": "missing_text", "detail": "x"}])),
+)
+check(
+    "boxes already given are not asked again",
+    not needs_figure_boxes(
+        CompareVerdict(
+            verdict="differs",
+            differences=[{"kind": "missing_figure", "detail": "x"}],
+            figures=[{"place": "text", "page": 1, "box_2d": [100, 100, 300, 600]}],
+        )
+    ),
+)
+
 # Wide short styrene / metal-halide strips are valid scheme crops (not watermark slabs).
 check("wide short scheme strip is allowed", not scheme_figure_looks_bad(0.80, 0.11))
 check("near-page tall scheme slab is rejected", scheme_figure_looks_bad(0.96, 0.22))

@@ -140,6 +140,10 @@ class CompareVerdict(BaseModel):
     found_on_page: int | None = None
 
 
+class FigureBoxes(BaseModel):
+    figures: list[CompareFigure] = Field(default_factory=list)
+
+
 class PageMapEntry(BaseModel):
     page: int
     question_numbers: list[int] = Field(default_factory=list)
@@ -2113,6 +2117,44 @@ def text_figure_looks_clubbed(sw: float, sh: float) -> bool:
 Box = tuple[float, float, float, float]
 
 
+# A wide figure (two configurations side by side, 2025 P2 Phys Q7 ~0.63×0.18) is as big as a
+# clubbed stem slab; the page's text layer tells them apart: the slab holds lines of prose.
+_TEXT_LAYER_MIN_WORDS = 40
+_WIDE_DRAWING_MAX_PROSE_WORDS = 2
+_PROSE_WORD_RE = re.compile(r"^[A-Za-z]{3,}[.,:;]?$")
+
+
+def box_prose_word_count(words: list[tuple[float, float, float, float, str]], box: Box) -> int:
+    """Prose words (3+ letters) whose centre lies in ``box``; ``words`` are page-fraction rects."""
+    x0, y0, x1, y1 = box
+    count = 0
+    for wx0, wy0, wx1, wy1, text in words:
+        cx, cy = (wx0 + wx1) / 2, (wy0 + wy1) / 2
+        if x0 <= cx <= x1 and y0 <= cy <= y1 and _PROSE_WORD_RE.match(text):
+            count += 1
+    return count
+
+
+def wide_drawing_without_prose(path: Path | None, page: int, box: Box) -> bool:
+    """A stem box too wide for the slab rule that the text layer shows is a drawing, not prose.
+    Scanned pages (no text layer) and near-page boxes stay rejected."""
+    _, y0, _, y1 = box
+    if path is None or path.suffix != ".pdf" or box[2] - box[0] >= _OPTION_PAGE_SLAB_W or y1 - y0 >= _TEXT_PAGE_SLAB_H:
+        return False
+    try:
+        with fitz.open(str(path)) as doc:
+            if not 1 <= page <= doc.page_count:
+                return False
+            pdf_page = doc[page - 1]
+            w, h = pdf_page.rect.width or 1.0, pdf_page.rect.height or 1.0
+            words = [(x[0] / w, x[1] / h, x[2] / w, x[3] / h, str(x[4])) for x in pdf_page.get_text("words")]
+    except Exception:
+        return False
+    if len(words) < _TEXT_LAYER_MIN_WORDS:
+        return False
+    return box_prose_word_count(words, box) <= _WIDE_DRAWING_MAX_PROSE_WORDS
+
+
 def figure_place(raw: Any) -> str:
     """'text', 'passage', 'solution', or an option letter 'A'-'H'; '' if Gemini named something else."""
     s = re.sub(r"[\s()\[\]._:-]+", " ", str(raw or "")).strip().lower()
@@ -2589,6 +2631,90 @@ def peel_option_letter_from_figure_box(
     return (new_x0, y0, x1, y1)
 
 
+# List-I / List-II rows print their label at the left of each drawing: (P), (Q), (1), (2), …
+_ROW_LABEL_RE = re.compile(r"^\((?:[A-HP-T]|[1-9]|I{1,3}|IV|V)\)$")
+_ROW_LABEL_PAD = 0.003
+
+
+def _page_row_labels(path: Path, page: int) -> list[Box]:
+    """Printed row labels ((P)–(T), (1)–(9), (A)–(H), (I)–(V)) on a PDF page's text layer."""
+    out: list[Box] = []
+    if path.suffix != ".pdf":
+        return out
+    with fitz.open(str(path)) as doc:
+        if not 1 <= page <= doc.page_count:
+            return out
+        pdf_page = doc[page - 1]
+        w, h = pdf_page.rect.width or 1.0, pdf_page.rect.height or 1.0
+        for word in pdf_page.get_text("words") or []:
+            if _ROW_LABEL_RE.match(str(word[4] or "").strip()):
+                out.append((word[0] / w, word[1] / h, word[2] / w, word[3] / h))
+    return out
+
+
+def figure_row_band(seed: Box, labels: list[Box]) -> tuple[float, float] | None:
+    """Top and bottom of the labelled row Gemini's box ``seed`` points at: from its own label
+    to just above the next label in the same left gutter. None when the box is not in a labelled column.
+
+    Stacked List-I pictures sit a few points apart, so snapping and refine grew (Q) down
+    through (R) and (S) (2025 P1 Phys Q14).
+    """
+    sx0, sy0, sx1, sy1 = (float(v) for v in seed)
+    gutter = sorted(
+        (lab for lab in labels if sx0 - 0.10 <= (lab[0] + lab[2]) / 2 <= sx0 + 0.15 * max(sx1 - sx0, 1e-6)),
+        key=lambda lab: lab[1],
+    )
+    if len(gutter) < 2:
+        return None
+    # The row's label sits level with the top of Gemini's box, or beside the middle of a short row.
+    near = [lab for lab in gutter if sy0 - 0.03 <= lab[1] <= sy0 + 0.5 * min(sy1 - sy0, 0.12)]
+    if not near:
+        return None
+    own = near[0]
+    below = [lab for lab in gutter if lab[1] >= own[3]]
+    above = [lab for lab in gutter if lab[3] <= own[1]]
+    top = float(above[-1][3]) + _ROW_LABEL_PAD if above else 0.0
+    # Labels printed level with the top of their drawing: nothing of this row sits far above its label.
+    if abs(sy0 - float(own[1])) <= 0.02:
+        top = max(top, float(own[1]) - 0.004)
+    bottom = float(below[0][1]) - _ROW_LABEL_PAD if below else 1.0
+    if not below and not above:
+        return None
+    if bottom - top < _MIN_FIGURE_H:
+        return None
+    return top, bottom
+
+
+def stop_figure_at_next_row_label(box: Box, seed: Box, labels: list[Box]) -> Box:
+    """``box`` cut to the labelled row of ``seed`` (see :func:`figure_row_band`); unchanged outside a labelled column."""
+    band = figure_row_band(seed, labels)
+    if band is None:
+        return box
+    x0, y0, x1, y1 = (float(v) for v in box)
+    y0, y1 = max(y0, band[0]), min(y1, band[1])
+    if y1 - y0 < _MIN_FIGURE_H:
+        return box
+    return (x0, y0, x1, y1)
+
+
+def separate_sibling_figure_boxes(boxes: list[Box]) -> list[Box]:
+    """Trim boxes of one place on one page so no two overlap; the upper one stops where the lower starts.
+
+    Only boxes sharing most of their width are siblings in a column; side-by-side drawings stay as they are.
+    """
+    out = [tuple(float(v) for v in b) for b in boxes]
+    order = sorted(range(len(out)), key=lambda i: (out[i][1], out[i][0]))
+    for a_pos, i in enumerate(order):
+        for j in order[a_pos + 1 :]:
+            ax0, ay0, ax1, ay1 = out[i]
+            bx0, by0, bx1, by1 = out[j]
+            shared = min(ax1, bx1) - max(ax0, bx0)
+            if shared <= 0.5 * min(ax1 - ax0, bx1 - bx0) or by0 >= ay1 or by0 <= ay0 + _MIN_FIGURE_H:
+                continue
+            out[i] = (ax0, ay0, ax1, by0 - _ROW_LABEL_PAD)
+    return out  # type: ignore[return-value]
+
+
 def crop_suggested_figures(paper_id: str, pages: list[int], figures: list[Any]) -> dict[str, Any]:
     """Cut Gemini's figure boxes out of the original page (pixels only), grouped by place.
     Boxes off the page, too small, too big, blank, or for an unknown place are skipped."""
@@ -2603,7 +2729,9 @@ def crop_suggested_figures(paper_id: str, pages: list[int], figures: list[Any]) 
     allowed = [p for p in pages if 1 <= p <= page_count] or ([1] if path.suffix != ".pdf" else [])
     ink_cache: dict[int, tuple[Any, list[Box]]] = {}
     letter_cache: dict[int, list[tuple[str, Box]]] = {}
+    row_label_cache: dict[int, list[Box]] = {}
     options: dict[int, list[str]] = {}
+    kept: list[tuple[str, int, Box, str, bool, dict[str, Any]]] = []
     for fig in figures[:_MAX_FIGURE_BOXES]:
         data = fig.model_dump() if hasattr(fig, "model_dump") else dict(fig or {})
         place = figure_place(data.get("place"))
@@ -2620,16 +2748,36 @@ def crop_suggested_figures(paper_id: str, pages: list[int], figures: list[Any]) 
         if page not in ink_cache:
             ink_cache[page] = _page_ink_and_labels(path, page)
             letter_cache[page] = _page_option_letters(letter_path or path, page)
+            row_label_cache[page] = _page_row_labels(letter_path or path, page)
         ink, labels = ink_cache[page]
         grow = "lrtb"
+        row_band = (
+            figure_row_band(box, row_label_cache.get(page) or []) if place in ("text", "passage", "solution") else None
+        )
+        if row_band is not None:
+            # A labelled row is bounded by its labels; the band tighten below would drop its thin
+            # dashed axes (2025 P1 Phys Q14).
+            seed = stop_figure_at_next_row_label(box, box, row_label_cache.get(page) or [])
+            grow = "lr"
+            try:
+                import numpy as np
+
+                masked = np.array(ink, copy=True)
+                ink_rows = int(ink.shape[0])
+                masked[: max(0, int(round(row_band[0] * ink_rows))), :] = False
+                masked[min(ink_rows, int(round(row_band[1] * ink_rows))) :, :] = False
+                snapped = snap_box_to_ink(masked, seed, labels, place=place)
+            except Exception:
+                snapped = seed
         # Stem/passage: tighten Gemini's box first so a loose snap cannot merge the ask
         # line + diagram + option scraps into one crop (2021 P1 Phys Q12).
-        if place in ("text", "passage", "solution"):
+        elif place in ("text", "passage", "solution"):
             tightened = tighten_stem_figure_box(ink, box)
             if tightened is not None:
                 # Allow horizontal snap to recover clipped diagram edges without pulling back
-                # peeled ask-line text above or option scraps below.
-                grow = "lr"
+                # peeled ask-line text above or option scraps below. A solution has no ask line,
+                # and its structures' thin "=O" bonds fall under the band threshold (2025 P2 Chem Q6).
+                grow = "lrtb" if place == "solution" else "lr"
                 try:
                     import numpy as np
 
@@ -2700,6 +2848,10 @@ def crop_suggested_figures(paper_id: str, pages: list[int], figures: list[Any]) 
         if snapped is None:
             logger.info("Compare figure box holds no drawing: %s", data)
             continue
+        if place in ("text", "passage", "solution"):
+            stopped = stop_figure_at_next_row_label(snapped, box, row_label_cache.get(page) or [])
+            if stopped != snapped:
+                snapped, grow = stopped, grow.replace("t", "").replace("b", "")
         # Reject boxes that ballooned into a watermark slab or two structures.
         # Option A–D: wide short Fischer / multi-structure rows are valid — only tall stacks
         # (two options in one box) or near-page slabs are dropped.
@@ -2710,11 +2862,38 @@ def crop_suggested_figures(paper_id: str, pages: list[int], figures: list[Any]) 
                 logger.info("Compare option figure box looks clubbed/page slab: %s", data)
                 continue
         elif place in ("text", "passage", "solution"):
-            if text_figure_looks_clubbed(sw, sh):
-                logger.info("Compare figure box looks clubbed/watermark slab: %s", data)
-                continue
+            if text_figure_looks_clubbed(sw, sh) and not wide_drawing_without_prose(
+                letter_path or path, page, snapped
+            ):
+                # The snap pulled in the ask line / option (A) around a wide figure; Gemini's own box,
+                # only trimmed, keeps the drawing alone (2025 P2 Phys Q7).
+                if text_figure_looks_clubbed(box[2] - box[0], box[3] - box[1]) and wide_drawing_without_prose(
+                    letter_path or path, page, box
+                ):
+                    snapped, grow = box, ""
+                else:
+                    logger.info("Compare figure box looks clubbed/watermark slab (%.2f x %.2f): %s", sw, sh, data)
+                    continue
+        kept.append((place, page, snapped, grow, row_band is None, data))
+
+    def sibling_group(place: str, page: int) -> tuple[str, int]:
+        return ("option" if re.fullmatch(r"[A-H]", place) else place, page)
+
+    # Sibling crops (List-I rows, stacked options) must not reach into each other.
+    for group in {sibling_group(k[0], k[1]) for k in kept}:
+        members = [i for i, k in enumerate(kept) if sibling_group(k[0], k[1]) == group]
+        if len(members) < 2:
+            continue
+        separated = separate_sibling_figure_boxes([kept[i][2] for i in members])
+        for i, sep in zip(members, separated):
+            place, page, snapped, grow, refine, data = kept[i]
+            if sep != snapped:
+                kept[i] = (place, page, sep, grow.replace("b", ""), refine, data)
+    for place, page, snapped, grow, refine, data in kept:
         try:
-            crop = crop_original_page(paper_id, page, dict(zip(("x0", "y0", "x1", "y1"), snapped)), grow=grow)
+            crop = crop_original_page(
+                paper_id, page, dict(zip(("x0", "y0", "x1", "y1"), snapped)), refine=refine, grow=grow
+            )
         except (ValueError, OriginalMissingError) as exc:
             logger.warning("Compare figure crop failed (%s): %s", exc, data)
             continue
@@ -3296,6 +3475,56 @@ def _compare_sync(parts: list[Any], prompt: str) -> CompareVerdict:
     raise RuntimeError("unreachable")
 
 
+def needs_figure_boxes(verdict: CompareVerdict) -> bool:
+    """Gemini says a drawing is missing (or writes [figure]) but gave no box to cut it from."""
+    if verdict.figures:
+        return False
+    if any(str(d.kind).strip().lower() == "missing_figure" for d in verdict.differences):
+        return True
+    return "[figure]" in f"{verdict.suggested_text}\n{verdict.suggested_passage}"
+
+
+def _figure_boxes_prompt(body: dict[str, Any], pages: list[int], verdict: CompareVerdict) -> str:
+    page_note = (
+        f"The images are page(s) {', '.join(str(p) for p in pages)} of the original paper, in that order."
+        if pages
+        else "The image is the original page (page 1)."
+    )
+    subject = str(body.get("subject") or "").strip()
+    where = f" in the {subject} part" if subject else ""
+    missing = "\n".join(f"- {d.detail}" for d in verdict.differences if d.detail)[:800]
+    return (
+        f"{page_note} Find printed question number {body.get('printed_number')}{where}; its text starts: "
+        f"{str(body.get('card_text') or '')[:300]}\n\n"
+        f"A check of this question found drawings that the card is missing:\n{missing}\n\n"
+        "Box ONLY the printed drawings (figure, diagram, graph, circuit, structure, reaction scheme) "
+        "of this question. place = 'text' for a drawing in the question, 'passage' for one in a shared "
+        "paragraph, 'solution' for one in the printed solution, or option letter 'A'-'D'. page = the page "
+        "number of the image it is on. box_2d = [ymin, xmin, ymax, xmax] scaled 0-1000, around the whole "
+        "drawing with its printed labels, with a small margin, but never the question number, an option "
+        "letter or lines of question text. Return an empty list if you cannot see such a drawing. "
+        "Never invent. Return JSON only."
+    )
+
+
+def _figure_boxes_sync(parts: list[Any], prompt: str) -> list[CompareFigure]:
+    response = _generate(
+        retry_timeout=True,
+        model=COMPARE_MODEL,
+        contents=[*parts, prompt],
+        config=types.GenerateContentConfig(
+            max_output_tokens=_MAX_OUTPUT_TOKENS,
+            response_mime_type="application/json",
+            response_schema=FigureBoxes,
+            thinking_config=types.ThinkingConfig(thinking_budget=0, include_thoughts=False),
+            http_options=types.HttpOptions(timeout=_COMPARE_TIMEOUT_MS),
+        ),
+    )
+    parsed = _parse_model_json(_response_text(response), FigureBoxes)
+    assert isinstance(parsed, FigureBoxes)
+    return parsed.figures
+
+
 async def compare_question(body: dict[str, Any]) -> dict[str, Any]:
     paper_id = str(body.get("paper_id") or "")
     path = _original_file(paper_id)
@@ -3355,6 +3584,13 @@ async def compare_question(body: dict[str, Any]) -> dict[str, Any]:
             {"kind": "card_problem", "detail": f"The words match the original, but {p}."} for p in problems
         ]
     figures: dict[str, Any] = {"text": [], "passage": [], "solution": [], "options": []}
+    if kind == "differs" and needs_figure_boxes(verdict):
+        try:
+            verdict.figures = await asyncio.to_thread(
+                _figure_boxes_sync, parts, _figure_boxes_prompt(body, pages, verdict)
+            )
+        except Exception as exc:  # the main verdict still stands without boxes
+            logger.warning("Compare figure-box follow-up failed: %s", exc)
     if kind == "differs" and verdict.figures:
         figures = await asyncio.to_thread(crop_suggested_figures, paper_id, pages, verdict.figures)
     return {

@@ -5,7 +5,7 @@
  * key by question number (one key per subject when the numbering restarts), and put on the
  * cards as printed on the paper.
  */
-import { numericChoiceFields, parseNumericAnswer, parseNumericAnswerChoices } from './answerAlternatives.js'
+import { numericChoiceFields, parseLetterAnswerChoices, parseNumericAnswer, parseNumericAnswerChoices } from './answerAlternatives.js'
 
 // FIITJEE Word OCR often glues the heading, subject and keys on one line:
  // "ANSWER KEY MATHEMATICS 1. 2.35 or 2.36 2. 0.5 … PHYSICS 1. …"
@@ -317,6 +317,10 @@ export function endKeyAnswerFields(value, q) {
   const v = String(value ?? '').trim().replace(/\band\b/gi, ',')
   if (/^none$/i.test(v) || /^bonus$/i.test(v) || /^marks\s+to\s+all$/i.test(v)) {
     return { bonusMarksToAll: true }
+  }
+  const letterSets = parseLetterAnswerChoices(v)
+  if (letterSets && (q?.questionType === 'multiple_correct' || letterSets.some((set) => set.length > 1))) {
+    return { correctIndices: letterSets[0], correctIndicesAlternatives: letterSets.slice(1) }
   }
   if (/^[\s(),&;A-D]+$/i.test(v)) {
     const letters = [...new Set([...v.toUpperCase().matchAll(/[A-D]/g)].map((m) => m[0].charCodeAt(0) - 65))].sort((a, b) => a - b)

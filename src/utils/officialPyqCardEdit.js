@@ -719,7 +719,8 @@ export function parseOfficialPyqAnswerKey(raw, card) {
   const letters = text.toUpperCase().match(/^[A-H](?:\s*[,/&\s]\s*[A-H])*$/)
   if (letters) {
     const idx = Array.from(new Set(text.toUpperCase().match(/[A-H]/g) || [])).map((l) => LETTERS.indexOf(l))
-    const multi = idx.length > 1 || Array.isArray(card?.correctIndices)
+    const multi =
+      idx.length > 1 || Array.isArray(card?.correctIndices) || String(card?.questionType ?? '') === 'multiple_correct'
     return {
       ok: true,
       patch: multi

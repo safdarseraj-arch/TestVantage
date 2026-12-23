@@ -12,6 +12,7 @@ import {
   ORIGINAL_MISSING_MESSAGE,
   compareWholeOfficialPyqPaper,
   getOfficialPyqOriginalStatus,
+  officialPyqOriginalAwaitsAutoFix,
   uploadOfficialPyqOriginal,
 } from '../utils/officialPyqOriginalCompare.js'
 import { OFFICIAL_PYQ_AUTO_FIX_MAX, autoFixFlaggedOfficialPyqCards, officialPyqAutoFixTodo } from '../utils/officialPyqAutoFix.js'
@@ -89,12 +90,14 @@ export default function OfficialPyqOriginalComparePanel({ paperId, flaggedGoTo =
   }, [loadStatus])
 
   useEffect(() => {
-    if (!autoRun || busy || !status?.available || !status?.gemini_key || !isAdminLoggedIn()) return
+    if (busy || !status?.available || !status?.gemini_key || !isAdminLoggedIn()) return
     const paper = getOfficialPyqPendingPaper(paperId)
     if (String(paper?.status) !== 'pending_review') return
+    // Attaching the original is the request to read the flagged cards against it.
+    if (!autoRun && !officialPyqOriginalAwaitsAutoFix(paper)) return
     const todo = officialPyqAutoFixTodo(paper)
     if (!todo.length) return
-    const key = paperId + ':' + todo.join(',')
+    const key = `${paperId}:${Number(paper.originalAttachedAt) || 0}:${todo.join(',')}`
     if (autoRanRef.current.has(key)) return
     autoRanRef.current.add(key)
     void runAutoFix(true)
@@ -131,28 +134,28 @@ export default function OfficialPyqOriginalComparePanel({ paperId, flaggedGoTo =
     setProgress(`Storing “${file.name}”…`)
     try {
       await uploadOfficialPyqOriginal(paperId, file)
-      await loadStatus()
+      onChanged?.()
       setSummary(
-        `Stored “${file.name}” as the source / official PDF (optional). Questions were not changed. Watermark clean-up may finish in the background.`,
+        `Stored “${file.name}” as the source / official PDF (optional). Watermark clean-up may finish in the background. Flagged questions are compared with it next.`,
       )
-      // If empty stems / missing figures remain, fill from this PDF in the background
-      // (same path as “Fix gaps from saved PDF”). Skips when there are no gaps.
-      void import('../utils/officialPyqHealFromSavedPdf.js')
-        .then(({ maybeAutoHealOfficialPyqGapsFromSavedPdf }) =>
-          maybeAutoHealOfficialPyqGapsFromSavedPdf(paperId, { reason: 'attach_original' }),
-        )
-        .then((heal) => {
-          if (!heal || heal.skipped || !heal.ok) return
+      // Empty stems / missing figures are filled from this PDF first (same path as “Fix gaps
+      // from saved PDF”), so Auto-fix, started by the status reload below, never races it.
+      setProgress('Filling gaps from the stored PDF…')
+      try {
+        const { maybeAutoHealOfficialPyqGapsFromSavedPdf } = await import('../utils/officialPyqHealFromSavedPdf.js')
+        const heal = await maybeAutoHealOfficialPyqGapsFromSavedPdf(paperId, { reason: 'attach_original' })
+        if (heal?.ok && !heal.skipped) {
           onChanged?.()
           if (heal.stemsFilled || heal.figuresFilled) {
             setSummary(
               `Stored “${file.name}”. Auto-filled ${heal.stemsFilled || 0} empty stem(s) and ${heal.figuresFilled || 0} missing figure(s) from this PDF (Mathpix).`,
             )
           }
-        })
-        .catch(() => {
-          /* attach still succeeded; manual button remains */
-        })
+        }
+      } catch {
+        /* attach still succeeded; manual button remains */
+      }
+      await loadStatus()
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Could not store the original paper.')
     } finally {

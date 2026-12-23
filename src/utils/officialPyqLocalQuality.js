@@ -86,7 +86,12 @@ import { prepareTextForMathTextDisplay, wrapBareLatexOutsideDollars } from './pr
 import { mathDrawFailure, repairGreatestIntegerBracketsInMath } from './mathDrawCheck.js'
 import { reExtractOfficialPyqPendingPaperLocal } from './officialPyqLocalReparse.js'
 import { fillMissingPyqMcqOptions, officialPyqQuestionsHaveCrossSubjectReprints, trimOverCountPyqQuestions } from './pyqGeminiExtract.js'
-import { numericalAlternativesOf } from './answerAlternatives.js'
+import {
+  letterAlternativesOf,
+  multipleCorrectKeyInSingleField,
+  numericalAlternativesOf,
+  withMultipleCorrectKeyShape,
+} from './answerAlternatives.js'
 import { buildPaperFacts } from './officialPyqPaperFacts.js'
 import { ocrIsHindiOnly, stripHindiOcr } from './stripHindiOcr.js'
 import { getAdaptiveRepairSuggestion } from './localAiErrorLearning.js'
@@ -321,7 +326,7 @@ function hasScrapOption(q) {
   return scrapOpt || leftovers || blank || repeats || cut
 }
 
-export const LOCAL_QUALITY_REVISION = 79
+export const LOCAL_QUALITY_REVISION = 80
 
 /**
  * Layout slips that draw without errors but look wrong (2024 P1 Math Q14/Q15/Q17, Chem Q4):
@@ -1516,7 +1521,16 @@ export function instituteBookletMismatchReason(q, ocr) {
     const have = opts.join('\n')
     const already = figures.options.every((opt) => have.includes(opt.replace(/^\\includegraphics\{|\}$/g, '')))
     const cropped = opts.filter((o) => /\\includegraphics|cdn\.mathpix|\/original\/crops\//i.test(o)).length >= 4
-    if (!already && !cropped) {
+    // Four text choices ("P", "Q", "R", "S") with the ask printed after the drawings: the drawings are the
+    // reaction scheme, not the options (2025 P2 Chem Q3).
+    const textChoices =
+      opts.length === 4 && opts.every((o) => o.trim() && !/\\includegraphics|!\[|cdn\.mathpix|<smiles>/i.test(o))
+    const figs = [...text.matchAll(/!\[[^\]]*\]\([^)]*\)|\\includegraphics(?:\[[^\]]*\])?\{[^}]*\}/g)]
+    const lastFig = figs[figs.length - 1]
+    const askAfter = lastFig
+      ? (text.slice((lastFig.index ?? 0) + lastFig[0].length).replace(/\$[^$]*\$/g, ' ').match(/[A-Za-z]{2,}/g) || []).length >= 4
+      : false
+    if (!already && !cropped && !(textChoices && askAfter)) {
       return 'The printed figure options are still in the question; they are put in A–D'
     }
   }
@@ -1641,6 +1655,11 @@ function cardDamageReason(q, fresh, passageLostFigure, solutionRules = true, ite
   if (answerClaimsUnprintedKey(q, fresh, items)) {
     return 'The answer is marked “answer from the paper”, and the paper prints no answer for this question — check it and type the answer'
   }
+  if (multipleCorrectKeyInSingleField(q)) {
+    return 'This one-or-more-correct question saves its key as a single answer, which scoring ignores; it is saved as the option-set key'
+  }
+  const bookletKey = bookletKeyFix(q, ocr)
+  if (bookletKey) return bookletKey.reason
   const printed = solutionRules ? printedSolutionReason(q, fresh) : ''
   if (printed) return printed
   const instituteSol = instituteSolutionDirtyReason(q?.solution)
@@ -1943,7 +1962,7 @@ function withLayoutRepaired(q) {
 }
 
 function withDamageRepaired(q, fresh, siblingPassage, items = [], ocr = '') {
-  let next = withOfficialPyqPassageSubjectRepaired(withLayoutRepaired(withPrintedNumericalKey(q)), ocr)
+  let next = withOfficialPyqPassageSubjectRepaired(withLayoutRepaired(withPrintedNumericalKey(withBookletAnswerKey(q, ocr))), ocr)
   if (answerLabelWithoutAnswer(next)) {
     const { answerConfidence: _confidence, ...rest } = next
     next = { ...rest, answerSource: 'unknown' }
@@ -2000,6 +2019,8 @@ function withDamageRepaired(q, fresh, siblingPassage, items = [], ocr = '') {
   next = withStemLeaksRepaired(next, fresh, items, ocr)
   const unnumbered = stemWithoutPrintedNumber(next, ocr)
   if (unnumbered) next = { ...next, text: unnumbered }
+  const unlabelled = withoutTrailingOptionLabel(next.text, next.options)
+  if (unlabelled && unlabelled !== String(next.text ?? '')) next = { ...next, text: unlabelled }
   const swapped = choicesLeftInStem(next)
   if (swapped) next = { ...next, ...swapped }
   const withoutOptions = stemWithoutOwnOptionLines(next)
@@ -2154,7 +2175,8 @@ function answerKeyOf(q) {
   const number = value != null && value !== '' && Number.isFinite(Number(value)) ? Number(value) : null
   const tol = q?.numericalTolerance != null && q.numericalTolerance !== '' ? Number(q.numericalTolerance) : null
   const alternatives = numericalAlternativesOf(q).map((c) => [Number(c.value), c.tolerance != null ? Number(c.tolerance) : null])
-  return { letters, number, tol, alternatives, bonus: false, has: Boolean(letters || number != null) }
+  const letterAlts = letterAlternativesOf(q).map((set) => [...set].sort((a, b) => a - b))
+  return { letters, number, tol, alternatives, letterAlts, bonus: false, has: Boolean(letters || number != null) }
 }
 
 /**
@@ -2176,8 +2198,14 @@ function answerDiffersFromPrintedKey(q, fresh) {
   const printed = answerKeyOf(fresh)
   if (!printed.has) return false
   const saved = answerKeyOf(q)
-  const sig = (k) => JSON.stringify([k.letters, k.number, k.tol, k.alternatives, k.bonus, k.dropped])
-  return sig(saved) !== sig(printed)
+  const sig = (k) => JSON.stringify([k.letters, k.number, k.tol, k.alternatives, k.letterAlts ?? [], k.bonus, k.dropped])
+  // "D or CD" (official revised key) on top of a booklet that prints only "D" is not a wrong key.
+  const extraAltsOnly =
+    !printed.alternatives.length &&
+    !(printed.letterAlts ?? []).length &&
+    (saved.alternatives.length || (saved.letterAlts ?? []).length) &&
+    sig({ ...saved, alternatives: [], letterAlts: [] }) === sig(printed)
+  return !extraAltsOnly && sig(saved) !== sig(printed)
 }
 
 function withPrintedKey(q, fresh) {
@@ -2186,7 +2214,72 @@ function withPrintedKey(q, fresh) {
     if (fresh[field] != null && fresh[field] !== '') next[field] = fresh[field]
     else delete next[field]
   }
-  return next
+  return withMultipleCorrectKeyShape(next)
+}
+
+let bookletReadCache = { scan: '', read: null }
+
+function bookletEntryFor(q, ocr) {
+  const scan = String(ocr ?? '')
+  const slot = Number(q?.printedNumber) || 0
+  const subject = String(q?.subject ?? '')
+    .trim()
+    .toLowerCase()
+  if (scan.length < 80 || !(slot > 0) || !subject) return null
+  if (bookletReadCache.scan !== scan) {
+    let read = null
+    try {
+      read = ocrLooksLikeInstituteSolutionsBooklet(scan) ? readInstituteSolutions(scan) : null
+    } catch {
+      read = null
+    }
+    bookletReadCache = { scan, read }
+  }
+  return bookletReadCache.read?.entries?.get(`${subject}:${slot}`) || null
+}
+
+/**
+ * The booklet's printed key when the institute key saved on this card lost what the booklet prints:
+ * the sign ("Ans. -2" saved as 2, 2025 P2 Maths Q12) or the other accepted option set
+ * ("Ans. D or C, D" saved as D, 2025 P2 Chem Q5). Other differences are left to the institute notes.
+ * @returns {{ fields: Record<string, unknown>, printed: string, reason: string } | null}
+ */
+function bookletKeyFix(q, ocr) {
+  if (!q || q.answerSource !== 'institute' || q.adminApproved === true || isMatrixGridCard(q)) return null
+  const printed = String(bookletEntryFor(q, ocr)?.answer ?? '').trim()
+  if (!printed) return null
+  const fields = endKeyAnswerFields(printed, q)
+  if (!fields) return null
+  const saved = answerKeyOf(q)
+  const book = answerKeyOf(fields)
+  if (saved.number != null && book.number != null && book.number !== 0 && saved.number === -book.number) {
+    return { fields, printed, reason: `The saved answer ${saved.number} lost the sign the booklet prints (${printed}); it is put back` }
+  }
+  const setKey = (set) => (Array.isArray(set) ? set.join(',') : '')
+  const savedSets = [saved.letters, ...saved.letterAlts].map(setKey).filter(Boolean)
+  const bookSets = [book.letters, ...book.letterAlts].map(setKey).filter(Boolean)
+  if (
+    bookSets.length > 1 &&
+    savedSets.length &&
+    savedSets.every((set) => bookSets.includes(set)) &&
+    bookSets.some((set) => !savedSets.includes(set))
+  ) {
+    return { fields, printed, reason: `The booklet accepts ${printed}; only part of that key is saved, so it is put back` }
+  }
+  return null
+}
+
+/** Put back the booklet key {@link bookletKeyFix} found, and keep a one-or-more-correct key in correctIndices. */
+function withBookletAnswerKey(q, ocr) {
+  const fix = bookletKeyFix(q, ocr)
+  let next = q
+  if (fix) {
+    next = { ...q }
+    for (const field of ANSWER_FIELDS) delete next[field]
+    Object.assign(next, fix.fields)
+    if (normalizeInstituteAnswer(String(q.answerInstitute ?? ''))) next.answerInstitute = fix.printed
+  }
+  return withMultipleCorrectKeyShape(next)
 }
 
 function withClosingLinesRestored(q, fresh) {
@@ -2483,7 +2576,22 @@ function withBookletFigureCard(q, ocr) {
   const optAt = question.search(/\\item\s*\[\s*\(\s*[A-Da-d1-4]\s*\)\s*\]|(?:^|\n)\s*\(\s*[A-Da-d]\s*\)\s+\S/)
   const head = optAt >= 0 ? question.slice(0, optAt) : question
   const figs = [...head.matchAll(/!\[[^\]]*\]\([^)]+\)|\\includegraphics(?:\[[^\]]*\])?\{[^}]+\}/g)].map((m) => m[0])
-  const have = `${next.text ?? ''}\n${(Array.isArray(next.options) ? next.options : []).join('\n')}`
+  // The scan can lose the (A)/(B) labels of figure options, so the first label it keeps is (C):
+  // the pictures just before it are those options, already on the card (2025 P1 Phys Q3).
+  const firstLetter = (question.slice(Math.max(0, optAt)).match(/\(\s*([A-Da-d1-4])\s*\)/)?.[1] || '').toUpperCase()
+  const lostLabels = optAt >= 0 ? Math.max(0, 'ABCD'.indexOf(firstLetter), '1234'.indexOf(firstLetter)) : 0
+  const optionList = Array.isArray(next.options) ? next.options : []
+  const trailingFigs = (
+    head.match(/(?:!\[[^\]]*\]\([^)]+\)\s*|\\includegraphics(?:\[[^\]]*\])?\{[^}]+\}\s*|\\(?:begin|end)\{itemize\}\s*)+$/)?.[0] || ''
+  ).match(/!\[[^\]]*\]\([^)]+\)|\\includegraphics(?:\[[^\]]*\])?\{[^}]+\}/g)
+  if (
+    lostLabels > 0 &&
+    (trailingFigs?.length || 0) >= lostLabels &&
+    optionList.slice(0, lostLabels).every((o) => /!\[[^\]]*\]\([^)]+\)|\\includegraphics/.test(String(o ?? '')))
+  ) {
+    figs.splice(figs.length - lostLabels, lostLabels)
+  }
+  const have = `${next.text ?? ''}\n${optionList.join('\n')}`
   // A page crop already stands in for the booklet's scan picture (2020 P1 Q36).
   const haveFigs = (String(next.text ?? '').match(/!\[[^\]]*\]\([^)]+\)|\\includegraphics(?:\[[^\]]*\])?\{[^}]+\}/g) || []).length
   const missing =
@@ -2498,7 +2606,10 @@ function withBookletFigureCard(q, ocr) {
   // A stem that stopped before the last printed compound gets the booklet's own tail
   // (2020 P1 Chem Q8 lost compound V). Options already on the card stay.
   const havePlain = stemWords(text)
-  const bookPlain = stemWords(head)
+  // A page crop stands in for a drawing the scan wrote as display math; that math is no tail (2025 P2 Phys Q7).
+  const bookPlain = stemWords(
+    /\/original\/crops\//.test(text) ? String(head).replace(/\$\$[\s\S]*?\$\$/g, ' ') : head,
+  )
   if (
     bookPlain.length > havePlain.length + 2 &&
     havePlain.length >= 4 &&
@@ -2630,12 +2741,19 @@ function dropCutPrintedKeyLine(q) {
 }
 
 /** Strip FIITJEE cover/instructions glued under a stem; drop options on number-answer cards. */
+/** A lone "(D)" left at the end of the stem while all four option boxes are filled (2025 P2 Chem Q4). */
+function withoutTrailingOptionLabel(text, options) {
+  const filled = Array.isArray(options) && options.length === 4 && options.every((o) => String(o ?? '').trim())
+  return filled ? String(text ?? '').replace(/\n[ \t]*\(\s*[A-D]\s*\)[ \t]*$/, '').trim() : String(text ?? '')
+}
+
 function withInstituteBookletStemTidy(q) {
   if (!q || typeof q !== 'object') return q
   let next = q
   let text = stripTrailingPyqSectionHeader(String(next.text ?? ''))
   const unbraced = text.replace(/\n[ \t]*\}[ \t]*\n/g, ' ').replace(/(?:^|\n)[ \t]*\}[ \t]*(?=\n|$)/g, '\n')
   if (unbraced !== text) text = unbraced.replace(/[ \t]+\n/g, '\n').replace(/\n{3,}/g, '\n\n').trim()
+  text = withoutTrailingOptionLabel(text, next.options)
   if (text && text !== String(next.text ?? '')) next = { ...next, text }
   const type = String(next.questionType ?? '').toLowerCase()
   if (/^(?:numerical|integer|passage_integer)$/.test(type) && Array.isArray(next.options) && next.options.length) {
@@ -2757,7 +2875,7 @@ function repairFailingCard(q, ocr) {
   if (cardLockedAsHandEdit(q) && String(q?.solutionSource ?? '') === 'admin_edit') return q
   // Institute OCR cards: never re-split the booklet as a scan, but still heal math and empty drawings.
   if (isInstituteOcrCard(q) || (q?.adminEdited === true && String(q?.solutionSource ?? '') === 'institute')) {
-    let next = withPrintedNumericalKey(q)
+    let next = withPrintedNumericalKey(withBookletAnswerKey(q, ocr))
     next = withMathDrawRepaired(withEmptySmilesRepaired(withBookletFigureCard(withInstituteBookletStemTidy(next), ocr), ocr))
     if (
       String(next?.questionType ?? '') === 'single_correct' &&

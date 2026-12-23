@@ -690,6 +690,8 @@ export async function autoFixFlaggedOfficialPyqCards(paperId, opts = {}) {
     if (passed) out.fixed.push(goTo)
     else out.stillFlagged.push(goTo)
   }
+  const attachedAt = Number(getOfficialPyqPendingPaper(paperId)?.originalAttachedAt) || 0
+  if (!storedOnly && attachedAt) updateOfficialPyqPendingPaper(paperId, { autoFixOriginalAt: attachedAt })
   onProgress?.(run.length, run.length, 'Done')
   return out
 }

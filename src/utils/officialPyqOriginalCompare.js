@@ -132,8 +132,30 @@ export async function uploadOfficialPyqOriginal(paperId, file, fileName) {
   )
   if (!res.ok) throw await readError(res)
   const stored = await res.json()
+  noteOfficialPyqOriginalAttached(paperId)
   void keepPaperPicturesLocal(paperId)
   return stored
+}
+
+/**
+ * A newly stored original gives every pending card a fresh Auto-fix try: tries made before it
+ * (no page to read, or another file) say nothing about what this file prints (2025 P2 Q35, Q36).
+ * `at` stays newer than any Compare report made against the earlier file.
+ * @param {string} paperId @param {number} [now]
+ */
+export function noteOfficialPyqOriginalAttached(paperId, now = Date.now()) {
+  const paper = getOfficialPyqPendingPaper(paperId)
+  if (!paper || String(paper.status) !== 'pending_review') return null
+  const questions = Array.isArray(paper.questions)
+    ? paper.questions.map((q) => (q?.autoFix && typeof q.autoFix === 'object' ? { ...q, autoFix: { at: now } } : q))
+    : paper.questions
+  return updateOfficialPyqPendingPaper(paperId, { questions, originalAttachedAt: now })
+}
+
+/** Attached after the last full Auto-fix run, so its flagged cards were never read against it. @param {any} paper */
+export function officialPyqOriginalAwaitsAutoFix(paper) {
+  const attached = Number(paper?.originalAttachedAt) || 0
+  return attached > 0 && attached !== (Number(paper?.autoFixOriginalAt) || 0)
 }
 
 /**

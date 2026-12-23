@@ -20,6 +20,8 @@ import {
   BONUS_MARKS_TO_ALL_RE,
   ZERO_MARKS_TO_ALL_RE,
   numericChoiceFields,
+  parseLetterAnswerChoices,
+  parseNumericAnswer,
   parseNumericAnswerChoices,
 } from './answerAlternatives.js'
 
@@ -41,6 +43,20 @@ const SOLUTION_LINE = /^(?:Solution|Explanation|Sol\.?|Hint)\s*[\:\-]?\s*(.*)$/i
 
 const INTEGER_ANS =
   /^(?:Ans(?:wer)?s?|Key)\s*[\:\-\=]?\s*(-?\d{1,4}(?:\.\d+)?)(?:\s*\(\s*[a-z]+\s*\))?\s*$/i
+
+/** "Ans. 1.6", "Ans. 1.67 (Range 1.65 to 1.70)": a decimal or a printed range is a number key, never option 1 (2025 P2 Phys Q9, Q12, Q16). */
+const NUMERIC_KEY_LINE =
+  /^(?:Ans(?:wer)?s?|Key)\s*[:.\-=]?\s*(-?\d+\.\d+|-?\d+(?=\s*\())(?:\s*\(\s*(?:range\s*:?\s*)?(-?\d+(?:\.\d+)?)\s*(?:to|\u2013|\u2014)\s*(-?\d+(?:\.\d+)?)\s*\))?\s*$/i
+
+/** "Ans. -2" / "Ans. –7.1": the dash right before the number is its sign, not a separator (2025 P1 Chem Q10, P2 Maths Q12). */
+const SIGNED_KEY_RE = /\b((?:Ans(?:wer)?s?|Key)(?:\s*[.:=]+\s*|\s+))[-\u2012-\u2015\u2212](?=\.?\d)/gi
+
+const LETTER_SET_SRC = String.raw`\(?[A-D]\)?(?:\s*(?:,|&|and)?\s*\(?[A-D]\)?)*`
+/** "Ans. D or C, D": either option set scores on a one-or-more-correct question (2025 P2 Chem Q5). */
+const LETTER_OR_KEY_LINE = new RegExp(
+  String.raw`^(?:Ans(?:wer)?s?|Key)\s*[:.\-=]?\s*(${LETTER_SET_SRC}(?:\s+or\s+${LETTER_SET_SRC})+)\s*\.?$`,
+  'i',
+)
 
 /** "Answer: (A), (C) and (D)" / "Answer (C) and (D)" (2014) → "Answer: A, C, D". */
 const BRACKETED_LETTER_KEY = /((?:Ans(?:wer)?s?|Key)\s*[:\-=]?\s*)((?:\(\s*[A-D]\s*\)\s*(?:,|\band\b|&)?\s*)+)/gi
@@ -101,6 +117,7 @@ export function detectAnswerFromPaper(block) {
     .replace(/\r\n/g, '\n')
     .replace(/\\section\*?\{\s*((?:(?:Official\s+)?Ans(?:wer)?s?\.?|Key)\s*(?:[:.\-=]|(?=\(\s*[A-D]\s*\)))[^{}\n]*)\}/gi, '$1')
     .replace(BRACKETED_LETTER_KEY, (_, head, list) => `${head.replace(/[\s:\-=]*$/, '')}: ${[...list.matchAll(/\(\s*([A-D])\s*\)/gi)].map((m) => m[1]).join(', ')} `)
+    .replace(SIGNED_KEY_RE, (_, head) => `${head.replace(/[\s.:=]+$/, '')}: -`)
   if (!text.trim()) {
     return { answerSource: 'unknown', answerConfidence: 0 }
   }
@@ -117,6 +134,17 @@ export function detectAnswerFromPaper(block) {
   for (const line of lines) {
     const t = line.trim()
     if (!t) continue
+    const orKey = t.match(LETTER_OR_KEY_LINE)
+    const letterSets = orKey ? parseLetterAnswerChoices(orKey[1]) : null
+    if (letterSets?.some((set) => set.length > 1)) {
+      return {
+        correctIndices: letterSets[0],
+        correctIndicesAlternatives: letterSets.slice(1),
+        answerSource: 'from_paper',
+        answerConfidence: 94,
+        matchedLine: t,
+      }
+    }
     const intM = t.match(INTEGER_ANS)
     if (intM) {
       const n = Number(intM[1])
@@ -133,6 +161,20 @@ export function detectAnswerFromPaper(block) {
           correctNumerical: n,
           answerSource: 'from_paper',
           answerConfidence: 88,
+          matchedLine: t,
+        }
+      }
+    }
+    const numKey = t.match(NUMERIC_KEY_LINE)
+    if (numKey) {
+      const band = numKey[2] != null && Number(numKey[3]) > Number(numKey[2]) ? parseNumericAnswer(`[${numKey[2]} to ${numKey[3]}]`) : null
+      const value = band ? band.value : Number(numKey[1])
+      if (Number.isFinite(value)) {
+        return {
+          correctNumerical: value,
+          ...(band?.tolerance != null ? { numericalTolerance: band.tolerance } : {}),
+          answerSource: 'from_paper',
+          answerConfidence: 90,
           matchedLine: t,
         }
       }
@@ -392,7 +434,7 @@ export function readPrintedAnswerAndSolution(tail, opts = {}) {
     if (ANS_START_LINE_RE.test(t)) {
       answerLines.push(
         t
-          .replace(/^(?:\\section\*?\{\s*)?(?:Ans(?:wer)?s?|ANS(?:WER)?S?)\s*[.:\-=]?\s*/, 'Answer: ')
+          .replace(/^(?:\\section\*?\{\s*)?(?:Ans(?:wer)?s?|ANS(?:WER)?S?)\s*(?:[.:=]|-(?!\.?\d))?\s*/, 'Answer: ')
           .replace(/\}\s*$/, ''),
       )
       continue

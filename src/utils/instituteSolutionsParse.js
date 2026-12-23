@@ -49,7 +49,7 @@ const STAR_NUMBER_START_RE = /^\*{1,2}\s*(\d{1,3})(?!\d)\s*[.):\-]?(?=\s|$)/
  * not a marker), "Answer:" / "Answers.", or "Correct answer:". "Answer to each question…" is not.
  */
 const ANSWER_RE =
-  /^(?:Ans\.?|ANS\.?)(?![a-zA-Z])\s*([.:\-=)\]]*)\s*([\s\S]*)$|^(?:Answers?|Correct\s+(?:answer|option))\s*[.:\-=]\s*(?:is\b\s*)?([\s\S]*)$/i
+  /^(?:Ans\.?|ANS\.?)(?![a-zA-Z])\s*((?:[.:=)\]]|-(?!\.?\d))*)\s*([\s\S]*)$|^(?:Answers?|Correct\s+(?:answer|option))\s*[.:\-=]\s*(?:is\b\s*)?([\s\S]*)$/i
 const SOLUTION_RE =
   /^(?:Sol(?:ution)?s?|Soln|Explanation|Hints?)(?:\s*(?:\$|\\\()?\s*\^\s*\{?\s*n\s*\}?\s*(?:\$|\\\))?)?\s*(?:[.:\-\u2013]+(?!\d)|[.:\u2013]+|(?=-\d)|$)\s*/i
 const BARE_SOL_RE = /^Soln?\b\s*/i
@@ -355,13 +355,17 @@ export function normalizeInstituteAnswer(raw) {
     .replace(/\\\(|\\\)|\\\[|\\\]|\$/g, ' ')
     .replace(/\\(?:mathrm|mathbf|text|textbf|operatorname)\s*\{([^{}]*)\}/g, '$1')
     .replace(/\\(?:quad|qquad)|\\[,;: ]/g, ' ')
+    .replace(/\u2212\s*(?=\.?\d)/g, '-')
     .replace(/\u2212/g, '-')
     .replace(/\s+/g, ' ')
     .trim()
   // A minus sign right before a number is the answer's sign ("Sol. -5246.50"), not punctuation.
+  // PDF text layers print it as an en / em dash ("Ans. –7.1", 2025 P1 Chem Q10).
   s = s
-    .replace(/^(?:Sol(?:ution)?s?|Soln)\b\s*[.:\u2013]*\s*/i, '')
-    .replace(/^(?:(?:is|option|options|correct)\b\s*|[:=]\s*|-(?!\.?\d)\s*)+/i, '')
+    .replace(/^(?:Sol(?:ution)?s?|Soln)\b\s*(?:[.:]|[\u2013\u2014](?!\.?\d))*\s*/i, '')
+    .replace(/(^|[\s([,=])[\u2012-\u2015](?=\.?\d)/g, '$1-')
+    // "Close answer is B" (2025 P2 Phys Q4).
+    .replace(/^(?:(?:close(?:st)?\s+answer\s+is|answer\s+is|is|option|options|correct)\b\s*|[:=]\s*|-(?!\.?\d)\s*)+/i, '')
     .replace(/[.;,]+$/, '')
     .trim()
   if (/^(?:bonus|marks?\s+to\s+all)\b/i.test(s)) return 'Bonus'
@@ -370,16 +374,23 @@ export function normalizeInstituteAnswer(raw) {
   if (/^[\s(),&;A-Da-d]+$/.test(letters) && /[A-Da-d]/.test(letters)) {
     return [...new Set(letters.toUpperCase().match(/[A-D]/g))].sort().join(', ')
   }
+  // "D or C, D" on a one-or-more-correct question: either option set scores (2025 P2 Chem Q5).
+  const letterSets = letters.split(/\s+or\s+/i)
+  if (letterSets.length > 1 && letterSets.every((p) => /^[\s(),&;A-Da-d]+$/.test(p) && /[A-Da-d]/.test(p))) {
+    return letterSets.map((p) => [...new Set(p.toUpperCase().match(/[A-D]/g))].sort().join(', ')).join(' OR ')
+  }
   const one = (part) => {
     const p = part.trim().replace(/^\((.*)\)$/, '$1').trim()
-    // FIITJEE numerical key: "25.6 (25.60 to 25.60)" or "(3.13 to 3.15)".
+    // FIITJEE numerical key: "25.6 (25.60 to 25.60)", "1.67 (Range 1.65 to 1.70)" (2025 P2) or "(3.13 to 3.15)".
     const printed = p.match(
-      /^(-?\d+(?:\.\d+)?)\s*\(\s*(-?\d+(?:\.\d+)?)\s*(?:to|\u2013|\u2014|-)\s*(-?\d+(?:\.\d+)?)\s*\)$/i,
+      /^(-?\d+(?:\.\d+)?)\s*\(\s*(?:range\s*:?\s*)?(-?\d+(?:\.\d+)?)\s*(?:to|\u2013|\u2014|-)\s*(-?\d+(?:\.\d+)?)\s*\)$/i,
     )
     if (printed) {
       return Number(printed[3]) > Number(printed[2]) ? `[${printed[2]} to ${printed[3]}]` : printed[1]
     }
-    const onlyRange = p.match(/^\(?\s*(-?\d+(?:\.\d+)?)\s*(?:to|\u2013|\u2014|-)\s*(-?\d+(?:\.\d+)?)\s*\)?$/i)
+    const onlyRange = p.match(
+      /^\(?\s*(?:range\s*:?\s*)?(-?\d+(?:\.\d+)?)\s*(?:to|\u2013|\u2014|-)\s*(-?\d+(?:\.\d+)?)\s*\)?$/i,
+    )
     if (onlyRange) {
       return Number(onlyRange[2]) > Number(onlyRange[1]) ? `[${onlyRange[1]} to ${onlyRange[2]}]` : onlyRange[1]
     }

@@ -17,6 +17,7 @@ import {
   flattenTabularMatchLists,
   looksLikeMatchingListStem,
   normalizeMatchAnswerKey,
+  relabelLetteredListIRows,
   rewriteLatexItemLabels,
 } from './parseMatchingListDisplay.js'
 import {
@@ -2309,7 +2310,7 @@ export function paperItemsFromMathpixOcr(raw, opts = {}) {
     ),
   )
   const endSection = readEndAnswerSection(plain)
-  const text = restoreDroppedMathpixMatchPieces(labelNumberedQuestions(plain))
+  const text = restoreDroppedMathpixMatchPieces(relabelLetteredListIRows(labelNumberedQuestions(plain)))
   const sectionMap = opts.sectionMap && Array.isArray(opts.sectionMap.ranges)
     ? opts.sectionMap
     : parsePaperSectionMap(text)

@@ -321,7 +321,7 @@ function hasScrapOption(q) {
   return scrapOpt || leftovers || blank || repeats || cut
 }
 
-export const LOCAL_QUALITY_REVISION = 77
+export const LOCAL_QUALITY_REVISION = 79
 
 /**
  * Layout slips that draw without errors but look wrong (2024 P1 Math Q14/Q15/Q17, Chem Q4):
@@ -1986,6 +1986,9 @@ function withDamageRepaired(q, fresh, siblingPassage, items = [], ocr = '') {
   // Still strip booklet-cover bleed and clear options wrongly glued onto numericals.
   if (isInstituteOcrCard(next)) {
     next = withInstituteBookletStemTidy(next)
+    // The card's own printed marker ("*Q. 6 …", "7 …") is never part of the stem (2020 P1 Q6).
+    const bookletUnnumbered = stemWithoutPrintedNumber(next, ocr)
+    if (bookletUnnumbered) next = { ...next, text: bookletUnnumbered }
     next = withBookletFigureCard(next, ocr)
     next = withMathDrawRepaired(next)
     next = withInstituteSolutionRepaired(next)
@@ -3042,6 +3045,8 @@ function adoptKnownFixes(q, shown, ocr) {
 function adoptLeftoverFixes(q) {
   if (isMatrixGridCard(q)) return q
   let next = withoutPageLeftovers(q)
+  const unnumbered = stemWithoutPrintedNumber(next, '')
+  if (unnumbered) next = { ...next, text: unnumbered }
   const stem = stemRepeatsOptionPictures(next)
   if (stem) next = { ...next, text: stem }
   return dropOptionFigureRepeatingStem(next)

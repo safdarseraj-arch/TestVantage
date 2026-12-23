@@ -45,6 +45,76 @@ export function stripUnlabeledListTwoDump(text) {
 }
 
 /**
+ * Mathpix can print List-I's (P)–(S) rows as "(A)"–"(D)" (2025 P1 Physics Q16). Those rows were
+ * then read as the options, and the stem stopped at "List -I". The rows get their (P)–(S) labels
+ * back only when a List-II heading with (1)… rows follows them and a second (A)–(D) run (the real
+ * options) comes after List-II.
+ * @param {unknown} text
+ */
+export function relabelLetteredListIRows(text) {
+  const src = String(text ?? '')
+  if (!/(?:List|Column)\s*[-–]?\s*II/i.test(src)) return src
+  const lines = src.split('\n')
+  const headI = /^\s*(?:List|Column)\s*[-–]?\s*I\s*$/i
+  const headII = /^\s*(?:List|Column)\s*[-–]?\s*II\s*$/i
+  const rowLabel = /^(\s*(?:\\item\s*\[\s*)?\(\s*)([A-D1-5])(\s*\)(?:\s*\])?)/i
+  const labelAt = (i) => String(lines[i] ?? '').match(rowLabel)?.[2]?.toUpperCase() || ''
+  let changed = false
+  for (let h = 0; h < lines.length; h += 1) {
+    if (!headI.test(lines[h])) continue
+    /** @type {number[]} */
+    const rows = []
+    let i = h + 1
+    for (; i < lines.length && !headII.test(lines[i]) && !headI.test(lines[i]); i += 1) {
+      const label = labelAt(i)
+      if (!label) continue
+      if (label !== 'ABCD'[rows.length]) break
+      rows.push(i)
+    }
+    if (rows.length !== 4 || !headII.test(lines[i] ?? '')) continue
+    let next = i + 1
+    while (next < lines.length && !lines[next].trim()) next += 1
+    if (labelAt(next) !== '1') continue
+    const after = []
+    for (let k = next + 1; k < lines.length && after.length < 4; k += 1) {
+      const label = labelAt(k)
+      if (/[A-D]/.test(label)) after.push(label)
+    }
+    if (after.join('') !== 'ABCD') continue
+    rows.forEach((at, k) => {
+      lines[at] = lines[at].replace(rowLabel, (_, open, _l, close) => `${open}${'PQRS'[k]}${close}`)
+    })
+    changed = true
+  }
+  return changed ? lines.join('\n') : src
+}
+
+/**
+ * A List-I / List-II row whose inline math never closes ("& (5) $\vec{E} = …\hat{i}" right before
+ * \end{tabular}, 2025 P1 Physics Q14) swallows the rest of the table. Close it at the row's end,
+ * before a trailing "\\" / "\\[15pt]" row break.
+ * @param {unknown} text
+ */
+export function closeListRowMath(text) {
+  const src = String(text ?? '')
+  // Even overall: the math runs across rows on purpose or is split another way; leave it.
+  if ((src.match(/(?<!\\)\$/g) || []).length % 2 === 0) return src
+  const row = /^(\s*&?\s*(?:\\item\s*\[\s*)?\(\s*(?:[PQRS]|[1-5])\s*\)(?:\s*\])?)(.*?)(\s*\\\\(?:\[[^\]]*\])?\s*)?$/
+  let changed = false
+  const lines = src.split('\n').map((line) => {
+    const m = line.match(row)
+    if (!m || /\$\$/.test(m[2])) return line
+    const dollars = (m[2].match(/(?<!\\)\$/g) || []).length
+    if (dollars % 2 === 0) return line
+    const tail = m[2].slice(m[2].lastIndexOf('$') + 1)
+    if (!tail.trim() || /[&]/.test(tail)) return line
+    changed = true
+    return `${m[1]}${m[2].trimEnd()}$${m[3] || ''}`
+  })
+  return changed ? lines.join('\n') : src
+}
+
+/**
  * OCR glue in matching-list cells (0for → 0 for, Mis → M is).
  * @param {string} text
  */
@@ -678,10 +748,30 @@ export function flattenTabularMatchLists(text) {
   s = s.replace(/\b(List|Column)\s*--\s*(?=I)/gi, '$1-')
   s = s.replace(/\\text\s*\{\s*begin\s*\}\s*\{\s*tabular\s*\}/gi, '\\begin{tabular}')
   s = s.replace(/\\text\s*\{\s*end\s*\}\s*\{\s*tabular\s*\}/gi, '\\end{tabular}')
-  const beginAt = s.search(TABULAR_BEGIN)
-  if (beginAt < 0) return repairMatchListOcrGlitches(s)
-  const beginM = s.slice(beginAt).match(TABULAR_BEGIN)
-  if (!beginM) return repairMatchListOcrGlitches(s)
+  // A stem can carry a data table before the List-I / List-II tabular (e.g. a frequency
+  // distribution table in 2025 Math Q14). Skip earlier data tables to reach the match table.
+  let beginAt = -1
+  let beginM = null
+  const tabRe = new RegExp(TABULAR_BEGIN.source, 'gi')
+  let cand
+  while ((cand = tabRe.exec(s))) {
+    const tail = s.slice(cand.index + cand[0].length)
+    const endIdx = tail.search(TABULAR_END)
+    const chunk = endIdx >= 0 ? tail.slice(0, endIdx) : tail
+    const isMatchTable =
+      /(?:List|Column)\s*[-–—]?\s*I\b/i.test(chunk) ||
+      (/\(\s*P\s*\)/.test(chunk) && /\(\s*Q\s*\)/.test(chunk))
+    if (beginAt < 0) {
+      beginAt = cand.index
+      beginM = cand
+    }
+    if (isMatchTable) {
+      beginAt = cand.index
+      beginM = cand
+      break
+    }
+  }
+  if (beginAt < 0 || !beginM) return repairMatchListOcrGlitches(s)
   const bodyStart = beginAt + beginM[0].length
   const rest = s.slice(bodyStart)
   let endRel = rest.search(TABULAR_END)

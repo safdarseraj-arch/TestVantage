@@ -53,6 +53,7 @@ import { mathDrawFailure } from './mathDrawCheck.js'
 import { visibleLatexSourceHits } from './visibleLatexSource.js'
 import { stripTrailingPyqSectionHeader } from './bulkExtractClean.js'
 import { restoreLabelledFigureOptions } from './labelledFigureOptions.js'
+import { closeListRowMath } from './parseMatchingListDisplay.js'
 
 /** Close leftover aligned / nested-$ Sol. so Quality does not re-flag after heal. */
 function healSolutionMathSource(text) {
@@ -210,8 +211,8 @@ export function applyStoredOcrCardFixes(q, source) {
     : restoredOptions
   options = clearGluedNumericalOptions(withStatements, options)
   // Strip FIITJEE Solutions cover / instruction dumps glued under numerical stems.
-  let text = stripTrailingPyqSectionHeader(
-    restoreStructureLabels({ text: scanText, options }).text,
+  let text = closeListRowMath(
+    stripTrailingPyqSectionHeader(restoreStructureLabels({ text: scanText, options }).text),
   )
   // Tabular LIST I/II already carries both columns — drop a trailing CDN crop of the
   // same table (Q65) so validateMathpixQuestion / display parse are not confused.

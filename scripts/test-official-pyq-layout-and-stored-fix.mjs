@@ -364,6 +364,176 @@ await test('2024 P2: Mathematics named in the booklet title line gives the order
   )
 })
 
+await test('2025 P1 Q3: a display formula ending "=0$$" keeps its closing $$; a stray "86$$" still drops it', async () => {
+  const { sanitizeMathDelimiters } = await import('../src/utils/sanitizeMathDelimiters.js')
+  const { mathDrawFailure } = await import('../src/utils/mathDrawCheck.js')
+  const sol = [
+    'LHD at $\\mathrm{x}=0$',
+    '$$f^{\\prime}\\left(0^{-}\\right)=\\lim _{h \\rightarrow 0}\\left(\\frac{f(0)-f(0-h)}{h}\\right)=0$$',
+    'RHD at $\\mathrm{x}=0$',
+  ].join('\n')
+  const shown = sanitizeMathDelimiters(sol)
+  assert.match(shown, /\\right\)= 0\$\$\nRHD at/)
+  assert.equal(mathDrawFailure(shown), '')
+  assert.equal(sanitizeMathDelimiters('The value is 86$$ here'), 'The value is 86 here')
+})
+
+const Y25_IMG = (page, y, x) =>
+  `![](https://cdn.mathpix.com/cropped/9fe788bc-8081-419e-ac94-bcd8b1a26730-${page}.jpg?height=120&width=400&top_left_y=${y}&top_left_x=${x})`
+const Y25_Q15 = [
+  '\\item[Q.] 15 A circuit with an electrical load having impedance Z is',
+  Y25_IMG(24, 1022, 1333),
+  'connected with an AC source as shown in the diagram. List-I shows various options for the load. The possible currents i(t) in the circuit as a function of time are given in List-II.',
+  'Choose the option that describes the correct match between the entries in List-I to those in ListII.',
+  '(P)', Y25_IMG(24, 1334, 467), '(1)', '$i(t)$', Y25_IMG(24, 1338, 1217),
+  '(Q)', Y25_IMG(24, 1649, 469), '(2)', 'i(t)', Y25_IMG(24, 1632, 1240),
+  '(R)', Y25_IMG(24, 1973, 474), '(3)', '$i(t)$', Y25_IMG(24, 1960, 1232),
+  '\\end{itemize}',
+  '(S)', Y25_IMG(25, 258, 476), '(4)', '$i(t)$', Y25_IMG(25, 256, 1219),
+  '(5)', 'i(t)', Y25_IMG(25, 541, 1247),
+  '(A) P→3, Q→5, R→2, S→1', '(B) P→1, Q→5, R→2, S→3', '(C) P→3, Q→4, R→2, S→1', '(D) P→1, Q→4, R→2, S→5',
+  '', 'Ans. A', 'Sol. $\\mathrm{V}=300 \\sin (400 \\mathrm{t})$ so the resistive load carries the current in phase.',
+].join('\n')
+const Y25_Q16 = [
+  '\\begin{itemize}',
+  '\\item[Q.] 16 List-I shows various functional dependencies of energy (E) on the atomic number (Z). Energies associated with certain phenomena are given in List-II.',
+  'Choose the option that describes the correct match between the entries in List-I to those in List-II.',
+  'List -I',
+  '\\item[(A)] $\\mathrm{E} \\propto \\mathrm{Z}^{2}$',
+  '\\item[(B)] $\\mathrm{E} \\propto(\\mathrm{Z}-1)^{2}$',
+  '\\item[(C)] $\\mathrm{E} \\propto \\mathrm{Z}(\\mathrm{Z}-1)$',
+  '\\item[(D)] E is practically independent of Z',
+  'List-II',
+  '\\item[(1)] energy of characteristic x-rays',
+  '\\item[(2)] electrostatic part of the nuclear binding energy for stable nuclei',
+  '\\item[(3)] energy of continuous x-rays',
+  '\\item[(4)] average nuclear binding energy per nucleon for stable nuclei',
+  '\\item[(5)] energy of radiation due to electronic transitions from hydrogen-like atoms',
+  '\\item[(A)] P→4, Q→3, R→1, S→2',
+  '\\item[(B)] P→5, Q→2, R→1, S→4',
+  '\\item[(C)] P→5, Q→1, R→2, S→4',
+  '\\item[(D)] P→3, Q→2, R→1, S→5',
+  '\\end{itemize}',
+  '',
+  'Ans. C',
+  'Sol. $\\mathrm{E} \\propto \\mathrm{Z}^{2}$ : Energy of radiation due to transition in H-atom',
+].join('\n')
+const y25Booklet = () => {
+  const filler = Array.from({ length: 14 }, (_, i) =>
+    [`\\item[Q.] ${i + 1} A physics question number ${i + 1} asks for the speed of block ${i + 1}.`, '(A) 1', '(B) 2', '(C) 3', '(D) 4', '', 'Ans. A', `Sol. The physics working for question ${i + 1} uses energy.`, ''].join('\n'),
+  ).join('\n')
+  return ['\\section*{FIITJEE SOLUTIONS TO JEE (ADVANCED) - 2025 PAPER-1 Physics}', filler, Y25_Q15, Y25_Q16].join('\n')
+}
+
+await test('2025 P1 Physics Q16: List-I rows Mathpix printed as (A)–(D) get (P)–(S) back; the real options stay', async () => {
+  const { relabelLetteredListIRows } = await import('../src/utils/parseMatchingListDisplay.js')
+  const fixed = relabelLetteredListIRows(Y25_Q16)
+  assert.match(fixed, /\\item\[\(P\)\] \$\\mathrm\{E\} \\propto \\mathrm\{Z\}\^\{2\}\$/)
+  assert.match(fixed, /\\item\[\(S\)\] E is practically independent of Z/)
+  assert.match(fixed, /\\item\[\(A\)\] P→4, Q→3, R→1, S→2/)
+  const plainOptions = Y25_Q16.replace(/List-II[\s\S]*$/, 'List-II\n(1) one\n(2) two')
+  assert.equal(relabelLetteredListIRows(plainOptions), plainOptions)
+})
+
+await test('2025 P1 Physics Q15/Q16: the booklet rebuild keeps every List-I / List-II row and picture; realign restores a stored card that lost them', async () => {
+  const { rebuildOfficialPyqFromInstituteSolutionsOcr, realignOfficialPyqCardsFromInstituteOcr } = await import(
+    '../src/utils/officialPyqInstituteSolutions.js'
+  )
+  const { parseMatchingListForDisplay } = await import('../src/utils/parseMatchingListDisplay.js')
+  const { extractMathpixImageUrls } = await import('../src/utils/mathpixMedia.js')
+  clearOfficialPyqPendingPapers()
+  const scan = y25Booklet()
+  const id = 'opyq-2025-p1-lists'
+  addOfficialPyqPendingPaper({
+    id,
+    status: 'pending_review',
+    exam: 'jee-advanced',
+    year: 2025,
+    preparedText: scan,
+    questions: Array.from({ length: 16 }, (_, i) => ({ subject: 'physics', printedNumber: i + 1, text: `Question ${i + 1}`, options: ['1', '2', '3', '4'] })),
+  })
+  const built = rebuildOfficialPyqFromInstituteSolutionsOcr(id, { institute: 'FIITJEE', ocrText: scan })
+  assert.equal(built.ok, true, built.error)
+  const find = (paper, n) => paper.questions.find((q) => Number(q?.printedNumber) === n)
+  const drawsAll = (q) => {
+    const parsed = parseMatchingListForDisplay(q.text, q.options)
+    const drawn = [parsed.intro, ...parsed.listI.map((r) => r.text), ...parsed.listII.map((r) => r.text)].join('\n')
+    return { parsed, missing: extractMathpixImageUrls(q.text).filter((url) => !drawn.includes(url)) }
+  }
+  const q15 = find(built.paper, 15)
+  const r15 = drawsAll(q15)
+  assert.deepEqual([r15.parsed.listI.length, r15.parsed.listII.length], [4, 5])
+  assert.deepEqual(r15.missing, [])
+  const q16 = find(built.paper, 16)
+  assert.match(q16.text, /\(P\) \$\\mathrm\{E\} \\propto \\mathrm\{Z\}\^\{2\}\$/)
+  assert.match(q16.text, /\(5\) energy of radiation/)
+  assert.equal(q16.options[0], 'P→4, Q→3, R→1, S→2')
+  const broken = built.paper.questions.map((q) => {
+    if (q === q15) return { ...q, text: q.text.replace(/\n\(Q\)[\s\S]*$/, `\n${extractMathpixImageUrls(q.text).slice(2).map((u) => `![](${u})`).join('\n')}`) }
+    if (q === q16) return { ...q, text: q.text.replace(/\n+List-I[\s\S]*$/, '\nList -I') }
+    return q
+  })
+  updateOfficialPyqPendingPaper(id, { questions: broken })
+  const aligned = realignOfficialPyqCardsFromInstituteOcr(id, { institute: 'FIITJEE', ocrText: scan })
+  assert.ok(aligned.changed >= 2)
+  const after = getOfficialPyqPendingPaper(id)
+  assert.deepEqual(drawsAll(find(after, 15)).missing, [])
+  assert.deepEqual(drawsAll(find(after, 15)).parsed.listI.length, 4)
+  assert.match(find(after, 16).text, /\(S\) E is practically independent of Z/)
+  clearOfficialPyqPendingPapers()
+})
+
+await test('2025 P1 Physics Q14: a list row whose math never closes before \\end{tabular} is closed; balanced rows stay', async () => {
+  const { closeListRowMath, parseMatchingListForDisplay } = await import('../src/utils/parseMatchingListDisplay.js')
+  const { applyStoredOcrCardFixes } = await import('../src/utils/uploadQualityGuards.js')
+  const text = [
+    'The possible resultant electric fields $\\vec{E}$ at X are given in List-II.',
+    '',
+    '\\begin{tabular}{ll}',
+    '\\textbf{List-I} & \\textbf{List-II} \\\\',
+    '(P) dipoles facing & (1) $\\vec{E} = 0$ \\\\[15pt]',
+    '(Q) dipoles apart & (2) $\\vec{E} = -\\frac{p}{2\\pi \\varepsilon_0 r^3}\\hat{j}$ \\\\[15pt]',
+    '(R) dipoles crossed & (3) $\\vec{E} = -\\frac{p}{4\\pi \\varepsilon_0 r^3}(\\hat{i} - \\hat{j})$ \\\\[15pt]',
+    '(S) dipoles stacked & (4) $\\vec{E} = \\frac{p}{4\\pi \\varepsilon_0 r^3}(2\\hat{i} - \\hat{j})$ \\\\[15pt]',
+    '& (5) $\\vec{E} = \\frac{p}{\\pi \\varepsilon_0 r^3}\\hat{i}',
+    '\\end{tabular}',
+  ].join('\n')
+  const closed = closeListRowMath(text)
+  assert.match(closed, /& \(5\) \$\\vec\{E\} = \\frac\{p\}\{\\pi \\varepsilon_0 r\^3\}\\hat\{i\}\$\n\\end\{tabular\}/)
+  assert.equal(closeListRowMath(closed), closed)
+  const spanning = '(1) $\\sqrt{5}\n(2) (-2$, 6)'
+  assert.equal(closeListRowMath(spanning), spanning)
+  const card = { questionType: 'matrix_match', text, options: ['P→3, Q→1, R→2, S→4', 'P→4, Q→5, R→3, S→1', 'P→2, Q→1, R→4, S→5', 'P→2, Q→1, R→3, S→5'] }
+  const fixed = applyStoredOcrCardFixes(card, '')
+  assert.equal(parseMatchingListForDisplay(fixed.text, fixed.options)?.listII?.length, 5)
+})
+
+await test('2025 P1 Physics Q1: the Sol. picture printed after "Ans. A" and \\end{itemize} stays on the solution', async () => {
+  const { healCardSolutionFigures } = await import('../src/utils/extendTruncatedStem.js')
+  const solFig = 'https://cdn.mathpix.com/cropped/9fe788bc-8081-419e-ac94-bcd8b1a26730-13.jpg?height=475&width=346&top_left_y=1712&top_left_x=1384'
+  const src = [
+    '\\item[] *Q. 1 The center of a disk of radius r and mass m is attached to a spring inside a ring as shown in the figure.',
+    '(A) $\\sqrt{\\frac{2}{3}}$', '(B) $\\sqrt{\\frac{1}{6}}$', '(C) $\\sqrt{\\frac{1}{4}}$', '(D) $\\sqrt{\\frac{1}{2}}$',
+    'Ans. A',
+    '\\end{itemize}',
+    `![](${solFig})`,
+    '',
+    'Sol.',
+    '$$\\beta r=\\theta(R-r)$$',
+    '\\begin{itemize}',
+    '\\item[] *Q. 2 In a scattering experiment, a particle of mass',
+    Y25_IMG(14, 402, 1166),
+    '2m collides with another particle of mass m as shown in the figure.',
+  ].join('\n')
+  const card = {
+    printedNumber: 1,
+    subject: 'physics',
+    text: 'The center of a disk of radius r and mass m is attached to a spring inside a ring as shown in the figure.',
+    solution: `\\includegraphics{${solFig}}\n\n$$\\beta r=\\theta(R-r)$$`,
+  }
+  assert.match(String(healCardSolutionFigures(card, src).solution), /13\.jpg\?height=475/)
+})
+
 if (failed) {
   console.error(`\n${failed} layout / stored-fix test(s) failed`)
   process.exit(1)

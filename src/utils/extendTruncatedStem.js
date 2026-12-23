@@ -1500,10 +1500,12 @@ function urlBetweenAnswerAndSolution(src, url) {
   let lastAns = null
   for (const m of before.matchAll(/(?:^|\n)[ \t]*(?:\\item\s*\[\s*\]\s*)?\*?\s*Ans(?:wer)?\s*[.:][^\n]*/gi)) lastAns = m
   if (!lastAns) return false
+  // "Ans. A / \end{itemize} / picture / Sol." (2025 P1 Physics Q1): list shells are not text.
   const gap = before
     .slice(lastAns.index + lastAns[0].length)
     .replace(markup, ' ')
     .replace(/!\[[^\]]*\]\(\s*$|\\includegraphics(?:\[[^\]]*\])?\{\s*$/, '')
+    .replace(/\\(?:begin|end)\{(?:itemize|enumerate)\}|\\item\s*\[\s*\]/g, ' ')
   if (gap.trim()) return false
   const rest = t
     .slice(at, at + 1200)

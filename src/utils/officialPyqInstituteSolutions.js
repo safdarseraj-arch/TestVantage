@@ -80,6 +80,7 @@ import { applyCheapOfficialPyqCardRepairs } from './officialPyqCheapLocalRepair.
 import {
   flattenTabularMatchLists,
   parseMatchingListForDisplay,
+  relabelLetteredListIRows,
   rewriteLatexItemLabels,
 } from './parseMatchingListDisplay.js'
 import { tidyMatchListText } from './matchListTidy.js'
@@ -1001,7 +1002,7 @@ function bookletItemListStem(text) {
   const run = lineLabelledLetterOptions(text)
   if (!run) return ''
   const head = text.slice(0, run.start)
-  const rowRe = /\\item\s*\[\s*\(\s*([PQRS1-5])\s*\)\s*\]/g
+  const rowRe = /(?:^|\n)[ \t]*(?:\\item\s*\[\s*)?\(\s*([PQRS1-5])\s*\)(?:\s*\])?/g
   const rows = [...head.matchAll(rowRe)]
   const listI = new Set(rows.filter((m) => /[PQRS]/.test(m[1])).map((m) => m[1]))
   const listII = new Set(rows.filter((m) => /\d/.test(m[1])).map((m) => m[1]))
@@ -1218,7 +1219,8 @@ export function maybeRebuildPendingFromSolutionsOcr(paperId, opts = {}) {
  * @param {string} key
  * @param {number} [slot] continuous pyqSlot (defaults to printed n)
  */
-function cardFromInstituteEntry(entry, n, paper, key = '', slot = 0) {
+function cardFromInstituteEntry(rawEntry, n, paper, key = '', slot = 0) {
+  const entry = { ...rawEntry, question: relabelLetteredListIRows(rawEntry?.question) }
   const numerical = paper.exam === 'jee-main' ? jeeMainIsNumerical(n) : false
   let rawOptions = numerical ? [] : instituteOptionsOf(entry.question) || []
   let text = ''
@@ -1640,6 +1642,18 @@ export function realignOfficialPyqCardsFromInstituteOcr(paperId, opts = {}) {
       bookletWords(haveRows).length >= 4 &&
       bookletOverlap(haveRows, builtRows) < 0.34 &&
       bookletOverlap(builtRows, haveRows) < 0.34
+    // Rows the booklet labels but the card lost: a List-I left as "List -I" or pictures with
+    // only "(P)" printed (2025 P1 Physics Q15, Q16).
+    const labelSet = (s, re) => new Set([...String(s ?? '').matchAll(re)].map((m) => m[1].toUpperCase()))
+    const rowLabelsI = /(?:^|\n)[ \t]*\(\s*([PQRS])\s*\)/gi
+    const rowLabelsII = /(?:^|\n)[ \t]*\(\s*([1-5])\s*\)/g
+    const builtI = labelSet(built.text, rowLabelsI)
+    const builtII = labelSet(built.text, rowLabelsII)
+    const listRowsLost =
+      builtI.size >= 4 &&
+      builtII.size >= 4 &&
+      (labelSet(haveStem, rowLabelsI).size < builtI.size || labelSet(haveStem, rowLabelsII).size < builtII.size) &&
+      !/\\begin\{tabular\}/.test(haveStem)
     // "(2) $\sqrt{5}\n(3) (-2$, 6)": one inline formula runs into the next list row (2024 P1 Math Q15).
     const rowSpanningMath = (s) => /\$[^$\n]+\n[ \t]*\(\s*(?:[PQRS]|[1-5])\s*\)[^$\n]*\$/.test(String(s ?? ''))
     const mathAcrossRows = rowSpanningMath(haveStem) && !rowSpanningMath(built.text)
@@ -1699,6 +1713,7 @@ export function realignOfficialPyqCardsFromInstituteOcr(paperId, opts = {}) {
       figureOptsMissing ||
       wrongOpts ||
       wrongListRows ||
+      listRowsLost ||
       mathAcrossRows ||
       tableListsFlattened ||
       gluedKeyOpts ||

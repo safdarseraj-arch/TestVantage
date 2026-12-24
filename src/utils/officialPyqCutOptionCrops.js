@@ -122,10 +122,10 @@ export function cropGrowLimit(box, neighbors, dir) {
     if (!other || other.page !== box.page) continue
     if ((dir === 'down' || dir === 'up') && !overlapsX(box, other)) continue
     if ((dir === 'left' || dir === 'right') && !overlapsY(box, other)) continue
-    if (dir === 'down' && other.y0 >= box.y1 - 0.002) limit = Math.min(limit, other.y0 - 0.004)
-    if (dir === 'up' && other.y1 <= box.y0 + 0.002) limit = Math.max(limit, other.y1 + 0.004)
-    if (dir === 'right' && other.x0 >= box.x1 - 0.002) limit = Math.min(limit, other.x0 - 0.004)
-    if (dir === 'left' && other.x1 <= box.x0 + 0.002) limit = Math.max(limit, other.x1 + 0.004)
+    if (dir === 'down' && other.y0 >= box.y1 - 0.008 && other.y0 > box.y0 + 0.01) limit = Math.min(limit, other.y0 - 0.004)
+    if (dir === 'up' && other.y1 <= box.y0 + 0.008 && other.y1 < box.y1 - 0.01) limit = Math.max(limit, other.y1 + 0.004)
+    if (dir === 'right' && other.x0 >= box.x1 - 0.008 && other.x0 > box.x0 + 0.01) limit = Math.min(limit, other.x0 - 0.004)
+    if (dir === 'left' && other.x1 <= box.x0 + 0.008 && other.x1 < box.x1 - 0.01) limit = Math.max(limit, other.x1 + 0.004)
   }
   return limit
 }
@@ -361,7 +361,8 @@ async function recrop(paperId, box) {
   const res = await fetch(`/api/official-pyq/original/${encodeURIComponent(paperId)}/crop`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(box),
+    // growBoxOnPage already fitted box against page pixels and sibling neighbors; server refine must not expand it into the next row (2025 P1 Q30).
+    body: JSON.stringify({ ...box, refine: false }),
   })
   if (!res.ok) return null
   const data = await res.json()
@@ -810,9 +811,12 @@ export async function expandCutOriginalOptionCrops(paperId) {
     const growPart = async (part) => {
       let next = part
       let partCut = false
+      const partBoxes = figureUrls(part).map(parseOriginalCropBox).filter(Boolean)
+      const partNeighbors = [...neighbors, ...partBoxes]
       for (const url of figureUrls(part)) {
-        if (!parseOriginalCropBox(url)) continue
-        const grown = await growCrop(paperId, url, neighbors)
+        const box = parseOriginalCropBox(url)
+        if (!box) continue
+        const grown = await growCrop(paperId, url, partNeighbors.filter((b) => b !== box))
         if (grown.cut) {
           figureCut = true
           partCut = true

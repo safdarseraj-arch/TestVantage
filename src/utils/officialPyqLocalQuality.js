@@ -1472,7 +1472,40 @@ function withEnglishSpacing(q, ocr) {
 function drawnReason(q) {
   const problem = officialPyqDrawnProblems(q)[0]
   if (problem) return `On screen, ${problem}`
+  if (overlappingOriginalCropUrls(q)) {
+    return 'Two cropped pictures on this card overlap on the original page (one crop includes another diagram); re-crop them separately'
+  }
   return listLayoutDropsPicture(q) ? 'On screen, a picture on the card is not drawn by the List-I / List-II layout' : ''
+}
+
+/** Two /original/crops/ URLs on the same page whose boxes overlap by >= 35% of the smaller box (2025 P1 Q30). */
+export function overlappingOriginalCropUrls(q) {
+  const blob = [String(q?.text ?? ''), ...(Array.isArray(q?.options) ? q.options.map((o) => String(o ?? '')) : [])].join('\n')
+  const boxes = []
+  const re = /\/api\/official-pyq\/original\/crops\/[^?\s})"]+\?([^}\s)"]+)/g
+  for (const m of blob.matchAll(re)) {
+    const params = new URLSearchParams(m[1])
+    const page = Number(params.get('page'))
+    const x0 = Number(params.get('x0'))
+    const y0 = Number(params.get('y0'))
+    const x1 = Number(params.get('x1'))
+    const y1 = Number(params.get('y1'))
+    if (Number.isFinite(page) && Number.isFinite(x0) && Number.isFinite(y0) && Number.isFinite(x1) && Number.isFinite(y1) && x1 > x0 && y1 > y0) {
+      boxes.push({ page, x0, y0, x1, y1 })
+    }
+  }
+  for (let i = 0; i < boxes.length; i += 1) {
+    for (let j = i + 1; j < boxes.length; j += 1) {
+      const a = boxes[i]
+      const b = boxes[j]
+      if (a.page !== b.page) continue
+      const ix = Math.max(0, Math.min(a.x1, b.x1) - Math.max(a.x0, b.x0))
+      const iy = Math.max(0, Math.min(a.y1, b.y1) - Math.max(a.y0, b.y0))
+      const minArea = Math.min((a.x1 - a.x0) * (a.y1 - a.y0), (b.x1 - b.x0) * (b.y1 - b.y0))
+      if (minArea > 0 && (ix * iy) / minArea >= 0.35) return true
+    }
+  }
+  return false
 }
 
 /** The review page draws match cards as two lists; every picture on the card must still show (2014 P2 Q17, Q19). */

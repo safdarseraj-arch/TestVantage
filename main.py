@@ -1459,6 +1459,26 @@ async def official_pyq_auto_scheme_crop(
     return result
 
 
+class OfficialPyqSiblingFigureCropRequest(BaseModel):
+    sibling_url: str = Field(..., min_length=8, max_length=600)
+    side: str = Field(default="auto", pattern="^(auto|left|right)$")
+
+
+@app.post("/api/official-pyq/original/{paper_id}/sibling-figure-crop", tags=["Official PYQ"])
+async def official_pyq_sibling_figure_crop(
+    paper_id: str, body: OfficialPyqSiblingFigureCropRequest
+) -> dict[str, Any]:
+    """Crop the drawing printed beside a picture the card already shows. Pixels only; no Gemini."""
+    import asyncio
+
+    import official_pyq_compare as opc
+
+    try:
+        return await asyncio.to_thread(opc.crop_sibling_figure, paper_id, body.sibling_url, body.side)
+    except (opc.OriginalMissingError, ValueError) as exc:
+        raise _compare_http_error(exc) from exc
+
+
 class OfficialPyqMathpixCropsRequest(BaseModel):
     urls: list[str] = Field(default_factory=list, max_length=800)
 

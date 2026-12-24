@@ -535,6 +535,8 @@ export default function OfficialPyqCardAdminTools({ paperId, index, card, onSave
   const hasAnswer = officialPyqCardHasAnswerKey(card)
   const hasFigure = Boolean(String(card?.questionImage ?? '').trim())
   const goTo = index + 1
+  // Slot order (goTo) keys quality flags; notes name the number printed on the paper.
+  const shownNo = Number(card?.printedNumber) > 0 ? Number(card.printedNumber) : goTo
   const flaggedNow = (() => {
     try {
       return (getOfficialPyqPendingPreviewPaper(paperId)?.localQuality?.failedGoTo || []).map(Number).includes(goTo)
@@ -616,13 +618,13 @@ export default function OfficialPyqCardAdminTools({ paperId, index, card, onSave
 
   function onUndo() {
     setError('')
-    if (!window.confirm(`Undo the last change to Q${goTo}? The question goes back to how it was before that save.`)) return
+    if (!window.confirm(`Undo the last change to Q${shownNo}? The question goes back to how it was before that save.`)) return
     const result = undoOfficialPyqCardEdit(paperId, index)
     afterUndo(
       result,
       result.restoredScan
-        ? `Q${goTo} is back to the scanned version. Re-parse and auto-heal can fix it again.`
-        : `Undid the last change to Q${goTo}.`,
+        ? `Q${shownNo} is back to the scanned version. Re-parse and auto-heal can fix it again.`
+        : `Undid the last change to Q${shownNo}.`,
     )
   }
 
@@ -630,12 +632,12 @@ export default function OfficialPyqCardAdminTools({ paperId, index, card, onSave
     setError('')
     if (
       !window.confirm(
-        `Go back to the scanned version of Q${goTo}? Your edits on this question are replaced by the text from the stored scan, and re-parse / auto-heal can fix it again. (You can Undo this.)`,
+        `Go back to the scanned version of Q${shownNo}? Your edits on this question are replaced by the text from the stored scan, and re-parse / auto-heal can fix it again. (You can Undo this.)`,
       )
     ) {
       return
     }
-    afterUndo(restoreOfficialPyqCardFromScan(paperId, index), `Q${goTo} is back to the scanned version.`)
+    afterUndo(restoreOfficialPyqCardFromScan(paperId, index), `Q${shownNo} is back to the scanned version.`)
   }
 
   const draftFigureProblem = editing ? officialPyqDraftFigureProblem(draft) : ''
@@ -659,7 +661,7 @@ export default function OfficialPyqCardAdminTools({ paperId, index, card, onSave
     const passed = !(result.paper?.localQuality?.failedGoTo || []).includes(goTo)
     const shared = result.passageShared?.length ? ` The passage was also saved on Q${result.passageShared.join(', Q')}.` : ''
     setNote(
-      `Saved Q${goTo}.${shared} Quality check re-run: ${passed ? 'this card passed' : 'this card still needs a look'}. Not published.`,
+      `Saved Q${shownNo}.${shared} Quality check re-run: ${passed ? 'this card passed' : 'this card still needs a look'}. Not published.`,
     )
     onSaved?.(result.card)
   }
@@ -667,7 +669,7 @@ export default function OfficialPyqCardAdminTools({ paperId, index, card, onSave
   function onUseInstituteWording() {
     openEditor({ ...draftFromCard(officialPyqCardForAdmin(paperId, card)), text: instituteStem })
     setNote(
-      `The institute's wording of Q${goTo} is filled in as the question text. Check it against the original page (Show original page), then Save — or Cancel to keep the card as it is.`,
+      `The institute's wording of Q${shownNo} is filled in as the question text. Check it against the original page (Show original page), then Save — or Cancel to keep the card as it is.`,
     )
   }
 
@@ -687,7 +689,7 @@ export default function OfficialPyqCardAdminTools({ paperId, index, card, onSave
     }
     const passed = !(result.paper?.localQuality?.failedGoTo || []).includes(goTo)
     setNote(
-      `Fixed Q${goTo} with the corrected version from the original paper. Quality check re-run: ${
+      `Fixed Q${shownNo} with the corrected version from the original paper. Quality check re-run: ${
         passed ? 'this card passed' : 'this card still needs a look'
       }. Not published. Wrong? Click Undo last edit.`,
     )
@@ -701,7 +703,7 @@ export default function OfficialPyqCardAdminTools({ paperId, index, card, onSave
       setError(result.error || 'Could not approve.')
       return
     }
-    setNote(`Approved Q${goTo}. It is saved as shown, gets no quality alarms, and nothing will change it. Not published.`)
+    setNote(`Approved Q${shownNo}. It is saved as shown, gets no quality alarms, and nothing will change it. Not published.`)
     onSaved?.(result.card)
   }
 
@@ -714,7 +716,7 @@ export default function OfficialPyqCardAdminTools({ paperId, index, card, onSave
     }
     const passed = !(result.paper?.localQuality?.failedGoTo || []).includes(goTo)
     setNote(
-      `Approval removed from Q${goTo}. Quality check re-run: ${passed ? 'this card passed' : 'this card needs a look'}.`,
+      `Approval removed from Q${shownNo}. Quality check re-run: ${passed ? 'this card passed' : 'this card needs a look'}.`,
     )
     onSaved?.(result.card)
   }
@@ -725,7 +727,7 @@ export default function OfficialPyqCardAdminTools({ paperId, index, card, onSave
     setError('')
     const startedAt = Date.now()
     const waitingNote = () =>
-      `Comparing Q${goTo} with the original paper… ${Math.round((Date.now() - startedAt) / 1000)} s so far. This usually takes under a minute.`
+      `Comparing Q${shownNo} with the original paper… ${Math.round((Date.now() - startedAt) / 1000)} s so far. This usually takes under a minute.`
     setNote(waitingNote())
     const ticker = setInterval(() => setNote(waitingNote()), 1000)
     let doneNote = ''
@@ -756,14 +758,14 @@ export default function OfficialPyqCardAdminTools({ paperId, index, card, onSave
       const at = new Date().toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })
       doneNote =
         verdict === 'matches'
-          ? `Compare finished at ${at}: Q${goTo} matches the original paper.`
+          ? `Compare finished at ${at}: Q${shownNo} matches the original paper.`
           : out.result?.textMatches || out.result?.text_matches
-            ? `Compare finished at ${at}: the words of Q${goTo} match the original, but the card still has a problem on screen — see the list above. Fix it before approving.`
+            ? `Compare finished at ${at}: the words of Q${shownNo} match the original, but the card still has a problem on screen — see the list above. Fix it before approving.`
             : verdict === 'error'
-            ? `Compare stopped at ${at}: Gemini could not check Q${goTo}. ${
+            ? `Compare stopped at ${at}: Gemini could not check Q${shownNo}. ${
                 String(out.result?.error ?? '').trim() || 'Try again.'
               }`
-            : `Compare finished at ${at}: Q${goTo} differs from the original — see the list above.${
+            : `Compare finished at ${at}: Q${shownNo} differs from the original — see the list above.${
                 officialPyqCompareHasSuggestion(out.card?.originalCompare)
                   ? ' Click Fix it now to save the corrected version, or Edit question to check it first.'
                   : ' No Fix it now — Compare did not return pictures/text to apply. Use Show original page + Edit question, or Compare again.'
@@ -781,24 +783,34 @@ export default function OfficialPyqCardAdminTools({ paperId, index, card, onSave
     if (solutionCompareBusy) return
     setSolutionCompareBusy(true)
     setError('')
-    setNote(`Comparing Q${goTo} solution…`)
+    setNote(`Comparing Q${shownNo} solution…`)
     // Local compare: same-PDF printed Sol. or institute / answer-file reference (no Gemini wait).
     void import('../utils/solutionCompareLocal.js')
-      .then(({ compareOfficialPyqCardSolution }) => {
-        const out = compareOfficialPyqCardSolution(paperId, index)
+      .then(async ({ compareOfficialPyqCardSolution }) => {
+        let out = compareOfficialPyqCardSolution(paperId, index)
         if (!out.ok) {
           setError(out.error || 'Solution compare failed.')
           return
+        }
+        let repaired = ''
+        if (out.result?.drawingMissing) {
+          const { repairSolutionDrawingAsText } = await import('../utils/officialPyqSolutionDrawingCrop.js')
+          const fix = await repairSolutionDrawingAsText(paperId, index)
+          if (fix.ok) {
+            repaired = ' The missing drawing was cropped from the original page and put in the solution.'
+            const again = compareOfficialPyqCardSolution(paperId, index)
+            if (again.ok) out = again
+          }
         }
         if (out.card) onSaved?.(out.card)
         const v = String(out.result?.verdict ?? '')
         const detail = String(out.result?.detail ?? '').trim()
         setNote(
-          v === 'matches'
-            ? `Solution compare: Q${goTo} matches the printed / institute reference.${detail ? ` ${detail}` : ''}`
+          (v === 'matches'
+            ? `Solution compare: Q${shownNo} matches the printed / institute reference.${detail ? ` ${detail}` : ''}`
             : v === 'missing'
-              ? `Solution compare: Q${goTo} — ${detail || 'no solution to compare.'}`
-              : `Solution compare: Q${goTo} differs or needs a look.${detail ? ` ${detail}` : ''}`,
+              ? `Solution compare: Q${shownNo} — ${detail || 'no solution to compare.'}`
+              : `Solution compare: Q${shownNo} differs or needs a look.${detail ? ` ${detail}` : ''}`) + repaired,
         )
       })
       .catch((err) => {
@@ -865,7 +877,7 @@ export default function OfficialPyqCardAdminTools({ paperId, index, card, onSave
           {compare.verdict === 'matches' && flaggedNow ? (
             <span data-testid="official-pyq-compare-flagged">
               The words matched the original paper{compare.pages?.length ? ` (page ${compare.pages[0]})` : ''}, but the
-              quality check still flags Q{goTo} — the card has a problem on screen. Fix it before approving.
+              quality check still flags Q{shownNo} — the card has a problem on screen. Fix it before approving.
             </span>
           ) : compare.verdict === 'matches' ? (
             <span>
@@ -876,14 +888,14 @@ export default function OfficialPyqCardAdminTools({ paperId, index, card, onSave
             </span>
           ) : compare.verdict === 'error' ? (
             <span>
-              Could not compare Q{goTo} after 2 tries{compare.error ? `: ${compare.error}` : '.'}
+              Could not compare Q{shownNo} after 2 tries{compare.error ? `: ${compare.error}` : '.'}
             </span>
           ) : (
             <>
               <strong>
                 {compare.textMatches
-                  ? `The words of Q${goTo} match the original paper${compare.pages?.length ? ` (page ${compare.pages[0]})` : ''}, but the card still has a problem:`
-                  : `Q${goTo} differs from the original paper${compare.pages?.length ? ` (page ${compare.pages[0]})` : ''}:`}
+                  ? `The words of Q${shownNo} match the original paper${compare.pages?.length ? ` (page ${compare.pages[0]})` : ''}, but the card still has a problem:`
+                  : `Q${shownNo} differs from the original paper${compare.pages?.length ? ` (page ${compare.pages[0]})` : ''}:`}
               </strong>
               <ul className="official-pyq-compare-diffs">
                 {(compare.differences || []).map((d, i) => (
@@ -1053,7 +1065,7 @@ export default function OfficialPyqCardAdminTools({ paperId, index, card, onSave
         </div>
       ) : (
         <div className="official-pyq-edit-box card" style={BOX_STYLE} data-testid="official-pyq-edit-box">
-          <h4>Edit question Q{goTo}</h4>
+          <h4>Edit question Q{shownNo}</h4>
           {fromSuggestion ? (
             <p className="form-hint">
               Suggested correction from the original page is filled in. Check it against the page, change

@@ -211,6 +211,19 @@ function textRow(page, y, x0, x1) {
   return false
 }
 
+/**
+ * A text row that starts at the left of the crop, like a sentence from the column margin.
+ * Reagent labels over a reaction arrow start well inside the crop (2025 P2 Q35 "(i) O3, Zn-H2O").
+ */
+function sentenceRow(page, y, x0, x1) {
+  if (!textRow(page, y, x0, x1)) return false
+  const ya = Math.max(0, Math.min(page.height - 1, y))
+  for (let x = Math.max(0, x0); x < Math.min(page.width, x1); x += 1) {
+    if (darkAt(page, x, ya)) return x - x0 <= (x1 - x0) * 0.2
+  }
+  return false
+}
+
 /** Ink runs across the whole printed column; a sentence or option line (with arrows) is far denser than structure labels. */
 function fullWidthRuns(page, y) {
   let runs = 0
@@ -490,7 +503,7 @@ function trimTextLineInside(page, box, edge) {
   let sawText = false
   for (let n = 0; n < Math.min(span * 0.4, near * 2); n += 1) {
     const y = from + step * n
-    if (textRow(page, y, px.x0, px.x1)) {
+    if (sentenceRow(page, y, px.x0, px.x1)) {
       if (n > near) return box
       sawText = true
       continue
@@ -535,7 +548,14 @@ function boxEdgeCut(page, box, edge) {
     const inX = edge === 'left' ? px.x0 : px.x1 - 1
     const outX = edge === 'left' ? px.x0 - 1 : px.x1
     const pad = Math.round((px.y1 - px.y0) * 0.08)
-    for (let y = px.y0 + pad; y < px.y1 - pad; y += 1) if (darkAt(page, inX, y) && darkAt(page, outX, y)) crossing += 1
+    let onEdge = 0
+    for (let y = px.y0 + pad; y < px.y1 - pad; y += 1) {
+      if (!darkAt(page, inX, y)) continue
+      onEdge += 1
+      if (darkAt(page, outX, y)) crossing += 1
+    }
+    // A bond lying exactly on the edge column is clipped when the crop is rendered sharper (2025 P2 Q35 ring).
+    if (onEdge >= Math.max(4, Math.ceil((px.y1 - px.y0) * 0.12))) return true
     return crossing >= Math.max(2, Math.ceil((px.y1 - px.y0) * 0.004))
   }
   const inY = edge === 'top' ? px.y0 : px.y1 - 1

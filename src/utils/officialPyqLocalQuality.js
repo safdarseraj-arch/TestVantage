@@ -4,6 +4,7 @@
  * Does not approve, publish, or invent missing text.
  */
 
+import { solutionDrawingAsTextReason } from './solutionDrawingAsText.js'
 import {
   cutPrintedSolutionTail,
   peelMatchingSolutionProseFromStem,
@@ -326,7 +327,7 @@ function hasScrapOption(q) {
   return scrapOpt || leftovers || blank || repeats || cut
 }
 
-export const LOCAL_QUALITY_REVISION = 80
+export const LOCAL_QUALITY_REVISION = 81
 
 /**
  * Layout slips that draw without errors but look wrong (2024 P1 Math Q14/Q15/Q17, Chem Q4):
@@ -1735,6 +1736,8 @@ function cardDamageReason(q, fresh, passageLostFigure, solutionRules = true, ite
       return 'Column-I has nothing under it: its rows or drawings are missing or sit in the wrong place'
     }
   }
+  const solutionDrawing = solutionRules ? solutionDrawingAsTextReason(q?.solution) : ''
+  if (solutionDrawing) return solutionDrawing
   // Code-only P–S options beat a junk printed-key solution on the same card (2014 P2 Q40
   // before-persist). Auto-fix still heals the solution; matchListReason reports the codes.
   if (

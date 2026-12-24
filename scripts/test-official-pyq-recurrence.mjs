@@ -1639,7 +1639,11 @@ test('grid publish: lists, key, OR answers and marking reach the student PYQ and
 
 const { enrichMatchListsFromOcr } = await import('../src/utils/restoreMatchListsOcr.js')
 const cdn2015 = (n, q) => `https://cdn.mathpix.com/cropped/e4888a30-a2eb-4f01-a864-703b29a4faf1-${n}.jpg?${q}`
-const crop2015 = (page, hash) => `\\includegraphics{/api/official-pyq/original/crops/opyq-1794028461503-yqxs5uq-p${page}-${hash}.png?page=${page}&x0=0.1552&y0=0.3547&x1=0.2607&y1=0.4682}`
+// Each crop gets its own row on the page (a real page never has two pictures in one box).
+const crop2015 = (page, hash) => {
+  const y0 = 0.1 + (parseInt(hash.slice(-1), 16) % 8) * 0.1
+  return `\\includegraphics{/api/official-pyq/original/crops/opyq-1794028461503-yqxs5uq-p${page}-${hash}.png?page=${page}&x0=0.1552&y0=${y0.toFixed(4)}&x1=0.2607&y1=${(y0 + 0.08).toFixed(4)}}`
+}
 const at2015 = (n) => gridItems2015.find((q) => Number(q.printedNumber) === n)
 
 test('2015 P1 Q35: "blister copper" is not a List question; heal adds no List-I from Q36', () => {

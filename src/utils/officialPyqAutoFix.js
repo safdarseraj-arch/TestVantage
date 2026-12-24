@@ -38,6 +38,8 @@ import {
   applyAutoSchemeCropToCard,
   cardNeedsReactionSchemeCrop,
 } from './officialPyqAutoSchemeCrop.js'
+import { repairSolutionDrawingAsText, SOLUTION_DRAWING_CROP_SOURCE } from './officialPyqSolutionDrawingCrop.js'
+import { solutionDrawingAsText } from './solutionDrawingAsText.js'
 import { enrichMatchListsFromOcr, matchListPaperAlignmentBroken } from './restoreMatchListsOcr.js'
 import {
   applyCheapOfficialPyqCardRepairs,
@@ -597,6 +599,28 @@ export async function autoFixFlaggedOfficialPyqCards(paperId, opts = {}) {
           return { ...out, ok: false, aborted: true, error: 'Stopped.' }
         }
         /* scheme crop is best-effort; Compare may still help */
+      }
+    }
+    // Gemini Compare reads words, so a solution drawing read as maths is cropped from the page pixels.
+    if (!officialPyqCardHumanEdited(workingCard) && solutionDrawingAsText(workingCard?.solution)?.siblingUrl) {
+      try {
+        const drawn = await repairSolutionDrawingAsText(paperId, index)
+        if (drawn.ok) {
+          const freshDrawn = getOfficialPyqPendingPaper(paperId)?.questions?.[index]
+          workingCard = freshDrawn || workingCard
+          markAttempt(paperId, index, [officialPyqAutoFixSignature(freshDrawn), signature], {
+            outcome: 'fixed',
+            source: SOLUTION_DRAWING_CROP_SOURCE,
+          })
+          const rechecked = recheckOfficialPyqCardQuality(paperId, index)
+          const still = (rechecked?.localQuality?.failedGoTo || []).map(Number).includes(goTo)
+          if (!still) {
+            out.fixed.push(goTo)
+            continue
+          }
+        }
+      } catch {
+        /* solution drawing crop is best-effort; Compare may still help */
       }
     }
     const liveCard = getOfficialPyqPendingPaper(paperId)?.questions?.[index] || workingCard

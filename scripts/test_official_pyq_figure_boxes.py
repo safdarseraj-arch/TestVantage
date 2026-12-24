@@ -142,6 +142,7 @@ check("near-page option slab is clubbed", option_clubbed(0.95, 0.14))
 
 from official_pyq_compare import (  # noqa: E402
     find_reaction_scheme_box,
+    find_sibling_figure_box,
     scheme_figure_looks_bad,
     text_figure_looks_clubbed,
 )
@@ -206,5 +207,25 @@ right_label_ink[340:360, 380:405] = True  # neighbor (B) label on the right
 right_label = (380 / 800, 0.34, 405 / 800, 0.36)
 no_right_label = snap_box_to_ink(right_label_ink, (0.18, 0.29, 0.52, 0.41), [right_label])
 check("neighbor option letter on the right is kept out", no_right_label is not None and no_right_label[2] < 380 / 800)
+
+# 2025 P2 Phys Q7 solution: "Configuration II" printed beside the Configuration I picture.
+pair_ink = np.zeros((1000, 800), dtype=bool)
+for x in range(160, 340, 36):
+    pair_ink[100:230, x : x + 2] = True  # Configuration I plates
+for x in range(430, 610, 36):
+    pair_ink[95:230, x : x + 2] = True  # Configuration II plates
+pair_ink[238:250, 460:580] = True  # "Configuration II" caption just under it
+pair_ink[268:280, 100:330] = True  # working text under Configuration I only
+pair_ink[300:312, 100:700] = True  # full-width working line further down
+sibling = (150 / 800, 0.09, 350 / 800, 0.235)
+found = find_sibling_figure_box(pair_ink, sibling)
+check("sibling drawing to the right is found", found is not None and found[0] > 400 / 800 and found[2] < 630 / 800)
+check("sibling drawing keeps its caption", found is not None and found[3] >= 0.25)
+check("sibling drawing stops before the working text", found is not None and found[3] < 0.29)
+check("sibling drawing is not cut at the top", found is not None and found[1] <= 0.095)
+lone = np.zeros((1000, 800), dtype=bool)
+lone[100:230, 160:340] = True
+lone[150:162, 420:700] = True  # a text line beside the figure is not a drawing
+check("a text line beside the picture is not taken as a drawing", find_sibling_figure_box(lone, sibling) is None)
 
 print("\nAll figure box tests passed")

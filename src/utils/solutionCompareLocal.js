@@ -8,6 +8,7 @@ import { updateUploadedQuestion, loadUploadedQuestions } from './questionBank.js
 import { paperItemsFromMathpixOcr } from './mathpixQuestionSplit.js'
 import { notifyOfficialPyqCardChanged } from './officialPyqCardEdit.js'
 import { cleanInstituteSolutionBody } from './instituteSolutionsParse.js'
+import { solutionDrawingAsTextReason } from './solutionDrawingAsText.js'
 import {
   getOfficialPyqPendingOcrText,
   getOfficialPyqPendingPaper,
@@ -29,8 +30,30 @@ function solutionTextsAgree(cardSol, referenceSol) {
     : direct
 }
 
+function pictureCount(text) {
+  return (String(text ?? '').match(/\\includegraphics\b|!\[[^\]]*\]\(/g) || []).length
+}
+
+/**
+ * Words can agree while a drawing is lost: squash() drops pictures, and a drawing read as
+ * maths (2025 P2 Phys Q7 "Configuration II") keeps its labels as words. '' when no gap.
+ * @param {string} cardSol
+ * @param {string} referenceSol
+ */
+export function solutionPictureGap(cardSol, referenceSol) {
+  const asText = solutionDrawingAsTextReason(cardSol)
+  if (asText) return `${asText}.`
+  const want = pictureCount(referenceSol)
+  const have = pictureCount(cardSol)
+  if (want > have) {
+    return `The reference solution has ${want} picture${want === 1 ? '' : 's'}; the card shows ${have}. A drawing is missing.`
+  }
+  return ''
+}
+
 function squash(s) {
   return String(s ?? '')
+    .replace(/\\includegraphics(?:\[[^\]]*\])?\{[^}]*\}|!\[[^\]]*\]\([^)]*\)/g, ' ')
     .replace(/\$+/g, '')
     .replace(/\\[A-Za-z]+/g, ' ')
     .replace(/[^A-Za-z0-9]+/g, ' ')
@@ -62,6 +85,8 @@ export function compareSolutionTexts(cardSol, referenceSol) {
     return { verdict: 'error', detail: 'Could not compare (solution text looks empty after cleaning).' }
   }
   if (a === b || a.includes(b) || b.includes(a)) {
+    const gap = solutionPictureGap(card, ref)
+    if (gap) return { verdict: 'differs', detail: gap, qualityPassed: false }
     return { verdict: 'matches', detail: 'Card solution matches the printed / institute reference.' }
   }
   const checked = prepareAndCheckSolution(card)
@@ -149,7 +174,7 @@ export function compareOfficialPyqCardSolution(paperId, index) {
   const selfIsInstitute =
     String(card?.solutionSource ?? '') === 'institute' &&
     !String(card?.instituteSolutionText ?? card?.solutionFromInstitute ?? '').trim()
-  const result = selfIsInstitute
+  const textResult = selfIsInstitute
     ? {
         verdict: !cardSol ? 'missing' : quality.passed ? 'matches' : 'differs',
         detail: !cardSol
@@ -159,9 +184,12 @@ export function compareOfficialPyqCardSolution(paperId, index) {
             : `Institute solution still needs a look: ${(quality.errors || []).slice(0, 2).join('; ') || 'unclear text'}.`,
       }
     : solutionTextsAgree(cardSol, reference)
+  const pictureGap = textResult.verdict === 'matches' ? solutionPictureGap(cardSol, selfIsInstitute ? '' : reference) : ''
+  const result = pictureGap ? { verdict: 'differs', detail: pictureGap } : textResult
   const solutionCompare = {
     verdict: result.verdict,
     detail: result.detail,
+    ...(pictureGap ? { drawingMissing: true } : {}),
     qualityPassed: quality.passed === true,
     qualityErrors: quality.passed ? [] : quality.errors || [],
     checkedAt: Date.now(),

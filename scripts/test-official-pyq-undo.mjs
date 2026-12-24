@@ -458,6 +458,21 @@ test('Compare pictures: only crop addresses are kept, and [figure] marks decide 
     const grown = growBoxOnPage(page, { page: 1, x0: 0.2, y0: 0.24, x1: 0.4, y1: 0.35 }, [])
     assert.ok(grown.box.y1 > 0.43 && grown.box.y1 < 0.5, `figure crop grows to the second drawing row, not into the text line (${grown.box.y1})`)
     assert.equal(grown.cut, false)
+    {
+      // 2025 P2 Q35 scheme: reagent text over the arrow, ring bond on the left edge column, sentence below.
+      const d = new Uint8ClampedArray(W * H * 4).fill(255)
+      const put = (x0, y0, x1, y1) => {
+        for (let y = y0; y < y1; y += 1) for (let x = x0; x < x1; x += 1) d.fill(0, (y * W + x) * 4, (y * W + x) * 4 + 3)
+      }
+      for (let x = 160; x < 260; x += 2) put(x, 102, x + 1, 110) // "(i) O3, Zn-H2O" over the arrow
+      put(80, 130, 83, 170) // ring bond at x 80..82
+      put(160, 150, 280, 152) // arrow
+      for (let x = 72; x < 330; x += 2) put(x, 188, x + 1, 198) // "The product having ..."
+      const scheme = growBoxOnPage({ width: W, height: H, data: d }, { page: 1, x0: 0.2, y0: 0.25, x1: 0.72, y1: 0.485 }, [])
+      assert.ok(scheme.box.y0 <= 0.255, `reagent line above the arrow stays in the crop (${scheme.box.y0})`)
+      assert.ok(scheme.box.x0 < 0.2, `ring bond on the left edge grows the crop left (${scheme.box.x0})`)
+      assert.ok(scheme.box.y1 < 0.47, `sentence line under the scheme is trimmed off (${scheme.box.y1})`)
+    }
     const upper = { page: 1, x0: 0.2, y0: 0.24, x1: 0.4, y1: 0.40 }
     const lower = { page: 1, x0: 0.2, y0: 0.36, x1: 0.4, y1: 0.48 }
     const split = splitStacked(page, upper, lower)

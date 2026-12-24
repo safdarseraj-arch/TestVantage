@@ -3243,6 +3243,138 @@ def auto_crop_reaction_scheme(
     return {"ok": False, "reason": last_reason, "url": ""}
 
 
+_SIBLING_COL_JOIN = 0.06
+_SIBLING_ROW_JOIN = 0.014
+_SIBLING_ROW_REACH = 0.04
+_SIBLING_MIN_GAP = 0.015
+_SIBLING_PAD = 0.008
+
+
+def _runs(flags: Any, join: int) -> list[tuple[int, int]]:
+    """[start, end) runs of true entries, merging runs separated by at most ``join`` false entries."""
+    out: list[tuple[int, int]] = []
+    start = prev = None
+    for i, on in enumerate(flags):
+        if not on:
+            continue
+        if start is None:
+            start = prev = i
+        elif i - prev <= join + 1:
+            prev = i
+        else:
+            out.append((start, prev + 1))
+            start = prev = i
+    if start is not None:
+        out.append((start, prev + 1))
+    return out
+
+
+def find_sibling_figure_box(ink: Any, sibling: Box, side: str = "auto") -> Box | None:
+    """Box of the separate drawing printed beside ``sibling`` in the same band (Configuration I | II).
+
+    Only a block as tall as a drawing counts; a text line beside the figure is refused. Pixels only.
+    """
+    rows, cols = ink.shape
+    sx0, sy0, sx1, sy1 = (float(v) for v in sibling)
+    r0 = max(0, int(sy0 * rows))
+    r1 = min(rows, max(r0 + 1, int(round(sy1 * rows))))
+    band_h = r1 - r0
+    if band_h < 8:
+        return None
+    col_ink = ink[r0:r1].sum(axis=0) >= 2
+    clusters = _runs(col_ink, max(1, int(_SIBLING_COL_JOIN * cols)))
+    min_gap = int(_SIBLING_MIN_GAP * cols)
+    sib_w = max(1, int((sx1 - sx0) * cols))
+    right = [c for c in clusters if c[0] >= int(sx1 * cols) + min_gap]
+    left = [c for c in clusters if c[1] <= int(sx0 * cols) - min_gap]
+    order = {"right": [right[:1]], "left": [left[-1:]]}.get(side, [right[:1], left[-1:]])
+    reach = int(_SIBLING_ROW_REACH * rows)
+    for pick in order:
+        if not pick:
+            continue
+        ca, cb = pick[0]
+        if not 0.4 <= (cb - ca) / sib_w <= 2.5:
+            continue
+        ya, yb = max(0, r0 - reach), min(rows, r1 + reach)
+        row_ink = ink[ya:yb, ca:cb].sum(axis=1) >= 1
+        runs = [(a + ya, b + ya) for a, b in _runs(row_ink, max(1, int(_SIBLING_ROW_JOIN * rows)))]
+        runs = [r for r in runs if min(r[1], r1) - max(r[0], r0) > 0]
+        if not runs:
+            continue
+        top, bottom = max(runs, key=lambda r: min(r[1], r1) - max(r[0], r0))
+        if bottom - top < 0.5 * band_h:
+            continue
+        # Trim columns to the ink of the chosen rows so a caption beside the band is not pulled in.
+        used = ink[top:bottom, ca:cb].sum(axis=0) >= 1
+        spans = _runs(used, max(1, int(_SIBLING_COL_JOIN * cols)))
+        if not spans:
+            continue
+        ca, cb = ca + spans[0][0], ca + spans[-1][1]
+        return (
+            max(0.0, ca / cols - _SIBLING_PAD),
+            max(0.0, top / rows - _SIBLING_PAD),
+            min(1.0, cb / cols + _SIBLING_PAD),
+            min(1.0, bottom / rows + _SIBLING_PAD),
+        )
+    return None
+
+
+def _sibling_box_from_url(paper_id: str, url: str, doc: fitz.Document) -> tuple[int, Box] | None:
+    """(page, box) of a picture already on the card: an original-page crop or a Mathpix link of this PDF."""
+    clean = str(url or "").replace("\\&", "&").replace("&amp;", "&").strip()
+    if CROP_URL_PREFIX in clean and "?" in clean:
+        query = parse_qs(clean.split("?", 1)[1])
+        try:
+            page = int(query["page"][0])
+            box = tuple(float(query[k][0]) for k in ("x0", "y0", "x1", "y1"))
+        except (KeyError, ValueError, IndexError):
+            return None
+        return (page, box) if 1 <= page <= doc.page_count else None
+    mp = _mathpix_box(clean)
+    if not mp or mp[0] in _institute_picture_ids(paper_id):
+        return None
+    _, page, x, y, w, h = mp
+    if not 1 <= page <= doc.page_count or w <= 0 or h <= 0:
+        return None
+    rect = doc[page - 1].rect
+    s = 72.0 / _MATHPIX_DPI
+    return page, (
+        max(0.0, x * s / rect.width),
+        max(0.0, y * s / rect.height),
+        min(1.0, (x + w) * s / rect.width),
+        min(1.0, (y + h) * s / rect.height),
+    )
+
+
+def crop_sibling_figure(paper_id: str, sibling_url: str, side: str = "auto") -> dict[str, Any]:
+    """Crop the drawing printed beside a picture the card already shows (its caption was read as text)."""
+    raw = _raw_original_file(paper_id) or _original_file(paper_id)
+    if raw is None:
+        raise OriginalMissingError(ORIGINAL_MISSING_MESSAGE)
+    if raw.suffix != ".pdf":
+        return {"ok": False, "reason": "not_pdf", "url": ""}
+    with fitz.open(str(raw)) as doc:
+        found = _sibling_box_from_url(paper_id, sibling_url, doc)
+    if not found:
+        return {"ok": False, "reason": "sibling_not_on_original", "url": ""}
+    page, sibling = found
+    view = _original_file(paper_id)
+    ink, _labels = _page_ink_and_labels(view if view is not None and view.suffix == ".pdf" else raw, page)
+    box = find_sibling_figure_box(ink, sibling, side)
+    if box is None:
+        return {"ok": False, "reason": "no_sibling_drawing", "url": "", "page": page}
+    crop = crop_original_page(
+        paper_id, page, {"x0": box[0], "y0": box[1], "x1": box[2], "y1": box[3]}, refine=False
+    )
+    return {
+        "ok": True,
+        "reason": "cropped",
+        "page": page,
+        "box": {"x0": box[0], "y0": box[1], "x1": box[2], "y1": box[3]},
+        **crop,
+    }
+
+
 _OPTION_LABEL_RE = re.compile(r"^\s*(?:\(\s*[A-Za-z1-9]\s*\)|[A-Da-d][.)])\s*")
 
 

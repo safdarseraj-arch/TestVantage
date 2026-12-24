@@ -1728,6 +1728,8 @@ export function realignOfficialPyqCardsFromInstituteOcr(paperId, opts = {}) {
         id: cur?.id || built.id,
         adminEdited: false,
       }
+      // A card without the flag is already unlocked; adding `adminEdited: false` alone is not a change.
+      if (cur && cur.adminEdited == null) delete next.adminEdited
       if (JSON.stringify(next) !== JSON.stringify(cur)) {
         questions[slot - 1] = next
         releaseAdminEditIndexes.push(slot - 1)
@@ -1797,6 +1799,7 @@ export function realignOfficialPyqCardsFromInstituteOcr(paperId, opts = {}) {
                 ? true
                 : false,
         }
+        if (next.adminEdited === false && base?.adminEdited == null) delete next.adminEdited
         if (JSON.stringify(next) !== JSON.stringify(base)) {
           questions[slot - 1] = next
           if (next.adminEdited !== true) releaseAdminEditIndexes.push(slot - 1)

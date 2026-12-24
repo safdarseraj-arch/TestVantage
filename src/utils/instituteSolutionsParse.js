@@ -251,6 +251,26 @@ function breakInstituteMarkers(raw) {
     .replace(/([^\n])\{?\s*(Ans\.\s*\(?[A-Da-d1-9]\)?(?:\s*,\s*\(?[A-Da-d]\)?)*)\s*(?=\\item|Sol\.|\n|$)/g, '$1\n$2\n')
 }
 
+/**
+ * "Section 2 (Maximum Marks: 32)" / "SECTION - B" / "Section III": a later section of the same
+ * subject. Allen's 2019 booklet restarts at "Q. 1" there (Section 2 Q.1 is Physics Q5).
+ * @param {string} probe
+ */
+function laterSectionHeading(probe) {
+  const m = String(probe ?? '').match(/^SECTION\s*[-\u2013\u2014:]?\s*([IVX]+|[A-D]|\d)\b/i)
+  return Boolean(m) && !['1', 'A', 'I'].includes(m[1].toUpperCase())
+}
+
+/** Stem text on a question's first line; "\item[Q.] 2 A thin shell" keeps "A thin shell". @param {string} raw */
+function ownQuestionText(raw) {
+  const rest = String(raw ?? '')
+    .trim()
+    .replace(/^\\(?:sub)*section\*?\{\s*/, '')
+    .replace(/^\\item\s*\[\s*(\*{0,2}\s*Q\.?)\s*\]\s*/i, '$1 ')
+    .replace(/^\\item\s*\[[^\]]*\]\s*/, '')
+  return stripQuestionStart(rest).replace(/^\}\s*/, '')
+}
+
 function escapeRe(s) {
   return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
 }
@@ -1275,6 +1295,9 @@ export function readInstituteSolutions(raw, opts = {}) {
   let subject = ''
   let fresh = false
   let segment = 0
+  // Section-local numbering: printed "Q. 1" after "Section 2" is subject slot offset + 1.
+  let offset = 0
+  let laterSection = false
   const close = () => {
     if (cur) blocks.push(cur)
     cur = null
@@ -1285,10 +1308,13 @@ export function readInstituteSolutions(raw, opts = {}) {
       close()
       subject = subj
       fresh = true
+      offset = 0
+      laterSection = false
       return
     }
     if (SKIP_HEAD_RE.test(l.probe)) {
       close()
+      if (subject && last > 0 && laterSectionHeading(l.probe)) laterSection = true
       return
     }
     const n = starts[i]
@@ -1306,6 +1332,21 @@ export function readInstituteSolutions(raw, opts = {}) {
       }
     }
     if (n) {
+      if (laterSection && !cur && n <= 2 && n <= last && answeredAhead(i, n)) {
+        offset += last
+        cur = { n: offset + n, subject, segment, lines: [], marked: false }
+        last = n
+        fresh = false
+        laterSection = false
+        const own = ownQuestionText(l.raw)
+        if (own.trim()) {
+          const line = { raw: own, probe: probeOf(own) }
+          cur.lines.push(line)
+          if (isMarker(line.probe)) cur.marked = true
+        }
+        return
+      }
+      if (n > last) laterSection = false
       const inSequence = last === 0 || fresh || (n > last && n <= last + 3) || (n === 1 && last >= 8)
       // A question whose "Ans." Mathpix lost still ends at the next number, unless that number counts solution steps.
       const ahead = answeredAhead(i, n)
@@ -1330,11 +1371,10 @@ export function readInstituteSolutions(raw, opts = {}) {
       if ((inSequence || printedJump) && nextQuestion) {
         close()
         if (!subject && last > 0 && n <= last) segment += 1
-        cur = { n, subject, segment, lines: [], marked: false }
+        cur = { n: offset + n, subject, segment, lines: [], marked: false }
         last = n
         fresh = false
-        const rest = l.raw.trim().replace(/^\\(?:sub)*section\*?\{\s*/, '').replace(/^\\item\s*\[[^\]]*\]\s*/, '')
-        const own = stripQuestionStart(rest).replace(/^\}\s*/, '')
+        const own = ownQuestionText(l.raw)
         if (own.trim()) {
           const line = { raw: own, probe: probeOf(own) }
           cur.lines.push(line)

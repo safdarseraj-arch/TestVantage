@@ -482,11 +482,14 @@ export function reviewOfficialPyqCards(questions, ocr = '', facts = null, checkO
     if (/shown in the figure/i.test(text) && !cardHasFigure(q)) {
       reasons.push('The question says shown in the figure, and there is no figure')
     }
+    const hasInlineReactionArrow =
+      /\\(?:rightleftharpoons|longrightarrow|xrightarrow|rightarrow|leftrightarrow|ce\b)|[→⇌]/.test(text)
     if (
       /(?:consider(?:ing)? the following reaction|following reaction(?:\s+scheme|\s+sequence)?|reaction sequence given below)\b/i.test(
         text,
       ) &&
-      !cardHasFigure(q)
+      !cardHasFigure(q) &&
+      !hasInlineReactionArrow
     ) {
       reasons.push('The question points at a reaction scheme, and there is no figure')
     }

@@ -327,7 +327,7 @@ function hasScrapOption(q) {
   return scrapOpt || leftovers || blank || repeats || cut
 }
 
-export const LOCAL_QUALITY_REVISION = 81
+export const LOCAL_QUALITY_REVISION = 82
 
 /**
  * Layout slips that draw without errors but look wrong (2024 P1 Math Q14/Q15/Q17, Chem Q4):
@@ -1535,6 +1535,7 @@ function optionWords(opts) {
   return (Array.isArray(opts) ? opts : [])
     .join(' ')
     .replace(/\\includegraphics(?:\[[^\]]*\])?\{[^}]*\}|!\[[^\]]*\]\([^)]*\)|https?:\/\/\S+|\/api\/\S+/gi, ' ')
+    .replace(/\\[a-z]+/gi, ' ')
     .toLowerCase()
     .match(/[a-z]{5,}/g)
 }
@@ -1564,7 +1565,13 @@ export function instituteBookletMismatchReason(q, ocr) {
     const askAfter = lastFig
       ? (text.slice((lastFig.index ?? 0) + lastFig[0].length).replace(/\$[^$]*\$/g, ' ').match(/[A-Za-z]{2,}/g) || []).length >= 4
       : false
-    if (!already && !cropped && !(textChoices && askAfter)) {
+    // Four labelled structures (I, II, III, IV) in the stem with four text options comparing them (2019 P1 Chem Q4).
+    const romanLabelsInStem =
+      /(?:^|\n)\s*I\s*(?:\n|$)/.test(text) &&
+      /(?:^|\n)\s*II\s*(?:\n|$)/.test(text) &&
+      /(?:^|\n)\s*III\s*(?:\n|$)/.test(text) &&
+      /(?:^|\n)\s*IV\s*(?:\n|$)/.test(text)
+    if (!already && !cropped && !(textChoices && (askAfter || romanLabelsInStem))) {
       return 'The printed figure options are still in the question; they are put in A–D'
     }
   }

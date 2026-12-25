@@ -23,6 +23,18 @@ import { ocrIsHindiOnly } from './stripHindiOcr.js'
 /** Max PDFs for one paper or one 3-part subject-wise solutions set. */
 export const OFFICIAL_PYQ_MULTI_UPLOAD_MAX = 6
 
+/**
+ * Name the next browser-side step and let the page repaint and its timers run before it starts.
+ * Splitting, booklet merge and quality check are long synchronous work; without a step name the
+ * upload looked frozen at "Done 100%" and the stall watchdog stopped it.
+ * @param {{ onProgress?: (pct: number, label?: string) => void } | undefined} io
+ * @param {string} label
+ */
+async function reportStep(io, label) {
+  io?.onProgress?.(100, label)
+  await new Promise((resolve) => setTimeout(resolve, 0))
+}
+
 function isSupportedOfficialPyqUpload(file) {
   const name = String(file?.name || '').toLowerCase()
   const type = String(file?.type || '').toLowerCase()
@@ -91,7 +103,7 @@ export async function importFilesToPending(files, meta, io = {}) {
         preparedText: '',
         notes: formatOfficialPyqStoredNotes({ fileName: file.name }),
       })
-      return finalizePendingImport({ paper, summary: null, preparedText: '', cloudNote: '' }, meta)
+      return finalizePendingImport({ paper, summary: null, preparedText: '', cloudNote: '' }, meta, io)
     }
     if (!isSupportedOfficialPyqUpload(file)) {
       throw new Error('Use an official PDF, Word, JSON, or CSV file.')
@@ -109,9 +121,11 @@ export async function importFilesToPending(files, meta, io = {}) {
     })
     const { buildOfficialPyqUploadManifest } = await import('./uploadPipelineManifest.js')
     const uploadManifest = buildOfficialPyqUploadManifest([file], [extracted], meta.uploadServerHints || [])
+    await reportStep(io, 'Splitting questions…')
     const finalized = await finalizePendingImport(
       pendingPaperFromExtract(extracted, meta, file.name),
       { ...meta, uploadManifest },
+      io,
     )
     return { ...finalized, manifest: uploadManifest }
   }
@@ -157,9 +171,11 @@ export async function importFilesToPending(files, meta, io = {}) {
   const draftManifest = buildOfficialPyqUploadManifest(list, extracts, meta.uploadServerHints || [])
   const { extract: combined, manifest: uploadManifest } = mergeExtractsForUpload(extracts, draftManifest)
   const names = list.map((f) => f.name).join(' + ')
+  await reportStep(io, 'Splitting questions…')
   const finalized = await finalizePendingImport(
     pendingPaperFromExtract(combined, meta, names),
     { ...meta, uploadManifest },
+    io,
   )
   return { ...finalized, manifest: uploadManifest }
 }
@@ -169,8 +185,9 @@ export async function importFilesToPending(files, meta, io = {}) {
  * rebuild from Ans./Sol. so JEE Main / Advanced booklet uploads do not stay broken.
  * @param {{ paper: any, summary: any, preparedText: string, cloudNote: string }} result
  * @param {Parameters<typeof importFileToPending>[1]} meta
+ * @param {Parameters<typeof importFileToPending>[2]} [io]
  */
-async function finalizePendingImport(result, meta) {
+async function finalizePendingImport(result, meta, io = {}) {
   const paper = result?.paper
   if (!paper?.id) return result
   let current = paper
@@ -178,6 +195,7 @@ async function finalizePendingImport(result, meta) {
     const { maybeRebuildPendingFromSolutionsOcr, repairOfficialPyqBookletFromMathpixNotes } = await import(
       './officialPyqInstituteSolutions.js'
     )
+    await reportStep(io, 'Checking for an institute solutions booklet…')
     repairOfficialPyqBookletFromMathpixNotes(paper.id, {
       institute: meta?.sourceLabel || paper.instituteSolutions?.institute || 'Institute',
     })
@@ -211,6 +229,7 @@ async function finalizePendingImport(result, meta) {
     try {
       const { applyUploadManifestSidecars } = await import('./uploadPipelineManifest.js')
       const { getOfficialPyqPendingPaper } = await import('./officialPyqPendingStore.js')
+      await reportStep(io, 'Merging the solutions PDF…')
       const side = applyUploadManifestSidecars(paper.id, meta.uploadManifest, {
         institute: meta?.sourceLabel,
       })
@@ -241,6 +260,7 @@ async function finalizePendingImport(result, meta) {
     const { getOfficialPyqPendingPaper } = await import('./officialPyqPendingStore.js')
     const fresh = getOfficialPyqPendingPaper(paper.id) || current
     if (fresh && String(fresh.status || '') === 'pending_review') {
+      await reportStep(io, 'Checking quality…')
       const checked = persistOfficialPyqQualityRun(fresh)
       if (checked) {
         result = { ...result, paper: checked }

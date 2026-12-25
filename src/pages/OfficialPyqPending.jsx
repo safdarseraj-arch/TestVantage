@@ -126,6 +126,18 @@ const UPLOAD_STALLED_MESSAGE =
   'The upload made no progress for 2 minutes and was stopped. Nothing new was saved. Upload the same PDF again: the earlier Mathpix reading is reused, so there is no second OCR bill. Do not Approve.'
 const UPLOAD_STALLED_GEMINI_MESSAGE =
   'Gemini page reading made no progress for 12 minutes and was stopped. Upload the same PDF again (Mathpix is reused — no second OCR bill). Keep the bottom panel open and leave this tab in the foreground so the browser does not freeze timers.'
+/**
+ * After Mathpix: splitting, the booklet merge, the quality check and storing the PDF run in the browser.
+ * They can take a few minutes on a 50+ question paper, so they get their own, longer window.
+ */
+const UPLOAD_STALL_AFTER_OCR_MS = 600_000
+const UPLOAD_STALLED_AFTER_OCR_MESSAGE =
+  'Splitting or saving the paper took more than 10 minutes and was stopped. The paper may already be in Pending approval: check the Pending list before you upload the same PDF again. Do not Approve until the question count is right.'
+
+/** @param {string} label */
+function isAfterOcrUploadLabel(label) {
+  return /split|booklet|merging|quality|storing|saving/i.test(String(label || ''))
+}
 
 /** @param {string} label */
 function isReParseProgressLabel(label) {
@@ -344,6 +356,7 @@ export default function OfficialPyqPending({ kind = 'official', embedded = false
   openPreviewIdRef.current = selectedId
   const uploadAbortRef = useRef(/** @type {AbortController | null} */ (null))
   const uploadStalledRef = useRef(false)
+  const uploadStalledMessageRef = useRef('')
   const reParseWatchdogRef = useRef(null)
   const reparseAbortRef = useRef(/** @type {AbortController | null} */ (null))
   const workGenRef = useRef(0)
@@ -521,11 +534,18 @@ export default function OfficialPyqPending({ kind = 'official', embedded = false
   useEffect(() => {
     if (!busy || !uploadAbortRef.current || progressPct < 60) return undefined
     const geminiPhase = /gemini|page\s+\d|rescue|retrying|gateway/i.test(String(progressLabel || ''))
-    const stallMs = geminiPhase ? UPLOAD_STALL_GEMINI_MS : UPLOAD_STALL_MS
+    const afterOcr = !geminiPhase && isAfterOcrUploadLabel(progressLabel)
+    const stallMs = geminiPhase ? UPLOAD_STALL_GEMINI_MS : afterOcr ? UPLOAD_STALL_AFTER_OCR_MS : UPLOAD_STALL_MS
+    const stallMessage = geminiPhase
+      ? UPLOAD_STALLED_GEMINI_MESSAGE
+      : afterOcr
+        ? UPLOAD_STALLED_AFTER_OCR_MESSAGE
+        : UPLOAD_STALLED_MESSAGE
     const timer = setTimeout(() => {
       uploadStalledRef.current = true
+      uploadStalledMessageRef.current = stallMessage
       uploadAbortRef.current?.abort()
-      setError(geminiPhase ? UPLOAD_STALLED_GEMINI_MESSAGE : UPLOAD_STALLED_MESSAGE)
+      setError(stallMessage)
       setBusy(false)
       setProgressPct(0)
       setProgressLabel('')
@@ -1109,6 +1129,7 @@ export default function OfficialPyqPending({ kind = 'official', embedded = false
     const uploadCtl = new AbortController()
     uploadAbortRef.current = uploadCtl
     uploadStalledRef.current = false
+    uploadStalledMessageRef.current = ''
     setBusy(true)
     setError('')
     setMessage('')
@@ -1255,7 +1276,7 @@ export default function OfficialPyqPending({ kind = 'official', embedded = false
       setProgressLabel('')
     } catch (e) {
       if (uploadStalledRef.current) {
-        setError(UPLOAD_STALLED_MESSAGE)
+        setError(uploadStalledMessageRef.current || UPLOAD_STALLED_MESSAGE)
       } else {
         try {
           const { formatOfficialPyqUploadError } = await loadOfficialPyqExtractHelpers()

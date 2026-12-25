@@ -107,6 +107,25 @@ export function letterAlternativesOf(q) {
     .map((set) => set.map(Number))
 }
 
+/**
+ * A one-or-more-correct card keeps its key in correctIndices; scoring and the shown key ignore a
+ * lone correctIndex there (2025 P1 Phys Q6 "Ans. D" saved as correctIndex).
+ * @param {any} q
+ */
+export function withMultipleCorrectKeyShape(q) {
+  if (String(q?.questionType ?? '') !== 'multiple_correct') return q
+  if (Array.isArray(q.correctIndices) && q.correctIndices.length) return q
+  const i = Number(q.correctIndex)
+  if (q.correctIndex == null || q.correctIndex === '' || !Number.isInteger(i) || i < 0) return q
+  const { correctIndex: _single, ...rest } = q
+  return { ...rest, correctIndices: [i] }
+}
+
+/** True when {@link withMultipleCorrectKeyShape} would move the key. @param {any} q */
+export function multipleCorrectKeyInSingleField(q) {
+  return withMultipleCorrectKeyShape(q) !== q
+}
+
 /** @param {number[]} set */
 export function formatLetterChoice(set) {
   return set.map((i) => String.fromCharCode(65 + Number(i))).join(', ')

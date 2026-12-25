@@ -550,6 +550,7 @@ const countingOpts = (extra = {}) => ({
 let factsOut = null
 let factsPaper = null
 let factsFlagged = null
+let factsFlaggedGoTo = 0
 let factsPublished = null
 globalThis.localStorage.clear()
 {
@@ -565,7 +566,16 @@ globalThis.localStorage.clear()
   factsRun.asked = 0
 
   // A card that still shows an alert after the free step: the paid step needs Compare and the admin's yes.
-  pendingStore.updateOfficialPyqPendingPaper(added.id, { localQuality: { ...factsPaper.localQuality, passed: false, failedGoTo: [5] } })
+  // Q5 was already tried on this same card, so Auto-fix correctly skips it. Use a card not yet tried.
+  const stillFlagged = factsPaper.questions.findIndex((q) => {
+    const tried = Array.isArray(q?.autoFix?.tried) ? q.autoFix.tried : []
+    return q && q.adminEdited !== true && !tried.length
+  })
+  assert.ok(stillFlagged >= 0, 'the free step left a card Auto-fix has not tried')
+  pendingStore.updateOfficialPyqPendingPaper(added.id, {
+    localQuality: { ...factsPaper.localQuality, passed: false, failedGoTo: [stillFlagged + 1] },
+  })
+  factsFlaggedGoTo = stillFlagged + 1
   const unavailable = await autoFixAfterOfficialPyqFactsConfirmed(added.id, countingOpts({ canCompare: false }))
   const declined = await autoFixAfterOfficialPyqFactsConfirmed(added.id, countingOpts({ confirmPaid: () => false }))
   const unasked = await autoFixAfterOfficialPyqFactsConfirmed(added.id, countingOpts({ confirmPaid: undefined }))
@@ -598,7 +608,7 @@ test('2014 P1: confirming facts (60) on 56 stored cards starts auto-fix, rebuild
 
 test('after confirm, a card still flagged is only sent to Gemini when Compare works and the admin agrees', () => {
   const { unavailable, declined, unasked, comparesBeforeYes, agreed, compares } = factsFlagged
-  assert.deepEqual(unavailable.todo, [5])
+  assert.deepEqual(unavailable.todo, [factsFlaggedGoTo])
   assert.equal(unavailable.waiting, 'compare_unavailable')
   assert.equal(declined.waiting, 'declined')
   assert.equal(unasked.waiting, 'declined', 'no confirmPaid means no paid call')
@@ -686,7 +696,10 @@ test('2014 P2: auto-fix rebuilds 63 scrambled cards to the 60 printed questions,
   // A machine fix that rewrote slot Q43 into Q52's question is placed by its current wording.
   assert.match(qs[42].text, /^Coefficient of \$x\^\{11\}\$/)
   assert.match(qs[51].text, /^If \$s ?t ?= ?1\$, then the tangent/)
-  assert.equal(qs[45].correctIndex, 3, 'a machine fix without an answer gets the printed key')
+  // The confirmed facts make Q46 one-or-more-correct, so its printed "D" is kept as the option-set key.
+  assert.equal(qs[45].questionType, 'multiple_correct')
+  assert.deepEqual(qs[45].correctIndices, [3], 'a machine fix without an answer gets the printed key')
+  assert.equal(qs[45].correctIndex, undefined)
   assert.doesNotMatch(qs[57].text, /^\s*58\./)
   assert.equal(String(qs[57].passageText ?? ''), '', 'section instructions are not a paragraph')
   const withPassage = qs.map((q, i) => (String(q.passageText ?? '').trim() ? i + 1 : 0)).filter(Boolean)
@@ -879,6 +892,42 @@ test('another question\'s picture or options on a card are found; a stem the sca
   ].join('\n')
   assert.equal(officialPyqStructureDamage([q51, q52, q53, q54], scan).size, 0)
   assert.equal(officialPyqStructureDamage([q51, q54, q53, { ...q54, options: ['a', 'b', 'c', 'd'] }], scan).get(3), 'The same question is also on Q 2')
+})
+
+test('upload-confirmed expected count beats OCR for officialPyqExpectedTotal', async () => {
+  const { officialPyqExpectedTotal } = await import('../src/utils/officialPyqMissingSlots.js')
+  assert.equal(
+    officialPyqExpectedTotal({
+      exam: 'jee-advanced',
+      uploadConfirmedExpected: 51,
+      expectedQuestionCount: 51,
+      preparedText: '',
+      paperFacts: { known: true, expectedQuestionCount: 72 },
+    }),
+    51,
+  )
+  const bloated = Array.from({ length: 72 }, (_, i) => ({
+    text: `Let $x_{${i + 1}}$ be real. Which of the following is true?`,
+    options: ['0', '1', '2', '3'],
+    questionNumber: i + 1,
+  }))
+  const paper = importQuestionsToOfficialPyqPending({
+    exam: 'jee-advanced',
+    year: 2023,
+    session: 'Paper 1',
+    paperLabel: 'JA2023P1 upload-facts',
+    sourceLabel: 'test',
+    preparedText: 'x'.repeat(100),
+    uploadConfirmedExpected: 51,
+    expectedQuestionCount: 51,
+    questions: bloated,
+  })
+  assert.equal(paper.uploadConfirmedExpected, 51)
+  assert.equal(paper.expectedQuestionCount, 51)
+  // Quality run should trim toward the upload-confirmed 51 when OCR facts are unknown.
+  const checked = persistOfficialPyqQualityRun(paper)
+  const n = (checked?.questions || paper.questions || []).filter((q) => q && !q.placeholder).length
+  assert.ok(n <= 53, `quality should trim over-count toward 51, got ${n}`)
 })
 
 if (failed) {

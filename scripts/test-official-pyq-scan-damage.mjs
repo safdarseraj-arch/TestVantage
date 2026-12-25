@@ -218,6 +218,83 @@ test('paper facts are unknown when the scan prints question numbers above its se
   assert.equal(whole.expectedQuestionCount, 4)
 })
 
+test('quality repair must not overwrite Q10 with Q9 when OCR uses \\item[] *Q.10. (2022 P1)', async () => {
+  const { ocrQuestionBodyForCard, ocrBodyMatchesStoredStem } = await import('../src/utils/extendTruncatedStem.js')
+  const q9Stem =
+    'Consider the equation $\\int_{1}^{e} \\frac{\\left(\\log _{e} x\\right)^{\\frac{1}{2}}}{x\\left(a-(\\log _{e} x)^{\\frac{3}{2}}\\right)^2} dx = 1$, which of the following is/are TRUE?'
+  const q10Stem =
+    'Let $a_{1}, a_{2}, a_{3}, \\ldots$. be an arithmetic progression with $a_{1}=7$ and common difference $8$. Let $T_{1}, T_{2}, T_{3}, \\ldots$ be such that $T_{1}=3$ and $T_{n+1}-T_{n}=a_{n}$ for $n\\ge 1$. Then, which of the following is/are TRUE?'
+  const ocr = [
+    '\\item[Q.] 9. Consider the equation $\\int_{1}^{e} \\frac{\\left(\\log _{e} x\\right)^{\\frac{1}{2}}}{x\\left(a-(\\log _{e} x)^{\\frac{3}{2}}\\right)^2} dx = 1$',
+    'which of the following is/are TRUE?',
+    '(A) $a=2$',
+    '\\item[] *Q.10. Let $a_{1}, a_{2}, a_{3}, \\ldots$. be an arithmetic progression with $a_{1}=7$ and common difference $8$.',
+    'Let $T_{1}, T_{2}, T_{3}, \\ldots$ be such that $T_{1}=3$ and $T_{n+1}-T_{n}=a_{n}$ for $n\\ge 1$.',
+    'Then, which of the following is/are TRUE?',
+    '(A) $T_{20}=163$',
+    '\\item[Q.] 11. Let $P_{1}$ and $P_{2}$ be two planes.',
+  ].join('\n')
+  const wrongBody = ocrQuestionBodyForCard(q10Stem, ocr)
+  assert.ok(
+    !wrongBody || ocrBodyMatchesStoredStem(wrongBody, q10Stem),
+    'OCR body for Q10 must not open as Q9',
+  )
+  assert.equal(
+    Boolean(wrongBody && /Consider the equation/i.test(String(wrongBody).slice(0, 120))),
+    false,
+    'Q10 OCR window must not start on Q9',
+  )
+  const paper = {
+    id: 'scan-damage-q10-guard',
+    status: 'pending_review',
+    preparedText: ocr,
+    questions: [
+      {
+        pyqSlot: 9,
+        questionNumber: 9,
+        printedNumber: 9,
+        subject: 'mathematics',
+        questionType: 'multiple_correct',
+        text: q9Stem,
+        options: ['$a=2$', '$a=3$', '$a=4$', '$a=5$'],
+        solution: 'Sol. From the integral, $a=2$.',
+        solutionSource: 'from_paper',
+      },
+      {
+        pyqSlot: 10,
+        questionNumber: 10,
+        printedNumber: 10,
+        subject: 'mathematics',
+        questionType: 'multiple_correct',
+        text: q10Stem,
+        options: ['$T_{20}=163$', '$T_{20}=164$', '$T_{20}=165$', '$T_{20}=166$'],
+        solution: 'Sol. $T_n$ grows with the AP.',
+        solutionSource: 'from_paper',
+      },
+      {
+        pyqSlot: 11,
+        questionNumber: 11,
+        printedNumber: 11,
+        subject: 'mathematics',
+        questionType: 'numerical',
+        text: 'Let $P_{1}$ and $P_{2}$ be two planes.',
+        options: ['', '', '', ''],
+      },
+    ],
+  }
+  const repaired = repairOfficialPyqUntilQuality(paper)
+  const out9 = String(repaired.paper.questions[0]?.text ?? '')
+  const out10 = String(repaired.paper.questions[1]?.text ?? '')
+  assert.match(out9, /Consider the equation/)
+  assert.match(out10, /arithmetic progression/)
+  assert.doesNotMatch(out10.slice(0, 80), /Consider the equation/)
+  assert.equal(
+    (repaired.quality?.lines || []).some((line) => /same question is also on Q 9/i.test(String(line))),
+    false,
+    'Q10 must stay distinct from Q9 after quality repair',
+  )
+})
+
 if (failed) {
   console.error(`\n${failed} scan-damage test(s) failed`)
   process.exit(1)

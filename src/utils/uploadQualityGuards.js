@@ -13,6 +13,8 @@
  * Call applyUploadQualityGuards(questions, sourceOcr) after any parse that builds cards.
  * persistQuestionForBank uses healUploadQuestionCard (no drop) so a 1550-question bank is not trimmed.
  */
+import { repairInstituteCardOptions } from './instituteSolutionsMatch.js'
+import { officialPyqCardIsMachineEdited } from './officialPyqPendingStore.js'
 import {
   applyUploadQualityGuards as applyBaseGuards,
   applyOfficialPyqQualityGuards as applyOfficialBase,
@@ -21,6 +23,7 @@ import {
   healCardSolutionFigures,
   matchQuestionMissingListI,
   ocrQuestionBodyForCard,
+  restoreReactionSchemeBodyFromSource,
 } from './extendTruncatedStem.js'
 import { unwrapReactionStepTables } from './latexTabularDisplay.js'
 import { enrichMatchListsFromOcr, looksLikeTruncatedMainMatchList } from './restoreMatchListsOcr.js'
@@ -44,9 +47,31 @@ import {
   preferOcrSmilesOverBadStemCrops,
   restoreRankingOptionsFromSource,
 } from './restorePyqOptionFiguresFromOcr.js'
-import { cleanInstituteSolutionBody } from './instituteSolutionsParse.js'
+import { cleanInstituteSolutionBody, healInstituteSolutionMath } from './instituteSolutionsParse.js'
+import { wrapBareLatexRuns } from './wrapBareLatexRuns.js'
+import { mathDrawFailure } from './mathDrawCheck.js'
+import { visibleLatexSourceHits } from './visibleLatexSource.js'
 import { stripTrailingPyqSectionHeader } from './bulkExtractClean.js'
 import { restoreLabelledFigureOptions } from './labelledFigureOptions.js'
+import { closeListRowMath } from './parseMatchingListDisplay.js'
+
+/** Close leftover aligned / nested-$ Sol. so Quality does not re-flag after heal. */
+function healSolutionMathSource(text) {
+  const raw = String(text ?? '')
+  if (!raw.trim()) return raw
+  if (!mathDrawFailure(raw) && visibleLatexSourceHits(raw).length === 0) return raw
+  try {
+    const healed = healInstituteSolutionMath(wrapBareLatexRuns(healInstituteSolutionMath(raw)))
+    if (mathDrawFailure(healed) && !mathDrawFailure(raw)) return raw
+    return healed
+  } catch {
+    try {
+      return wrapBareLatexRuns(raw)
+    } catch {
+      return raw
+    }
+  }
+}
 
 export { matchQuestionMissingListI }
 
@@ -77,7 +102,9 @@ export function questionScanWindow(stem, rawSource) {
   }
   if (bestAt >= 0) {
     const slice = src.slice(Math.max(0, bestAt - 700), bestAt + 1800)
-    const cut = slice.search(/\n\s*(?:\\item\s*\[\s*Q\.?\s*\]\s*\$?\s*\d|Q\.\s*\d+)/)
+    const cut = slice.search(
+      /\n\s*(?:(?:\\item\s*\[\s*(?:Q\.?\s*)?\d|\\item\s*\[\s*\d{1,3}\s*\.?\s*\])|(?:\\item\s*\[\s*Q\.?\s*\]\s*\$?\s*\d)|Q\.\s*\d+|(?:\\item\s*\[\s*\]\s*)?\*?\s*\d{1,3}\s*\.)/,
+    )
     return cut > 80 ? slice.slice(0, cut) : slice
   }
   const head = stemText.split('$')[0].replace(/\s+/g, ' ').trim()
@@ -85,7 +112,9 @@ export function questionScanWindow(stem, rawSource) {
   const at = src.toLowerCase().indexOf(head.toLowerCase())
   if (at < 0) return direct || ''
   const slice = src.slice(at, at + 2400)
-  const cut = slice.search(/\n\s*(?:\\item\s*\[\s*Q\.?\s*\]\s*\$?\s*\d|Q\.\s*\d+)/)
+  const cut = slice.search(
+    /\n\s*(?:(?:\\item\s*\[\s*(?:Q\.?\s*)?\d|\\item\s*\[\s*\d{1,3}\s*\.?\s*\])|(?:\\item\s*\[\s*Q\.?\s*\]\s*\$?\s*\d)|Q\.\s*\d+|(?:\\item\s*\[\s*\]\s*)?\*?\s*\d{1,3}\s*\.)/,
+  )
   return cut > 80 ? slice.slice(0, cut) : slice
 }
 
@@ -163,9 +192,12 @@ export function applyStoredOcrCardFixes(q, source) {
   const scanText = normalizeNumberedStemSmiles(
     repairScanStructureCodes(
       unwrapReactionStepTables(
-        restoreScanMathBreaks(
-          restoreDisplayCloseBeforeInline(restoreMissingGivenLine(withStatements?.text ?? '', window), window),
-          mathBreakWindow(withStatements?.text, source),
+        restoreReactionSchemeBodyFromSource(
+          restoreScanMathBreaks(
+            restoreDisplayCloseBeforeInline(restoreMissingGivenLine(withStatements?.text ?? '', window), window),
+            mathBreakWindow(withStatements?.text, source),
+          ),
+          source,
         ),
       ),
     ),
@@ -179,8 +211,8 @@ export function applyStoredOcrCardFixes(q, source) {
     : restoredOptions
   options = clearGluedNumericalOptions(withStatements, options)
   // Strip FIITJEE Solutions cover / instruction dumps glued under numerical stems.
-  let text = stripTrailingPyqSectionHeader(
-    restoreStructureLabels({ text: scanText, options }).text,
+  let text = closeListRowMath(
+    stripTrailingPyqSectionHeader(restoreStructureLabels({ text: scanText, options }).text),
   )
   // Tabular LIST I/II already carries both columns — drop a trailing CDN crop of the
   // same table (Q65) so validateMathpixQuestion / display parse are not confused.
@@ -210,8 +242,8 @@ export function applyStoredOcrCardFixes(q, source) {
     { ...withStatements, solution: cleanedSol, solutionInstitute: cleanedInst },
     source,
   )
-  const solution = String(withSolFigs?.solution ?? cleanedSol)
-  const solutionInstitute = String(withSolFigs?.solutionInstitute ?? cleanedInst)
+  const solution = healSolutionMathSource(String(withSolFigs?.solution ?? cleanedSol))
+  const solutionInstitute = healSolutionMathSource(String(withSolFigs?.solutionInstitute ?? cleanedInst))
   const sameText = text === String(q?.text ?? '')
   const sameOpts = options === q?.options || JSON.stringify(options) === JSON.stringify(q?.options ?? [])
   const sameSol = solution === String(q?.solution ?? '')
@@ -252,12 +284,23 @@ export function healUploadQuestionCard(q, rawSource, map) {
     // Still prefer OCR SMILES over clubbed Compare crops (S1 Q63) and restore
     // truncated Main Match Lists — same figure heals asShown already applies.
     const base = needsMatchHeal ? enrichMatchListsFromOcr(q, source) : q
-    return applyStoredOcrCardFixes(base, source)
+    const fixed = applyStoredOcrCardFixes(base, source)
+    // A cheap local repair mark is not a hand edit. Still unglue options the scan split.
+    if (!officialPyqCardIsMachineEdited(q)) return fixed
+    const unglued = repairInstituteCardOptions(fixed?.options)
+    return unglued ? { ...fixed, options: unglued } : fixed
   }
-  return applyStoredOcrCardFixes(
+  const healed = applyStoredOcrCardFixes(
     enrichMatchListsFromOcr(healBaseCard(q, source, map), source),
     source,
   )
+  const type = String(healed?.questionType ?? q?.questionType ?? '')
+  if (/^(?:integer|numerical|passage_integer)$/.test(type)) {
+    if (Array.isArray(healed?.options) && healed.options.length) return { ...healed, options: [] }
+    return healed
+  }
+  const fixed = repairInstituteCardOptions(healed?.options)
+  return fixed ? { ...healed, options: fixed } : healed
 }
 
 export function applyUploadQualityGuards(questions, rawSource, map) {

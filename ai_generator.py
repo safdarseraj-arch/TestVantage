@@ -290,7 +290,9 @@ def _client() -> genai.Client:
         raise ValueError(
             "GEMINI_API_KEY is missing. Add it to onlinetest/.env, then press F5."
         )
-    return genai.Client(api_key=api_key)
+    from gemini_client import make_gemini_client
+
+    return make_gemini_client(api_key)
 
 
 def get_difficulty_instructions(
@@ -1148,8 +1150,10 @@ def solution_as_lines(text: str) -> str:
 
 
 def published_fill_model(params: dict[str, Any] | None) -> str:
-    """Flash, except JEE Advanced and Hard, which uses Pro. Not the 8000 similar-paper cap."""
+    """Flash, except JEE Advanced and Hard, which uses Pro. Tags-only always uses Flash."""
     data = params or {}
+    if data.get("tags_only"):
+        return _MODEL_FLASH
     exam = str(data.get("exam") or "").strip().casefold().replace("_", " ").replace("-", " ")
     advanced = exam == "jee advanced" or exam == "advanced"
     raw = str(data.get("difficulty") or data.get("toughness_level") or "").strip()

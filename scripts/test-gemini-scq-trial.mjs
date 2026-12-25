@@ -323,9 +323,9 @@ assert.equal(
 )
 assert.equal(
   pyqProvenanceLabel({ bankSource: 'official_pyq', imported: true, pyqYear: 2023 }),
-  'Official PYQ',
+  'PYQ',
 )
-assert.equal(pyqProvenanceLabel({ bankSource: 'pyq', imported: true }), 'Official PYQ')
+assert.equal(pyqProvenanceLabel({ bankSource: 'pyq', imported: true }), 'PYQ')
 
 const advPyq = trialItemToPyqBankItem(
   pyqParsed.questions[1],

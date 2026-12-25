@@ -34,6 +34,29 @@ import {
   officialPyqPrintedKeyMissingGoTo,
   persistOfficialPyqQualityRun,
 } from './officialPyqLocalQuality.js'
+import {
+  applyAutoSchemeCropToCard,
+  cardNeedsReactionSchemeCrop,
+} from './officialPyqAutoSchemeCrop.js'
+import { repairSolutionDrawingAsText, SOLUTION_DRAWING_CROP_SOURCE } from './officialPyqSolutionDrawingCrop.js'
+import { solutionDrawingAsText } from './solutionDrawingAsText.js'
+import { enrichMatchListsFromOcr, matchListPaperAlignmentBroken } from './restoreMatchListsOcr.js'
+import {
+  applyCheapOfficialPyqCardRepairs,
+  fillPlaceholderSlotsFromOcrSplit,
+} from './officialPyqCheapLocalRepair.js'
+import {
+  listOfficialPyqSavedPdfHealGaps,
+  maybeAutoHealOfficialPyqGapsFromSavedPdf,
+} from './officialPyqHealFromSavedPdf.js'
+import { officialPyqScanStructureReason } from './officialPyqScanStructures.js'
+import {
+  maybeRebuildPendingFromSolutionsOcr,
+  ocrLooksLikeInstituteSolutionsBooklet,
+  rebuildOfficialPyqFromInstituteSolutionsOcr,
+  shouldPreferInstituteRebuildOverPaperSplit,
+} from './officialPyqInstituteSolutions.js'
+import { officialPyqQuestionsHaveCrossSubjectReprints } from './pyqGeminiExtract.js'
 
 export const OFFICIAL_PYQ_AUTO_FIX_SOURCE = 'auto_compare'
 /** Runs that may retry a card after a timeout or network failure. */
@@ -42,12 +65,16 @@ export const OFFICIAL_PYQ_AUTO_FIX_ERROR_RETRIES = 2
 export const OFFICIAL_PYQ_AUTO_FIX_MAX = 30
 /** Tries at the answer printed on the page for a card still missing it; the scan often drops an "ANSWER : C" line (2012 P2 Q9). */
 export const OFFICIAL_PYQ_AUTO_FIX_KEY_TRIES = 2
+/** Compare retries for cards that still draw from SMILES / scan structure codes. */
+export const OFFICIAL_PYQ_AUTO_FIX_STRUCTURE_TRIES = 2
 
 const MCQ_TYPES = /single_correct|multiple_correct|matrix_match/
 
 /** @param {any} card */
 export function officialPyqAutoFixSignature(card) {
-  const raw = JSON.stringify([card?.text ?? '', card?.passageText ?? '', card?.options ?? []])
+  // No solution: same signature as before solutions counted, so earlier "tried" marks still hold.
+  const solution = String(card?.solution ?? '')
+  const raw = JSON.stringify([card?.text ?? '', card?.passageText ?? '', card?.options ?? [], ...(solution ? [solution] : [])])
   let h = 0
   for (let i = 0; i < raw.length; i += 1) h = (Math.imul(h, 31) + raw.charCodeAt(i)) | 0
   return `${raw.length}:${(h >>> 0).toString(36)}`
@@ -62,10 +89,13 @@ const drawnProblems = officialPyqDrawnProblems
  */
 export function officialPyqAlertGoTo(paper) {
   const questions = Array.isArray(paper?.questions) ? paper.questions : []
+  const ocr = String(paper?.preparedText ?? '')
   const out = new Set(officialPyqFlaggedGoTo(paper))
   questions.forEach((q, i) => {
     if (!q || isOfficialPyqPlaceholder(q) || q.adminApproved === true) return
     if (drawnProblems(q).length) out.add(i + 1)
+    // List-I row crops after the table / KaTeX where OCR has paper figures.
+    if (matchListPaperAlignmentBroken(q, ocr)) out.add(i + 1)
   })
   return [...out].sort((a, b) => a - b)
 }
@@ -87,18 +117,92 @@ function cardReasons(card, ocr) {
  * @param {{ text: string, passageText: string, options: string[] }} draft
  * @param {{ ocr?: string, printedNumber?: number }} [ctx]
  */
+/**
+ * Strong stem cues that mean the body belongs to another subject. Used so Compare
+ * Auto-fix cannot park a Physics stem in a Chemistry slot (2021 P1 mix-ups).
+ * @param {string} text
+ * @returns {'' | 'physics' | 'chemistry' | 'mathematics'}
+ */
+function strongContentSubject(text) {
+  const t = String(text ?? '')
+  if (
+    /\\ce\{|<smiles>|hybridisation|hybridization|reagent|phenol|alkene|alkyne|Carius|PhSNa|enantiomer|diastereomer/i.test(
+      t,
+    )
+  ) {
+    return 'chemistry'
+  }
+  if (
+    /electric field|magnetic field|capacitor|radioactive|focal length|\blens\b|relative velocit|thin rod|free to rotate|hollow spherical|black bod(?:y|ies)|evacuated hollow|angular momentum|moment of inertia|Vernier|equipotential/i.test(
+      t,
+    )
+  ) {
+    return 'physics'
+  }
+  if (/\\mathbb\{R\}|differentiable|determinant|polynomial|inverse trigonometric|orthocentre|orthocenter/i.test(t)) {
+    return 'mathematics'
+  }
+  return ''
+}
+
+/**
+ * Words of the question a correction would delete. Swapping a structure code for a page crop
+ * must not take the sentence around it ("Structure of phenylalanine and aspartic acid are given
+ * below.", 2024 P1 Chem Q3). Empty when only a few words go.
+ * @param {any} card @param {any} next
+ */
+function droppedPrintedWords(card, next) {
+  const words = (s) =>
+    new Set(
+      String(s ?? '')
+        .replace(/<smiles>[\s\S]*?<\/smiles>/gi, ' ')
+        .replace(/\\includegraphics(?:\[[^\]]*\])?\{[^}]*\}|!\[[^\]]*\]\([^)]*\)|https?:\/\/\S+|\/api\/\S+/g, ' ')
+        .replace(/\$[^$]*\$/g, ' ')
+        .replace(/\\[A-Za-z]+/g, ' ')
+        .toLowerCase()
+        .match(/[a-z]{4,}/g) || [],
+    )
+  const before = words(`${card?.text ?? ''}\n${card?.passageText ?? ''}`)
+  if (before.size < 6) return []
+  const after = words(
+    [next?.text, next?.passageText, ...(Array.isArray(next?.options) ? next.options : [])].join('\n'),
+  )
+  const lost = [...before].filter((w) => !after.has(w))
+  return lost.length >= 3 && lost.length / before.size >= 0.15 ? lost : []
+}
+
 export function officialPyqAutoFixRejectReason(card, draft, ctx = {}) {
   const figure = officialPyqDraftFigureProblem(draft)
   if (figure) return figure
   const next = applyOfficialPyqCardDraft(card, draft)
   if (!String(next.text ?? '').trim()) return 'the corrected question text is empty'
+  const lost = droppedPrintedWords(card, next)
+  if (lost.length) return `the correction drops words printed in the question (${lost.slice(0, 4).join(', ')})`
   // Never save a "fix" that still draws structures from scan codes (Q81 / 2012 P2).
   const draftBlob = [draft?.text, draft?.passageText, ...(Array.isArray(draft?.options) ? draft.options : [])].join('\n')
   if (/<smiles\b/i.test(draftBlob)) {
     return 'the correction still uses a structure code (SMILES) instead of a page drawing'
   }
+  const slotSubject = String(card?.subject ?? next?.subject ?? '')
+    .trim()
+    .toLowerCase()
+  const draftSubject = strongContentSubject(String(draft?.text ?? next?.text ?? ''))
+  if (slotSubject && draftSubject && draftSubject !== slotSubject) {
+    const label = { physics: 'Physics', chemistry: 'Chemistry', mathematics: 'Mathematics' }
+    return `the correction looks like ${label[draftSubject] || draftSubject}, not ${label[slotSubject] || slotSubject}`
+  }
   const shown = drawnProblems(next)
   if (shown.length) return shown[0]
+  const beforeBlob = [card?.text, card?.passageText, ...(Array.isArray(card?.options) ? card.options : [])].join('\n')
+  const afterBlob = [next?.text, next?.passageText, ...(Array.isArray(next?.options) ? next.options : [])].join('\n')
+  const ocrBlob = String(ctx.ocr ?? '')
+  if (
+    (/\\overrightarrow\b/.test(beforeBlob) || /\\overrightarrow\b/.test(ocrBlob)) &&
+    /\\overline\{\\mathrm\{O[A-Za-z]/.test(afterBlob) &&
+    !/\\overrightarrow\b/.test(afterBlob)
+  ) {
+    return 'the correction turns printed vector arrows into bars'
+  }
   const n = Number(ctx.printedNumber)
   const printed = String(next.text).match(/^\s*Q\s*\.?\s*(\d{1,3})\b/)
   if (printed && Number.isFinite(n) && Number(printed[1]) !== n) return `the correction is for Q${printed[1]}, not Q${n}`
@@ -120,9 +224,13 @@ export function officialPyqAutoFixRejectReason(card, draft, ctx = {}) {
   return ''
 }
 
-/** Edited by a person, not by an earlier auto-fix. @param {any} card */
+/** Edited by a person, not by an earlier Auto-fix / cheap local repair. @param {any} card */
 export function officialPyqCardHumanEdited(card) {
-  return card?.adminEdited === true && card?.editSource !== OFFICIAL_PYQ_AUTO_FIX_SOURCE
+  if (card?.adminEdited !== true) return false
+  const src = String(card?.editSource ?? '')
+  // auto_compare, auto_scheme_crop, auto_match_list_align, auto_fill_options, …
+  if (src === OFFICIAL_PYQ_AUTO_FIX_SOURCE || src.startsWith('auto_')) return false
+  return true
 }
 
 /**
@@ -138,6 +246,10 @@ export function officialPyqAutoFixTodo(paper) {
     if (!card || isOfficialPyqPlaceholder(card)) return false
     if (keyOnly.has(goTo) && storedKeyPatch(card)) return true
     if (storedNewerCorrection(card)) return true
+    const structureRetry =
+      Boolean(officialPyqScanStructureReason(card)) &&
+      (Number(card?.autoFix?.structureTries) || 0) < OFFICIAL_PYQ_AUTO_FIX_STRUCTURE_TRIES
+    if (structureRetry) return !officialPyqCardHumanEdited(card) || keyOnly.has(goTo)
     if (alreadyTried(card, keyOnly.has(goTo))) return false
     return !officialPyqCardHumanEdited(card) || keyOnly.has(goTo)
   })
@@ -193,9 +305,13 @@ function markAttempt(paperId, index, signatures, info) {
   const paper = getOfficialPyqPendingPaper(paperId)
   const questions = Array.isArray(paper?.questions) ? paper.questions.slice() : null
   if (!questions?.[index]) return
-  const prior = Array.isArray(questions[index].autoFix?.tried) ? questions[index].autoFix.tried : []
+  const priorFix = questions[index].autoFix && typeof questions[index].autoFix === 'object' ? questions[index].autoFix : {}
+  const prior = Array.isArray(priorFix.tried) ? priorFix.tried : []
   const tried = [...new Set([...signatures, ...prior])].slice(0, 8)
-  questions[index] = { ...questions[index], autoFix: { ...info, tried, at: Date.now() } }
+  questions[index] = {
+    ...questions[index],
+    autoFix: { ...priorFix, ...info, tried, at: Date.now() },
+  }
   updateOfficialPyqPendingPaper(paperId, { questions })
 }
 /**
@@ -205,14 +321,24 @@ function markAttempt(paperId, index, signatures, info) {
  *   onProgress?: (done: number, total: number, label: string) => void,
  *   max?: number,
  *   compare?: typeof compareOfficialPyqCardRemote,
- * }} [opts]
+ *   storedOnly?: boolean,
+ * }} [opts] `storedOnly`: apply only corrections a Compare run already saved; no Gemini, no Mathpix.
  */
 export async function autoFixFlaggedOfficialPyqCards(paperId, opts = {}) {
-  const { signal, onProgress, max = OFFICIAL_PYQ_AUTO_FIX_MAX, compare = compareOfficialPyqCardRemote } = opts
+  const { signal, onProgress, max = OFFICIAL_PYQ_AUTO_FIX_MAX, compare = compareOfficialPyqCardRemote, storedOnly = false } = opts
   let paper = getOfficialPyqPendingPaper(paperId)
   if (!paper) return { ok: false, error: 'Paper not found.' }
   if (String(paper.status) !== 'pending_review') {
     return { ok: false, error: 'Auto-fix runs only on a pending paper. Published questions stay locked.' }
+  }
+  try {
+    const { expandCutOriginalOptionCrops } = await import('./officialPyqCutOptionCrops.js')
+    if (await expandCutOriginalOptionCrops(paperId)) {
+      persistOfficialPyqQualityRun(getOfficialPyqPendingPaper(paperId) || paper)
+      paper = getOfficialPyqPendingPaper(paperId) || paper
+    }
+  } catch {
+    /* cut-crop expand is local and best-effort */
   }
   /** @type {{ from: number, to: number, expected: number } | null} */
   let rebuilt = null
@@ -229,10 +355,114 @@ export async function autoFixFlaggedOfficialPyqCards(paperId, opts = {}) {
     paper = getOfficialPyqPendingPaper(paperId) || paper
     rebuilt = { from, to: paper.questions?.length ?? 0, expected }
   }
-  const ocr = getOfficialPyqPendingOcrText(paperId) || String(paper.preparedText ?? '')
+  let ocr = getOfficialPyqPendingOcrText(paperId) || String(paper.preparedText ?? '')
+  // Paper-wide mix (Physics in Maths, cross-subject reprints): rebuild from institute
+  // solutions OCR in subject order before wasting Gemini on the wrong cards.
+  /** @type {{ built?: number } | null} */
+  let paperWideRebuild = null
+  try {
+    const qs = Array.isArray(paper.questions) ? paper.questions : []
+    const mixed =
+      officialPyqQuestionsHaveCrossSubjectReprints(qs) ||
+      shouldPreferInstituteRebuildOverPaperSplit(paper, ocr)
+    if (
+      mixed &&
+      ocrLooksLikeInstituteSolutionsBooklet(ocr) &&
+      String(paper.status) === 'pending_review'
+    ) {
+      onProgress?.(0, 1, 'Auto-fix · Rebuilding the whole paper from the solutions scan (subject order)')
+      const force =
+        paper.instituteSolutions?.rebuiltFromOcr && !paper.instituteSolutions?.subjectOrdered
+          ? rebuildOfficialPyqFromInstituteSolutionsOcr(paperId, {
+              institute: paper.instituteSolutions?.institute || paper.sourceLabel,
+              ocrText: ocr,
+            })
+          : maybeRebuildPendingFromSolutionsOcr(paperId, {
+              institute: paper.instituteSolutions?.institute || paper.sourceLabel,
+              minCount: 9999,
+            })
+      if (force?.ok && (force.rebuilt || force.built > 0) && force.paper) {
+        paper = getOfficialPyqPendingPaper(paperId) || force.paper
+        ocr = getOfficialPyqPendingOcrText(paperId) || String(paper.preparedText ?? '') || ocr
+        paperWideRebuild = { built: force.built || paper.questions?.length }
+        try {
+          persistOfficialPyqQualityRun(paper)
+          paper = getOfficialPyqPendingPaper(paperId) || paper
+        } catch {
+          /* rebuild kept */
+        }
+      }
+    }
+  } catch {
+    /* paper-wide rebuild is best-effort */
+  }
+  /** @type {{ stemsFilled: number, fromSavedPdf?: boolean } | null} */
+  let gapsFilled = null
+  // Cheap: fill empty placeholder slots from OCR before spending Gemini (even when
+  // an institute booklet rebuild already ran and blocked a full re-split).
+  try {
+    const gap = fillPlaceholderSlotsFromOcrSplit(paper.questions, ocr, paper.adminFacts)
+    if (gap.stemsFilled > 0) {
+      const savedGap = updateOfficialPyqPendingPaper(paperId, { questions: gap.questions })
+      if (savedGap) {
+        paper = savedGap
+        gapsFilled = { stemsFilled: gap.stemsFilled }
+        try {
+          persistOfficialPyqQualityRun(paper)
+          paper = getOfficialPyqPendingPaper(paperId) || paper
+        } catch {
+          /* gap fill still kept */
+        }
+      }
+    }
+  } catch {
+    /* gap fill is best-effort */
+  }
+  // Empty seats solutions OCR never had: Mathpix the attached original PDF and fill
+  // only real gaps (never invent). Auto-fix used to skip this and leave 53/57 forever.
+  try {
+    const emptyStems = storedOnly
+      ? []
+      : listOfficialPyqSavedPdfHealGaps(paper.questions).filter((g) => g.kind === 'empty_stem')
+    if (emptyStems.length && String(paper.status) === 'pending_review') {
+      onProgress?.(0, 1, 'Auto-fix · Filling empty questions from the original PDF…')
+      const pdfHeal = await maybeAutoHealOfficialPyqGapsFromSavedPdf(paperId, {
+        force: true,
+        signal,
+        reason: 'auto_fix',
+        onProgress: (pct, label) =>
+          onProgress?.(0, 1, label || `Auto-fix · Original PDF gaps (${Math.round(Number(pct) || 0)}%)`),
+      })
+      if (pdfHeal?.ok && !pdfHeal.skipped) {
+        paper = getOfficialPyqPendingPaper(paperId) || paper
+        ocr = getOfficialPyqPendingOcrText(paperId) || String(paper.preparedText ?? '') || ocr
+        const stems = Math.max(0, Math.floor(Number(pdfHeal.stemsFilled) || 0))
+        const figs = Math.max(0, Math.floor(Number(pdfHeal.figuresFilled) || 0))
+        if (stems || figs) {
+          gapsFilled = {
+            stemsFilled: (gapsFilled?.stemsFilled || 0) + stems,
+            fromSavedPdf: true,
+          }
+        }
+        try {
+          persistOfficialPyqQualityRun(paper)
+          paper = getOfficialPyqPendingPaper(paperId) || paper
+        } catch {
+          /* PDF gap fill kept */
+        }
+      }
+    }
+  } catch (err) {
+    if (err instanceof DOMException && err.name === 'AbortError') {
+      return { ok: false, aborted: true, error: 'Stopped.', rebuilt, gapsFilled, paperWideRebuild }
+    }
+    /* saved-PDF gap heal is best-effort; Compare may still help filled cards */
+  }
   const out = {
     ok: true,
     rebuilt,
+    gapsFilled,
+    paperWideRebuild,
     fixed: /** @type {number[]} */ ([]),
     stillFlagged: /** @type {number[]} */ ([]),
     needsAdmin: /** @type {{ goTo: number, reason: string }[]} */ ([]),
@@ -245,18 +475,27 @@ export async function autoFixFlaggedOfficialPyqCards(paperId, opts = {}) {
   for (const goTo of officialPyqAlertGoTo(paper)) {
     const card = paper.questions[goTo - 1]
     if (!card || isOfficialPyqPlaceholder(card)) continue
-    if (officialPyqCardHumanEdited(card) && !keyOnly.has(goTo)) out.skippedAdminEdited.push(goTo)
-    else if (
+    // SMILES / scan structure codes: retry Compare a few times until a page crop replaces them.
+    // Skipping "already tried" left figure flags forever after one miss.
+    const structureRetry =
+      Boolean(officialPyqScanStructureReason(card)) &&
+      (Number(card?.autoFix?.structureTries) || 0) < OFFICIAL_PYQ_AUTO_FIX_STRUCTURE_TRIES
+    if (storedOnly && !storedNewerCorrection(card) && !(keyOnly.has(goTo) && storedKeyPatch(card))) {
+      out.notTried.push(goTo)
+    } else if (officialPyqCardHumanEdited(card) && !keyOnly.has(goTo) && !structureRetry) {
+      out.skippedAdminEdited.push(goTo)
+    } else if (
       alreadyTried(card, keyOnly.has(goTo)) &&
       !(keyOnly.has(goTo) && storedKeyPatch(card)) &&
-      !storedNewerCorrection(card)
+      !storedNewerCorrection(card) &&
+      !structureRetry
     ) {
       out.skippedTried.push(goTo)
     }
     else todo.push(goTo)
   }
   const run = todo.slice(0, Math.max(0, max))
-  out.notTried = todo.slice(run.length)
+  out.notTried = [...out.notTried, ...todo.slice(run.length)]
   for (let i = 0; i < run.length; i += 1) {
     if (signal?.aborted) return { ...out, ok: false, aborted: true, error: 'Stopped.' }
     const goTo = run[i]
@@ -265,37 +504,166 @@ export async function autoFixFlaggedOfficialPyqCards(paperId, opts = {}) {
     const card = getOfficialPyqPendingPaper(paperId)?.questions?.[index]
     if (!card) continue
     const signature = officialPyqAutoFixSignature(card)
-    const keyOnStore = keyOnly.has(goTo) && storedKeyPatch(card)
-    const stored = keyOnStore ? null : storedNewerCorrection(card)
+    // Cheap local: empty MCQ options from OCR + truncated solution TeX — before Gemini.
+    let workingCard = card
+    if (!officialPyqCardHumanEdited(workingCard)) {
+      const cheap = applyCheapOfficialPyqCardRepairs(workingCard, ocr)
+      if (cheap.sources.length) {
+        const draft = {
+          ...officialPyqDraftFromCard(workingCard),
+          text: String(cheap.card.text ?? ''),
+          passageText: String(cheap.card.passageText ?? ''),
+          options: Array.isArray(cheap.card.options)
+            ? cheap.card.options.map((o) => String(o ?? ''))
+            : Array.isArray(workingCard?.options)
+              ? workingCard.options.map((o) => String(o ?? ''))
+              : [],
+          solution: String(cheap.card.solution ?? ''),
+          source: cheap.sources[0],
+        }
+        const saved = saveOfficialPyqCardEdit(paperId, index, draft)
+        if (saved.ok) {
+          const freshCheap = getOfficialPyqPendingPaper(paperId)?.questions?.[index]
+          workingCard = freshCheap || cheap.card
+          markAttempt(paperId, index, [officialPyqAutoFixSignature(workingCard), signature], {
+            outcome: 'fixed',
+            source: cheap.sources.join('+'),
+          })
+          const rechecked = recheckOfficialPyqCardQuality(paperId, index)
+          const still = (rechecked?.localQuality?.failedGoTo || []).map(Number).includes(goTo)
+          if (!still) {
+            out.fixed.push(goTo)
+            continue
+          }
+          // Cheap repair helped but another alert remains — fall through.
+        }
+      }
+    }
+    // Cheap List-I paper alignment: put orphan row crops back / rebuild from OCR before Gemini.
+    if (!officialPyqCardHumanEdited(workingCard) && matchListPaperAlignmentBroken(workingCard, ocr)) {
+      const aligned = enrichMatchListsFromOcr(workingCard, ocr)
+      if (aligned && String(aligned.text ?? '') !== String(workingCard.text ?? '')) {
+        const draft = {
+          ...officialPyqDraftFromCard(workingCard),
+          text: aligned.text,
+          options: Array.isArray(aligned.options)
+            ? aligned.options.map((o) => String(o ?? ''))
+            : Array.isArray(workingCard?.options)
+              ? workingCard.options.map((o) => String(o ?? ''))
+              : [],
+          source: 'auto_match_list_align',
+        }
+        const saved = saveOfficialPyqCardEdit(paperId, index, draft)
+        if (saved.ok) {
+          const freshAlign = getOfficialPyqPendingPaper(paperId)?.questions?.[index]
+          workingCard = freshAlign || workingCard
+          markAttempt(paperId, index, [officialPyqAutoFixSignature(freshAlign), signature], {
+            outcome: 'fixed',
+            source: 'auto_match_list_align',
+          })
+          const rechecked = recheckOfficialPyqCardQuality(paperId, index)
+          const still = (rechecked?.localQuality?.failedGoTo || []).map(Number).includes(goTo)
+          if (!still && !matchListPaperAlignmentBroken(freshAlign, ocr)) {
+            out.fixed.push(goTo)
+            continue
+          }
+          // Alignment improved but another alert remains — fall through.
+        }
+      }
+    }
+    // P0 scheme crop: place printed PDF pixels before spending Gemini, when the alert is
+    // a missing / exploded / orphan-(iii) reaction scheme. Never rewrites option crops.
+    if (
+      !officialPyqCardHumanEdited(workingCard) &&
+      cardNeedsReactionSchemeCrop(workingCard, cardReasons(workingCard, ocr))
+    ) {
+      try {
+        const scheme = await applyAutoSchemeCropToCard(paperId, index, workingCard, { signal })
+        if (scheme.ok && scheme.saved) {
+          const freshScheme = getOfficialPyqPendingPaper(paperId)?.questions?.[index]
+          workingCard = freshScheme || workingCard
+          markAttempt(paperId, index, [officialPyqAutoFixSignature(freshScheme), signature], {
+            outcome: 'fixed',
+            source: 'auto_scheme_crop',
+          })
+          const rechecked = recheckOfficialPyqCardQuality(paperId, index)
+          const still = (rechecked?.localQuality?.failedGoTo || []).map(Number).includes(goTo)
+          if (!still) {
+            out.fixed.push(goTo)
+            continue
+          }
+          // Scheme placed but another alert remains — fall through to Compare.
+        }
+      } catch (err) {
+        if (err instanceof DOMException && err.name === 'AbortError') {
+          return { ...out, ok: false, aborted: true, error: 'Stopped.' }
+        }
+        /* scheme crop is best-effort; Compare may still help */
+      }
+    }
+    // Gemini Compare reads words, so a solution drawing read as maths is cropped from the page pixels.
+    if (!officialPyqCardHumanEdited(workingCard) && solutionDrawingAsText(workingCard?.solution)?.siblingUrl) {
+      try {
+        const drawn = await repairSolutionDrawingAsText(paperId, index)
+        if (drawn.ok) {
+          const freshDrawn = getOfficialPyqPendingPaper(paperId)?.questions?.[index]
+          workingCard = freshDrawn || workingCard
+          markAttempt(paperId, index, [officialPyqAutoFixSignature(freshDrawn), signature], {
+            outcome: 'fixed',
+            source: SOLUTION_DRAWING_CROP_SOURCE,
+          })
+          const rechecked = recheckOfficialPyqCardQuality(paperId, index)
+          const still = (rechecked?.localQuality?.failedGoTo || []).map(Number).includes(goTo)
+          if (!still) {
+            out.fixed.push(goTo)
+            continue
+          }
+        }
+      } catch {
+        /* solution drawing crop is best-effort; Compare may still help */
+      }
+    }
+    const liveCard = getOfficialPyqPendingPaper(paperId)?.questions?.[index] || workingCard
+    const keyOnStore = keyOnly.has(goTo) && storedKeyPatch(liveCard)
+    const stored = keyOnStore ? null : storedNewerCorrection(liveCard)
     let result
     let compared
     if (keyOnStore || stored) {
       compared = stored || officialPyqCurrentCompare(card)
       result = { verdict: String(compared?.verdict ?? 'differs'), differences: compared?.differences, pages: compared?.pages }
+    } else if (storedOnly) {
+      out.notTried.push(goTo)
+      continue
     } else {
       try {
-        result = await compare(paperId, index, card, { signal })
+        result = await compare(paperId, index, liveCard, { signal })
       } catch (err) {
         if (err instanceof DOMException && err.name === 'AbortError') return { ...out, ok: false, aborted: true, error: 'Stopped.' }
         if (err?.code) return { ...out, ok: false, error: err.message || 'Compare stopped.' }
         result = { verdict: 'error', error: err instanceof Error ? err.message : 'Compare failed.' }
       }
-      compared = saveOfficialPyqCompareResult(paperId, index, result, card)?.questions?.[index]?.originalCompare
+      compared = saveOfficialPyqCompareResult(paperId, index, result, liveCard)?.questions?.[index]?.originalCompare
     }
     const verdict = String(result?.verdict ?? 'error')
-    const keyInfo = keyOnly.has(goTo)
-      ? {
-          keyRead: String(compared?.printedAnswer ?? '').trim() !== '',
-          keyTries: (Number(card.autoFix?.keyTries) || 0) + 1,
-        }
-      : {}
+    const hadStructure = Boolean(officialPyqScanStructureReason(liveCard))
+    const keyInfo = {
+      ...(keyOnly.has(goTo)
+        ? {
+            keyRead: String(compared?.printedAnswer ?? '').trim() !== '',
+            keyTries: (Number(liveCard.autoFix?.keyTries) || 0) + 1,
+          }
+        : {}),
+      ...(hadStructure
+        ? { structureTries: (Number(liveCard.autoFix?.structureTries) || 0) + 1 }
+        : {}),
+    }
     const note = (reason) => {
       out.needsAdmin.push({ goTo, reason })
       markAttempt(paperId, index, [signature], { outcome: 'needs_admin', reason, ...keyInfo })
     }
     if (verdict === 'error') {
       // A timeout or network failure does not use up the card's one try, up to OFFICIAL_PYQ_AUTO_FIX_ERROR_RETRIES runs.
-      const errors = (Number(card.autoFix?.errors) || 0) + 1
+      const errors = (Number(liveCard.autoFix?.errors) || 0) + 1
       if (errors < OFFICIAL_PYQ_AUTO_FIX_ERROR_RETRIES) {
         out.needsAdmin.push({ goTo, reason: `Compare failed: ${result?.error || 'no answer'} It will be tried again next run.` })
         markAttempt(paperId, index, [], { outcome: 'error', errors, reason: String(result?.error || '') })
@@ -304,8 +672,8 @@ export async function autoFixFlaggedOfficialPyqCards(paperId, opts = {}) {
       }
       continue
     }
-    const answer = compared ? officialPyqPrintedAnswerPatch(card, compared) : null
-    const human = officialPyqCardHumanEdited(card)
+    const answer = compared ? officialPyqPrintedAnswerPatch(liveCard, compared) : null
+    const human = officialPyqCardHumanEdited(liveCard)
     if (!compared || (!answer && (human || verdict === 'matches' || !officialPyqCompareHasSuggestion(compared)))) {
       const lost =
         result?.notFound === true ||
@@ -325,11 +693,11 @@ export async function autoFixFlaggedOfficialPyqCards(paperId, opts = {}) {
     }
     let draft
     if (human || keyOnStore) {
-      draft = { ...officialPyqDraftFromCard(card), answerKey: formatOfficialPyqAnswerKey(answer), answerFromPage: true }
+      draft = { ...officialPyqDraftFromCard(liveCard), answerKey: formatOfficialPyqAnswerKey(answer), answerFromPage: true }
     } else {
-      const shown = officialPyqCardForAdmin(paperId, card)
+      const shown = officialPyqCardForAdmin(paperId, liveCard)
       draft = officialPyqDraftFromSuggestion(shown, compared)
-      const reject = officialPyqAutoFixRejectReason(shown, draft, { ocr, printedNumber: officialPyqPrintedNumber(card, index) })
+      const reject = officialPyqAutoFixRejectReason(shown, draft, { ocr, printedNumber: officialPyqPrintedNumber(liveCard, index) })
       if (reject) {
         note(`Correction not used: ${reject}`)
         continue
@@ -346,6 +714,8 @@ export async function autoFixFlaggedOfficialPyqCards(paperId, opts = {}) {
     if (passed) out.fixed.push(goTo)
     else out.stillFlagged.push(goTo)
   }
+  const attachedAt = Number(getOfficialPyqPendingPaper(paperId)?.originalAttachedAt) || 0
+  if (!storedOnly && attachedAt) updateOfficialPyqPendingPaper(paperId, { autoFixOriginalAt: attachedAt })
   onProgress?.(run.length, run.length, 'Done')
   return out
 }

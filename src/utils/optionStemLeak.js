@@ -1,6 +1,6 @@
 /** Shared: remove question stem / next-question text accidentally stored in an MCQ option. */
 
-import { keepStructuredQuestionLines } from './repairMatrixStem.js'
+import { keepStructuredQuestionLines, restoreVerticalStatisticListLines } from './repairMatrixStem.js'
 
 /** Real English/math that often follows "is :" in a valid stem (keep). */
 const REAL_STEM_TAIL_START =
@@ -169,8 +169,9 @@ export function stripTrailingOptionMarkerFromStem(stem, options = []) {
     s = s.replace(/\s*\(\s*A\s*\)\s*$/i, '').trim()
   }
 
-  // A reaction scheme's numbered steps are lines. Squeezing them into one
-  // sentence hides which reagent belongs to which arrow.
+  // Reaction steps / vertical count lists are lines. Squeezing them into one
+  // sentence hides which reagent belongs to which arrow, or which count is which.
+  s = restoreVerticalStatisticListLines(s)
   if (keepStructuredQuestionLines(s)) {
     return s.replace(/[^\S\n]+/g, ' ').replace(/\n{3,}/g, '\n\n').trim()
   }

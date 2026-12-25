@@ -155,8 +155,10 @@ export function sanitizeMathDelimiters(text) {
   out = out.replace(/=\s*0/g, '= 0')
   out = out.replace(/([a-z])\^2\s*-(\d)/g, '$1^2 - $2')
 
-  // Stray 86$$ after a lone integer — never eat $$ after ]^{3+} chemistry display.
-  out = out.replace(/(?<=\s)(\d+)\$\$(?=\s|$)/g, '$1')
+  // Stray 86$$ after a lone integer — never eat a closing $$ of an open display block.
+  out = out.replace(/(?<=\s)(\d+)\$\$(?=\s|$)/g, (match, digits, offset, whole) =>
+    isInsideMathSpan(whole, offset) ? match : digits,
+  )
   out = out.replace(/\$P\(x\)\s*=\s*\$+/g, 'P(x) = $')
   out = out.replace(/\\hat\{i\}/g, (m, _offset, str) => {
     if (/P\s*\(\s*x\s*\)/i.test(str)) return 'i'

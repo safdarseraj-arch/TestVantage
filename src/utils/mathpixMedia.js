@@ -11,9 +11,147 @@ export function isOriginalCropUrl(url) {
   return String(url ?? '').startsWith(ORIGINAL_CROP_URL_PREFIX)
 }
 
+/**
+ * Full-width MCQ option page crops often include the printed (A)–(D) letter.
+ * The UI already shows A./B./C./D., so nudge x0 past the letter column.
+ * Only touches wide original crops that start near the left margin.
+ * @param {unknown} url
+ * @param {{ letterInset?: number }} [opts]
+ */
+export function trimOptionLetterFromOriginalCropUrl(url, opts = {}) {
+  const raw = String(url ?? '').trim()
+  if (!raw.includes(ORIGINAL_CROP_URL_PREFIX)) return raw
+  const qAt = raw.indexOf('?')
+  if (qAt < 0) return raw
+  const path = raw.slice(0, qAt)
+  if (!isOriginalCropUrl(path)) return raw
+  const params = new URLSearchParams(raw.slice(qAt + 1))
+  const x0 = Number(params.get('x0'))
+  const x1 = Number(params.get('x1'))
+  if (![x0, x1].every(Number.isFinite) || x1 <= x0) return raw
+  const width = x1 - x0
+  // Full-ish option row with letter still in frame (Fischer A–D rows often start ~0.12–0.18).
+  if (width < 0.55 || x0 > 0.2) return raw
+  const inset = Number(opts.letterInset)
+  const bump = Number.isFinite(inset) && inset > 0 ? inset : x0 <= 0.085 ? 0.055 : 0.05
+  const nextX0 = Math.min(x0 + bump, x1 - 0.2)
+  if (!(nextX0 > x0 + 0.02)) return raw
+  params.set('x0', nextX0.toFixed(4))
+  // Bust cached wash so the tighter crop is fetched.
+  const wash = Number(params.get('wash'))
+  params.set('wash', String(Number.isFinite(wash) ? wash + 1 : 9))
+  return `${path}?${params.toString()}`
+}
+
+/**
+ * Rewrite \\includegraphics{…original/crops…?x0=…} option bodies so the
+ * printed (B)/(C)/(D) is not shown again beside the UI letter.
+ * @param {unknown} text
+ */
+export function trimOptionLetterFromOriginalCropMarkup(text) {
+  const s = String(text ?? '')
+  if (!s.includes(ORIGINAL_CROP_URL_PREFIX)) return s
+  return s.replace(
+    /(\\(?:includegraphics(?:\[[^\]]*\])?\{|!\[[^\]]*\]\())(\/api\/official-pyq\/original\/crops\/[^})\s]+)([})])/g,
+    (_m, open, url, close) => `${open}${trimOptionLetterFromOriginalCropUrl(url)}${close}`,
+  )
+}
+
 /** A picture cut from the original page (Compare / Fix it now / admin crop) sits in this text. */
 export function hasOriginalPageCrop(text) {
-  return /\\includegraphics(?:\[[^\]]*\])?\{\/api\/official-pyq\/original\/crops\/[^}]+\}/.test(String(text ?? ''))
+  const s = String(text ?? '')
+  return (
+    /\\includegraphics(?:\[[^\]]*\])?\{\/api\/official-pyq\/original\/crops\/[^}]+\}/.test(s) ||
+    /!\[[^\]]*\]\(\/api\/official-pyq\/original\/crops\/[^)]+\)/.test(s)
+  )
+}
+
+const ORIGINAL_PAGE_CROP_MARK_RE =
+  /\\includegraphics(?:\[[^\]]*\])?\{\/api\/official-pyq\/original\/crops\/[^}]+\}|!\[[^\]]*\]\(\/api\/official-pyq\/original\/crops\/[^)]+\)/g
+const MATHPIX_FIGURE_MARK_RE =
+  /!\[[^\]]*\]\(https?:\/\/cdn\.mathpix\.com[^)]+\)|\\includegraphics(?:\[[^\]]*\])?\{https?:\/\/cdn\.mathpix\.com[^}]+\}/gi
+
+/**
+ * Keep a page crop already on the card when a later booklet rebuild only has the scan picture.
+ * Does not invent a crop that was never saved.
+ * @param {unknown} nextText
+ * @param {unknown} prevText
+ */
+export function keepOriginalPageFigures(nextText, prevText) {
+  const prev = String(prevText ?? '')
+  const prevMarks = prev.match(ORIGINAL_PAGE_CROP_MARK_RE) || []
+  if (!prevMarks.length) return String(nextText ?? '')
+  const out = keepMarks(String(nextText ?? ''), prevMarks)
+  // The saved card already replaced the scan's SMILES with page crops; a rebuild must not bring them back.
+  if (SMILES_BLOCK_RE.test(prev) || !SMILES_BLOCK_RE.test(out)) return out
+  return marksIntoSmilesPlace(out)
+}
+
+const SMILES_BLOCK_RE = /<smiles\b[^>]*>[\s\S]*?<\/smiles>/i
+
+function keepMarks(next, prevMarks) {
+  const nextMarks = next.match(ORIGINAL_PAGE_CROP_MARK_RE) || []
+  if (nextMarks.length >= prevMarks.length && prevMarks.every((mark) => next.includes(mark))) return next
+  const scanMarks = next.match(MATHPIX_FIGURE_MARK_RE) || []
+  if (scanMarks.length && scanMarks.length === prevMarks.length) {
+    let i = 0
+    return next.replace(MATHPIX_FIGURE_MARK_RE, () => prevMarks[i++] || '')
+  }
+  let out = next
+  for (const mark of prevMarks) {
+    if (!out.includes(mark)) out = `${out.trim()}\n${mark}`.trim()
+  }
+  return out
+}
+
+/** Crop lines after the last SMILES go to the SMILES places, then every SMILES block is dropped. */
+function marksIntoSmilesPlace(text) {
+  const isMark = (line) => new RegExp(ORIGINAL_PAGE_CROP_MARK_RE.source).test(line)
+  return cropLinesIntoSmilesPlaces(text, isMark)
+    .replace(/<smiles\b[^>]*>[\s\S]*?<\/smiles>/gi, '')
+    .replace(/[ \t]+\n/g, '\n')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim()
+}
+
+/**
+ * Page-crop lines that sit after every SMILES line move up into the SMILES places in
+ * reading order: crop 1 to the first SMILES group, crop 2 to the second, … and any
+ * further crops after the last group's crop. SMILES lines with only blank lines between
+ * them are one group. A Column-I drawing must stay under "Column-I", not jump to the
+ * stem's first structure (2020 P1 Q24). Text is returned unchanged when a crop already
+ * sits before the last SMILES line.
+ * @param {unknown} text
+ * @param {(line: string) => boolean} isCropLine
+ */
+export function cropLinesIntoSmilesPlaces(text, isCropLine) {
+  const lines = String(text ?? '').split('\n')
+  const smilesAt = lines.map((line, i) => (/<smiles\b/i.test(line) ? i : -1)).filter((i) => i >= 0)
+  if (!smilesAt.length) return String(text ?? '')
+  const last = smilesAt[smilesAt.length - 1]
+  const cropAt = lines.map((line, i) => (isCropLine(line) ? i : -1)).filter((i) => i >= 0)
+  if (!cropAt.length || cropAt.some((i) => i < last)) return String(text ?? '')
+  /** @type {number[]} first SMILES line of each group */
+  const groups = []
+  smilesAt.forEach((at, k) => {
+    const prev = smilesAt[k - 1]
+    const joined = prev != null && lines.slice(prev + 1, at).every((line) => !line.trim())
+    if (!joined) groups.push(at)
+  })
+  const crops = cropAt.map((i) => lines[i])
+  /** @type {Map<number, string[]>} */
+  const into = new Map()
+  crops.forEach((crop, k) => {
+    const at = groups[Math.min(k, groups.length - 1)]
+    into.set(at, [...(into.get(at) || []), crop])
+  })
+  const out = []
+  lines.forEach((line, i) => {
+    if (cropAt.includes(i)) return
+    if (into.has(i)) out.push(...into.get(i))
+    out.push(line)
+  })
+  return out.join('\n')
 }
 
 function mathStateBefore(str, offset) {

@@ -1,4 +1,5 @@
 import { isQuestionMetaUntagged } from './bankListFilters.js'
+import { questionUploadQualityBlocker } from './bankLocalQuality.js'
 import { getPassageSetQuestions } from './passage.js'
 import { bankListActionTargetId } from './passageBankList.js'
 import { validateQuestionReadiness } from './questionReadiness.js'
@@ -49,6 +50,16 @@ export function getQuestionReviewState(q) {
       label: 'Needs content fix',
       tone: 'error',
       blockers: errors.map((i) => i.message),
+      warnings: warnings.map((i) => i.message),
+    }
+  }
+  const qualityBlock = questionUploadQualityBlocker(q)
+  if (qualityBlock) {
+    return {
+      id: 'needs-quality',
+      label: 'Needs quality check',
+      tone: 'error',
+      blockers: [qualityBlock],
       warnings: warnings.map((i) => i.message),
     }
   }

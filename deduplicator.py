@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import env_loader  # noqa: F401 - loads .env before genai.Client()
+from gemini_client import make_gemini_client
 
 import asyncio
 
@@ -10,7 +11,7 @@ import numpy as np
 from google import genai
 from google.genai import types
 
-client = genai.Client()
+client = make_gemini_client()
 
 # text-embedding-004 is gone from the v1beta API. Keep 768 dims to match question_bank.embedding.
 _EMBEDDING_MODEL = "gemini-embedding-001"

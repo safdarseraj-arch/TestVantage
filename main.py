@@ -333,6 +333,12 @@ async def on_startup() -> None:
     await ensure_hybrid_db_ready()
 
 
+import time as _time
+
+# Lets scripts/hybrid-api-background.mjs restart a helper older than the backend code.
+_HELPER_STARTED_AT = _time.time()
+
+
 @app.get("/health")
 @app.get("/api/health")
 async def hybrid_api_health() -> dict[str, Any]:
@@ -358,6 +364,7 @@ async def hybrid_api_health() -> dict[str, Any]:
         "api": True,
         "database": "ready" if db_ok else "unavailable",
         "pool_ai_count": pool_ai_count,
+        "started_at": _HELPER_STARTED_AT,
     }
 
 
@@ -1312,6 +1319,19 @@ class OfficialPyqCropRequest(BaseModel):
     y0: float = Field(..., ge=0, le=1)
     x1: float = Field(..., ge=0, le=1)
     y1: float = Field(..., ge=0, le=1)
+    # Machine boxes are fitted to the drawing's ink; the admin's hand-drawn box is cut as drawn.
+    refine: bool = True
+
+
+class OfficialPyqAutoSchemeCropRequest(BaseModel):
+    """Find and crop a printed reaction scheme (pixels only). Page optional — locate uses card text."""
+
+    page: int | None = Field(None, ge=1)
+    pages: list[int] = Field(default_factory=list)
+    printed_number: int = Field(0, ge=0)
+    card_text: str = ""
+    occurrence: int = Field(0, ge=0)
+    same_number_count: int = Field(1, ge=1)
 
 
 class OfficialPyqCompareQuestionRequest(BaseModel):
@@ -1326,10 +1346,12 @@ class OfficialPyqCompareQuestionRequest(BaseModel):
     occurrence: int = Field(0, ge=0)
     same_number_count: int = Field(1, ge=1)
     options: list[str] = Field(default_factory=list)
+    card_solution: str = ""
     answer_key: str | None = None
     has_figure: bool = False
     drawn_text: str = ""
     drawn_passage: str = ""
+    drawn_solution: str = ""
     drawn_options: list[str] = Field(default_factory=list)
     screen_problems: list[str] = Field(default_factory=list)
 
@@ -1404,10 +1426,57 @@ async def official_pyq_original_crop(paper_id: str, body: OfficialPyqCropRequest
     import official_pyq_compare as opc
 
     try:
-        result = await asyncio.to_thread(opc.crop_original_page, paper_id, body.page, body.model_dump())
+        result = await asyncio.to_thread(
+            opc.crop_original_page, paper_id, body.page, body.model_dump(), refine=body.refine
+        )
     except (opc.OriginalMissingError, ValueError) as exc:
         raise _compare_http_error(exc) from exc
     return {"ok": True, **result}
+
+
+@app.post("/api/official-pyq/original/{paper_id}/auto-scheme-crop", tags=["Official PYQ"])
+async def official_pyq_auto_scheme_crop(
+    paper_id: str, body: OfficialPyqAutoSchemeCropRequest
+) -> dict[str, Any]:
+    """Ink-box the printed reaction scheme on the attached PDF and crop it. Pixels only; no Gemini."""
+    import asyncio
+
+    import official_pyq_compare as opc
+
+    try:
+        result = await asyncio.to_thread(
+            opc.auto_crop_reaction_scheme,
+            paper_id,
+            page=body.page,
+            pages=list(body.pages or []),
+            printed_number=body.printed_number,
+            card_text=body.card_text,
+            occurrence=body.occurrence,
+            same_number_count=body.same_number_count,
+        )
+    except (opc.OriginalMissingError, ValueError) as exc:
+        raise _compare_http_error(exc) from exc
+    return result
+
+
+class OfficialPyqSiblingFigureCropRequest(BaseModel):
+    sibling_url: str = Field(..., min_length=8, max_length=600)
+    side: str = Field(default="auto", pattern="^(auto|left|right)$")
+
+
+@app.post("/api/official-pyq/original/{paper_id}/sibling-figure-crop", tags=["Official PYQ"])
+async def official_pyq_sibling_figure_crop(
+    paper_id: str, body: OfficialPyqSiblingFigureCropRequest
+) -> dict[str, Any]:
+    """Crop the drawing printed beside a picture the card already shows. Pixels only; no Gemini."""
+    import asyncio
+
+    import official_pyq_compare as opc
+
+    try:
+        return await asyncio.to_thread(opc.crop_sibling_figure, paper_id, body.sibling_url, body.side)
+    except (opc.OriginalMissingError, ValueError) as exc:
+        raise _compare_http_error(exc) from exc
 
 
 class OfficialPyqMathpixCropsRequest(BaseModel):
@@ -1592,18 +1661,57 @@ async def official_pyq_original_text(paper_id: str) -> dict[str, Any]:
     return {"ok": True, **result}
 
 
+@app.get("/api/official-pyq/original/{paper_id}/file", tags=["Official PYQ"])
+async def official_pyq_original_file(paper_id: str):
+    """Download the stored original paper PDF (Mathpix re-read without picking the file again)."""
+    from fastapi.responses import Response
+
+    import official_pyq_compare as opc
+
+    try:
+        data, name = opc.original_pdf_bytes(paper_id)
+    except (opc.OriginalMissingError, ValueError) as exc:
+        raise _compare_http_error(exc) from exc
+    return Response(
+        content=data,
+        media_type="application/pdf",
+        headers={"Content-Disposition": f'inline; filename="{name}"'},
+    )
+
+
 @app.post("/api/official-pyq/original/{paper_id}", tags=["Official PYQ"])
 async def official_pyq_original_upload(paper_id: str, file: UploadFile = File(...)) -> dict[str, Any]:
-    """Store the original paper file for later compare. Does not parse or change questions."""
+    """Store the original paper file for later compare. Does not parse or change questions.
+
+    Saves immediately (so Attach is responsive); watermark wash continues in the background.
+    """
+    import asyncio
+    import logging
+
     import official_pyq_compare as opc
 
     data = await file.read()
     if len(data) > 60 * 1024 * 1024:
         raise HTTPException(status_code=413, detail={"code": "too_large", "message": "File is over 60 MB."})
     try:
-        return {"ok": True, **opc.save_original(paper_id, file.filename or "original.pdf", data)}
+        stored = await asyncio.to_thread(
+            opc.save_original,
+            paper_id,
+            file.filename or "original.pdf",
+            data,
+            wash=False,
+        )
     except ValueError as exc:
         raise _compare_http_error(exc) from exc
+
+    async def _wash_later() -> None:
+        try:
+            await asyncio.to_thread(opc.wash_stored_original, paper_id)
+        except Exception:
+            logging.getLogger("main").exception("Background original wash failed for %s", paper_id)
+
+    asyncio.create_task(_wash_later())
+    return {"ok": True, **stored}
 
 
 @app.get("/api/official-pyq/original/{paper_id}/locate", tags=["Official PYQ"])
@@ -1732,3 +1840,12 @@ async def official_pyq_replica_set(body: OfficialPyqReplicaSetRequest) -> dict[s
         ],
     }
 
+@app.post("/api/upload/classify", tags=["Upload Pipeline"])
+async def upload_classify_pdf(file: UploadFile = File(...)) -> dict[str, Any]:
+    """Fast PyMuPDF pre-OCR classification (question / solutions / institute_combined / book / Hindi-only)."""
+    from upload_classify import classify_pdf_bytes
+
+    data = await file.read()
+    if not data:
+        raise HTTPException(status_code=400, detail="Empty file.")
+    return classify_pdf_bytes(data, filename=file.filename or "")

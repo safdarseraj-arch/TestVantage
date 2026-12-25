@@ -551,3 +551,67 @@ if (q1card.passageText || q1card.passageId || officialPyqCardAllowsPassage(q1car
 } else {
   console.log('Q1/Q2 stay clean; Paragraph II only on the 16+17 pair')
 }
+
+const BARE_PARA =
+  '\\section*{Paragraph}\n\n' +
+  'A special metal S conducts electricity without any resistance. A closed wire loop, made of S, does not allow any change in flux through itself, as shown in the figure below.\n' +
+  '![](https://cdn.mathpix.com/loop.jpg)\n' +
+  '\\begin{itemize}\n' +
+  '\\item[13.] When the dipole m is placed at a distance r from the center of the loop, the current induced is proportional to\n' +
+  '(A) m/r^{3}\n(B) m^{2}/r^{2}\n(C) m/r^{2}\n(D) m^{2}/r\n' +
+  '\\item[14.] The work done in bringing the dipole from infinity to a distance r is proportional to\n' +
+  '(A) m/r^{5}\n(B) m^{2}/r^{5}\n(C) m^{2}/r^{6}\n(D) m^{2}/r^{7}\n'
+const bare13 = recoverOfficialPyqPassageFromSource(
+  {
+    text: 'When the dipole m is placed at a distance r from the center of the loop, the current induced is proportional to',
+    options: ['m/r^{3}', 'm^{2}/r^{2}', 'm/r^{2}', 'm^{2}/r'],
+    printedNumber: 13,
+    questionNumber: 13,
+    questionType: 'single_correct',
+    passageText: '',
+  },
+  BARE_PARA,
+)
+const bareShown = peelOfficialPyqCardForDisplay(
+  { ...bare13, passageText: 'A special metal S conducts electricity without any resistance. A closed wire loop, as shown in the figure below.\n![](https://cdn.mathpix.com/loop.jpg)' },
+  BARE_PARA,
+)
+if (!/special metal S/i.test(bare13.passageText || '') || !officialPyqCardAllowsPassage(bare13, BARE_PARA)) {
+  console.error('FAIL: bare Paragraph must attach to the next MCQ children')
+  process.exitCode = 1
+} else if (!/special metal S/i.test(bareShown.passageText || '')) {
+  console.error('FAIL: display peel must keep the bare Paragraph on Q13')
+  process.exitCode = 1
+} else if (!/cdn\.mathpix\.com\/loop\.jpg/.test(bareShown.passageText || '')) {
+  console.error('FAIL: bare Paragraph figure must stay on the child card')
+  process.exitCode = 1
+} else {
+  console.log('bare Paragraph heading keeps Q13 passage and figure')
+}
+
+const BARE_Q_ITEM =
+  '\\section*{Paragraph}\n\n' +
+  'A special metal S conducts electricity without any resistance, as shown in the figure below.\n' +
+  '![](https://cdn.mathpix.com/loop.jpg)\n' +
+  '\\begin{itemize}\n' +
+  '\\item[Q.] 13 When the dipole m is placed at a distance r from the center of the loop\n' +
+  '(A) m/r^{3}\n(B) m^{2}/r^{2}\n(C) m/r^{2}\n(D) m^{2}/r\n' +
+  '\\item[Q.] 14 The work done in bringing the dipole from infinity to a distance r\n' +
+  '(A) m/r^{5}\n(B) m^{2}/r^{5}\n(C) m^{2}/r^{6}\n(D) m^{2}/r^{7}\n'
+const bareQ13 = recoverOfficialPyqPassageFromSource(
+  {
+    text: 'When the dipole m is placed at a distance r from the center of the loop',
+    options: ['m/r^{3}', 'm^{2}/r^{2}', 'm/r^{2}', 'm^{2}/r'],
+    printedNumber: 13,
+    questionNumber: 13,
+    questionType: 'single_correct',
+    passageText: '',
+  },
+  BARE_Q_ITEM,
+)
+if (!/special metal S/i.test(bareQ13.passageText || '') || !officialPyqCardAllowsPassage(bareQ13, BARE_Q_ITEM)) {
+  console.error('FAIL: \\item[Q.] 13 must keep the bare Paragraph on Q13')
+  process.exitCode = 1
+} else {
+  console.log('bare Paragraph \\item[Q.] 13 keeps Q13 passage')
+}

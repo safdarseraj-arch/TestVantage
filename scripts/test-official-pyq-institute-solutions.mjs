@@ -10,6 +10,7 @@
  */
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
+import { visibleLatexSourceHits } from '../src/utils/visibleLatexSource.js'
 
 if (typeof globalThis.localStorage === 'undefined') {
   const store = new Map()
@@ -38,6 +39,7 @@ if (typeof globalThis.window === 'undefined') globalThis.window = globalThis
 const {
   instituteCardNotes,
   cleanInstituteSolutionBody,
+  peelGluedNextPassageFromSolution,
   healInstituteSolutionMath,
   instituteSolutionDirtyReason,
   instituteSolutionIsUsable,
@@ -59,8 +61,12 @@ const {
   instituteResultNote,
   instituteSolutionHasFigure,
   keepInstitutePicturesLocal,
+  maybeRebuildPendingFromSolutionsOcr,
   rebuildOfficialPyqFromInstituteSolutionsOcr,
+  shouldPreferInstituteRebuildOverPaperSplit,
 } = await import('../src/utils/officialPyqInstituteSolutions.js')
+const { officialPyqQuestionsHaveCrossSubjectReprints } = await import('../src/utils/pyqGeminiExtract.js')
+const { mathDrawFailure } = await import('../src/utils/mathDrawCheck.js')
 const { addOfficialPyqPendingPaper, clearOfficialPyqPendingPapers, getOfficialPyqPendingPaper, updateOfficialPyqPendingPaper } =
   await import('../src/utils/officialPyqPendingStore.js')
 const { publishOfficialPyqPaper, pendingQuestionToPyqItem } = await import('../src/utils/officialPyqApproval.js')
@@ -218,10 +224,70 @@ await test('answer values as institutes print them', () => {
     ['2.20 to 2.30', '[2.20 to 2.30]'],
     ['4 m/s', '4'],
     ['0.5 OR 0.75', '0.5 OR 0.75'],
-    ['Bonus', ''],
+    ['Bonus', 'Bonus'],
+    ['bonus', 'Bonus'],
+    ['Sol. Bonus marks to all students', 'Bonus'],
+    ['Marks to all', 'Bonus'],
+    ['Zero marks to all', ''],
+    ['-5246.50', '-5246.50'],
+    ['Sol. -5246.50', '-5246.50'],
+    ['\u22122.5', '-2.5'],
+    ['-0.25 OR 0.25', '-0.25 OR 0.25'],
+    ['[-1.5 to -0.5]', '[-1.5 to -0.5]'],
+    [': 2.25', '2.25'],
+    ['= 7', '7'],
+    ['- 4', '4'],
+    ['- (B)', 'B'],
     ['(A) → (P, Q); (B) → (R)', ''],
   ]
   for (const [raw, want] of cases) assert.equal(normalizeInstituteAnswer(raw), want, raw)
+})
+
+await test('JA 2020 P2: "Sol. Bonus marks to all students" marks the card bonus; "Sol. -5246.50" keeps its minus', () => {
+  const text = `\\section*{PART I: PHYSICS}
+*Q.1 A particle of mass m moves in a circular orbit. The value of n is ____
+Sol. Bonus marks to all students
+*Q.2 A wire of length L carries a current. The value of x is ____
+Sol. 2.50
+Working for the wire question is long enough to keep here.
+\\section*{PART II: CHEMISTRY}
+*Q.1 The enthalpy of combustion of the compound in kJ per mol is ____
+Sol. -5246.50
+Hess law with the given enthalpies of formation gives the value.
+*Q.2 The number of moles of gas formed is ____
+Sol.-3
+Negative because gas is consumed in this step.`
+  const read = readInstituteSolutions(text, { institute: 'FIITJEE' })
+  assert.equal(read.entries.get('physics:1')?.answer, 'Bonus')
+  assert.doesNotMatch(String(read.entries.get('physics:1')?.solution || ''), /onus marks/)
+  assert.equal(read.entries.get('physics:2')?.answer, '2.50')
+  assert.equal(read.entries.get('chemistry:1')?.answer, '-5246.50')
+  assert.match(String(read.entries.get('chemistry:1')?.solution || ''), /Hess law/)
+  assert.doesNotMatch(String(read.entries.get('chemistry:1')?.solution || ''), /^-?5246/)
+  assert.equal(read.entries.get('chemistry:2')?.answer, '-3')
+
+  resetAll()
+  const cards = [
+    { text: 'A particle of mass m moves in a circular orbit. The value of n is', subject: PHYS, printedNumber: 1, questionType: 'integer' },
+    { text: 'A wire of length L carries a current. The value of x is', subject: PHYS, printedNumber: 2, questionType: 'numerical' },
+    { text: 'The enthalpy of combustion of the compound in kJ per mol is', subject: CHEM, printedNumber: 1, questionType: 'numerical' },
+    { text: 'The number of moles of gas formed is', subject: CHEM, printedNumber: 2, questionType: 'integer' },
+  ].map((q, i) => ({ ...q, options: [], id: `bonus-q${i + 1}`, pyqSlot: i + 1 }))
+  const id = newPaper({ questions: cards }).id
+  const result = applyInstituteSolutionsToOfficialPyqPaper(id, text, { institute: 'FIITJEE' })
+  assert.equal(result.ok, true, result.error)
+  const q = getOfficialPyqPendingPaper(id).questions
+  assert.equal(q[0].bonusMarksToAll, true)
+  assert.equal(q[0].correctNumerical, undefined)
+  assert.equal(q[0].correctInteger, undefined)
+  assert.equal(q[0].answerSource, 'institute')
+  assert.equal(Number(q[1].correctNumerical), 2.5)
+  assert.equal(Number(q[2].correctNumerical), -5246.5)
+  assert.equal(Number(q[3].correctInteger ?? q[3].correctNumerical), -3)
+  assert.ok(!result.noAnswer?.includes?.(1), `noAnswer: ${JSON.stringify(result.noAnswer)}`)
+  const lines = localOfficialPyqQualityCheck(getOfficialPyqPendingPaper(id)).lines
+  assert.ok(!lines.some((l) => /^Go to Q 1\b.*No answer/i.test(l)), lines.join(' | '))
+  resetAll()
 })
 
 await test('Allen layout: answer and solution per question, repeated question kept apart', () => {
@@ -765,8 +831,45 @@ await test('the matcher on its own: entries without text follow the numbers only
     '../src/utils/instituteSolutionsMatch.js'
   )
   assert.deepEqual(instituteOptionsOf('Which one?\n(A) sp (B) $\\mathrm{sp}^{2}$\n(C) $\\mathrm{sp}^{3}$\n(D) dsp'), ['sp', '$\\mathrm{sp}^{2}$', '$\\mathrm{sp}^{3}$', 'dsp'])
+  const repeatedC = instituteOptionsOf(
+    'Which statement(s) is(are) correct?\n\\begin{itemize}\n\\item[(A)] The value of delta e is greater than delta n\n\\item[(B)] delta e is proportional to delta n\n\\item[(C)] delta e lies between 2.0 and 3.0 milliradians\n\\item[(C)] delta e lies between 1.0 and 1.6 milliradians\n\\end{itemize}',
+  )
+  assert.equal(repeatedC?.filter(Boolean).length, 4)
+  assert.match(String(repeatedC?.[2] ?? ''), /2\.0 and 3\.0/)
+  assert.match(String(repeatedC?.[3] ?? ''), /1\.0 and 1\.6/)
+  const { repairInstituteCardOptions } = await import('../src/utils/instituteSolutionsMatch.js')
+  const unglued = repairInstituteCardOptions([
+    'The value of delta e is greater than delta n',
+    'delta e is proportional to delta n',
+    'delta e lies between 2.0 and 3.0 milliradians',
+    'delta e lies between 1.0 and 1.6 milliradians delta e is proportional to delta n',
+  ])
+  assert.equal(unglued?.[3], 'delta e lies between 1.0 and 1.6 milliradians')
+  const smashed = repairInstituteCardOptions([
+    'The equation f(x)-3 cos 3x = 0 has at least one solution',
+    'The equation f(x)-3 sin 3x = -6/pi has at least one solution',
+    '$\\lim_{x \\rightarrow 0} \\frac{x \\int_{0}^{x} f(t) dt}{1-e^{x^{2}}}=-1$\n$\\sin x \\int^{x} f(t) dt$',
+    '$\\lim_{x \\rightarrow 0} \\frac{0}{x^{2}}=-1$\n$x \\int^{x} f(t) dt$',
+  ])
+  assert.doesNotMatch(String(smashed?.[2] ?? ''), /\\sin x/)
+  assert.match(String(smashed?.[3] ?? ''), /\\sin x/)
+  assert.doesNotMatch(String(smashed?.[3] ?? ''), /\\frac\{0\}/)
   assert.deepEqual(instituteOptionsOf('Pick\n\\begin{enumerate}\n\\item 1\n\\item 2\n\\end{enumerate}'), ['1', '2'])
   assert.equal(instituteOptionsOf('No options here'), null)
+  // 2021 P1 Math Q11: (D) parked after \\end{itemize} while (A)–(C) stay inside.
+  const trailingD = instituteOptionsOf(
+    'TRUE?\n\\begin{itemize}\n\\item[(A)] first\n\\item[(B)] second\n\\item[(C)] third\n\\end{itemize}\n\\end{itemize}\n(D) Sum of the diagonal entries\n\\begin{itemize}\n\\item[] Sol. A, B, D\n',
+  )
+  assert.equal(trailingD?.filter(Boolean).length, 4)
+  assert.match(String(trailingD?.[3] ?? ''), /Sum of the diagonal/)
+  assert.doesNotMatch(String(trailingD?.[3] ?? ''), /Sol\./i)
+  // Matrix \\end{array} must not cut option A short.
+  const matrixOpt = instituteOptionsOf(
+    'TRUE?\n\\begin{itemize}\n\\item[(A)] F = PEP and $P^{2}=\\left[\\begin{array}{lll}1 & 0 & 0 \\\\ 0 & 1 & 0 \\\\ 0 & 0 & 1\\end{array}\\right]$\n\\item[(B)] second\n\\item[(C)] third\n\\end{itemize}\n(D) fourth\n',
+  )
+  assert.match(String(matrixOpt?.[0] ?? ''), /\\end\{array\}/)
+  assert.match(String(matrixOpt?.[0] ?? ''), /\\right\]/)
+  assert.equal(matrixOpt?.filter(Boolean).length, 4)
   assert.deepEqual(instituteOptionOrder('Q\n(A) $\\mathrm{sp}^{3}$ (B) sp (C) dsp (D) $\\mathrm{sp}^{2}$', ['sp', '$sp^{2}$', '$sp^{3}$', 'dsp']), { order: [2, 0, 3, 1] })
   assert.deepEqual(instituteOptionOrder('Q with pictures only\n(A) ![](https://cdn.mathpix.com/a) (B) ![](https://cdn.mathpix.com/b)', ['x', 'y']), { same: true })
   assert.equal(mapInstituteAnswerLetters('A, D', [2, 0, 3, 1]), 'B, C')
@@ -865,6 +968,35 @@ await test('FIITJEE Sol. with smashed Delta and SECTION marking scheme drops chr
   assert.equal(healed, 'done.')
   const swallowed = cleanInstituteSolutionBody('Area is 3/2.\n*Q^7. Next stem starts here\nAns. A')
   assert.equal(swallowed, 'Area is 3/2.')
+  // 2021 P1 Phys Q6: next shared passage glued under Sol.
+  const nextStem = cleanInstituteSolutionBody(
+    [
+      'Distance = 7.5 m',
+      '',
+      'Question Stem for Question Nos. 7 and 8',
+      '',
+      'In the circuit shown below, the switch S is connected to position P.',
+    ].join('\n'),
+  )
+  assert.equal(nextStem, 'Distance = 7.5 m')
+  assert.doesNotMatch(nextStem, /Question Stem|circuit shown/i)
+  assert.match(
+    instituteSolutionDirtyReason(
+      'done.\nQuestion Stem for Question Nos. 7 and 8\nIn the circuit shown below',
+    ),
+    /passage stem|glued into this solution/i,
+  )
+  // 2021 P1 Phys Q8: next passage body (no heading) glued under Sol.
+  const peeledPass = peelGluedNextPassageFromSolution(
+    [
+      'So, q2 = 2/3 μC',
+      '',
+      'Two point charges -Q and $+Q / \\sqrt{3}$ are placed in the xy-plane at the origin $(0,0)$ and a point $(2,0)$, respectively, as shown in the figure.',
+    ].join('\n'),
+    'Two point charges -Q and $+Q / \\sqrt{3}$ are placed in the xy-plane at the origin $(0,0)$ and a point $(2,0)$, respectively, as shown in the figure. This results in an equipotential circle.',
+  )
+  assert.equal(peeledPass, 'So, q2 = 2/3 μC')
+  assert.doesNotMatch(peeledPass, /Two point charges|equipotential/i)
   assert.match(
     instituteSolutionDirtyReason('done.\n SECTION^1 (Maximum Marks: 12)\nFor each question, choose the option'),
     /section instructions|marking scheme/i,
@@ -906,6 +1038,39 @@ await test('Mathpix glued "\\item[] *Q. 4" onto Q.2 is split; Q.2 solution does 
   assert.match(read.entries.get('mathematics:4').question, /ellipse/)
   const merged = pickInstituteSolutionsText(glued.replace(/\n(?=\\item|\$\$|Ans\. B)/g, ' '), FIITJEE, { institute: 'FIITJEE' })
   assert.ok(merged.source === 'pdf' || merged.read.entries.get('mathematics:2') && !/\*?Q\.?\s*4\b/.test(merged.read.entries.get('mathematics:2').solution || ''))
+})
+
+await test('FIITJEE shared Question Stem Nos. 7 and 8 + Sol. (7. to 8.) fills both maths entries', () => {
+  const raw = [
+    'Mathematics',
+    '\\section*{Question Stem for Question Nos. 7 and 8}',
+    'Question Stem',
+    'Let $\\alpha, \\beta$ and $\\gamma$ be real numbers such that the system is consistent. Let $|M|$ be a determinant and D the squared distance.',
+    '\\begin{itemize}',
+    '\\item[7.] The value of |M| is \\_\\_\\_\\_',
+    '\\item[8.] The value of D is \\_\\_\\_\\_',
+    '\\end{itemize}',
+    'Sol. (7. to 8.)',
+    'Equation (1)+(3)-(2)=0 gives $\\alpha+\\gamma-1-2\\beta=0$.',
+    '\\begin{itemize}',
+    '\\item[7.] 1',
+    '$$|M|=1$$',
+    '\\item[8.] 1.5',
+    'Plane P is $x-2y+z-1=0$, so $D=1.5$.',
+    '\\end{itemize}',
+  ].join('\n')
+  const read = readInstituteSolutions(raw, { institute: 'FIITJEE' })
+  const m7 = read.entries.get('mathematics:7')
+  const m8 = read.entries.get('mathematics:8')
+  assert.ok(m7, 'mathematics:7 present (continuous slot 45 on 2021 P1)')
+  assert.ok(m8, 'mathematics:8 present (continuous slot 46 on 2021 P1)')
+  assert.equal(m7.answer, '1')
+  assert.equal(m8.answer, '1.5')
+  assert.match(m7.question, /\|M\||value of \|M\|/i)
+  assert.match(m8.question, /value of D/i)
+  assert.doesNotMatch(m7.question, /value of D/i)
+  assert.match(m7.solution, /\|M\|=1|aligned|alpha/i)
+  assert.match(m8.solution, /1\.5|Plane P/i)
 })
 
 await test('page and helper wiring', () => {
@@ -1194,6 +1359,1336 @@ await test('S1 Q37 truncated $$…MeV and Q66 $$\\xrightarrow…$ heal for displ
   assert.ok(h37.includes('\\mathrm{MeV}$$'), h37.slice(-40))
   assert.ok(h66.includes('$$\\xrightarrow{\\text { Hydrolysis }}$$'), h66)
 })
+
+await test('2023 P2 Math Q3 sum line $$=3 $\\sqrt…$ .$$$ heals; wrap does not re-nest', async () => {
+  const { wrapBareLatexRuns } = await import('../src/utils/wrapBareLatexRuns.js')
+  const { latexExtractionIncomplete } = await import('../src/utils/healTruncatedLatex.js')
+  const { visibleLatexSourceHits } = await import('../src/utils/visibleLatexSource.js')
+  const heal = (s) =>
+    healInstituteSolutionMath(wrapBareLatexRuns(healInstituteSolutionMath(cleanInstituteSolutionBody(s) || s)))
+  const mangled =
+    'Therefore sum of all the solutions\n$$=3 $\\sqrt{3}-6+\\sqrt{3}=4 \\sqrt{3}-6$ .$$$'
+  const h = heal(mangled)
+  assert.match(h, /\$\$=3 \\sqrt\{3\}-6\+\\sqrt\{3\}=4 \\sqrt\{3\}-6 \.\$\$/)
+  assert.doesNotMatch(h, /\$\$=3 \$\\sqrt/)
+  assert.doesNotMatch(h, /\.\$\$\$/)
+  assert.equal(latexExtractionIncomplete(h), false)
+  assert.deepEqual(visibleLatexSourceHits(h), [])
+  // Single-$ closer must not become a nested `$\\sqrt` wrap inside the display.
+  const singleClose = '$$=3 \\sqrt{3}-6+\\sqrt{3}=4 \\sqrt{3}-6 .$'
+  const wrapped = wrapBareLatexRuns(singleClose)
+  assert.doesNotMatch(wrapped, /\$\$=3 \$\\sqrt/)
+  assert.match(wrapped, /\$\$=3 \\sqrt\{3\}-6\+\\sqrt\{3\}=4 \\sqrt\{3\}-6 \.\$\$/)
+})
+
+await test('2023 P2 Math Q6 piecewise \\right.$\\mathrm and trailing $$$ heal', async () => {
+  const { wrapBareLatexRuns } = await import('../src/utils/wrapBareLatexRuns.js')
+  const { latexExtractionIncomplete } = await import('../src/utils/healTruncatedLatex.js')
+  const { shownStemLooksIncomplete, sanitizeStemForDisplay } = await import(
+    '../src/utils/sanitizeStemForDisplay.js'
+  )
+  const heal = (s) =>
+    healInstituteSolutionMath(wrapBareLatexRuns(healInstituteSolutionMath(s)))
+  const mangled =
+    '$$f^{\\prime}(x)=\\left\\{\\begin{array}{ccc}\n' +
+    '0 & ; & 0<x<\\frac{1}{4} \\\\\n' +
+    '4\\left(x-\\frac{1}{4}\\right)^{2} & ; & \\frac{1}{4} \\leq x<1\n' +
+    '\\end{array}\\right.$\\mathrm{f}^{\\prime}\\left(\\frac{1^{-}}{4}\\right)=0$ so ok\n' +
+    '$\\mathrm{f}_{\\text{min}}=-\\frac{1}{432}$. So, (D) option is wrong$$$'
+  assert.equal(latexExtractionIncomplete(mangled), true)
+  const h = heal(mangled)
+  assert.match(h, /\\end\{array\}\\right\.\$\$\s*\n\s*\$\\mathrm\{f\}\^/)
+  assert.doesNotMatch(h, /\\right\.\$\\mathrm/)
+  assert.doesNotMatch(h, /wrong\$\$\$/)
+  assert.equal(latexExtractionIncomplete(h), false)
+  assert.equal(shownStemLooksIncomplete(sanitizeStemForDisplay(h)), false)
+})
+
+await test('fake 51 with cross-subject reprints prefers institute rebuild', () => {
+  const stem =
+    'Let $S$ be the set of all real numbers $x$ such that the function $f(x)=\\sin^{-1}(\\sin x)$ is differentiable at $x$. Which of the following is true?'
+  const fake51 = Array.from({ length: 51 }, (_, i) => ({
+    text: i < 26 ? stem : `Different stem number ${i + 1} with enough words for dedupe key length check`,
+    subject: i % 2 === 0 ? 'physics' : 'chemistry',
+    options: ['(1)', '(2)', '(3)', '(4)'],
+  }))
+  assert.equal(officialPyqQuestionsHaveCrossSubjectReprints(fake51), true)
+  const paper = { questions: fake51, instituteSolutions: {} }
+  assert.equal(shouldPreferInstituteRebuildOverPaperSplit(paper, FIITJEE), true)
+})
+
+await test('maybeRebuild fixes mistaken FIITJEE booklet paper upload even at 51 cards', () => {
+  const stem =
+    'Let $S$ be the set of all real numbers $x$ such that the function $f(x)=\\sin^{-1}(\\sin x)$ is differentiable at $x$. Which of the following is true?'
+  const fake51 = Array.from({ length: 51 }, (_, i) => ({
+    id: 'q' + (i + 1),
+    text: i < 20 ? stem : `Q ${i + 1}: Consider the matrix equation with enough characters here`,
+    subject: i % 2 === 0 ? 'physics' : 'chemistry',
+    options: ['(1)', '(2)', '(3)', '(4)'],
+  }))
+  const paperId = addOfficialPyqPendingPaper({
+    exam: 'jee-advanced',
+    year: 2023,
+    session: 'Paper 2',
+    questions: fake51,
+    preparedText: FIITJEE,
+    expectedQuestionCount: 51,
+  }).id
+  const rb = maybeRebuildPendingFromSolutionsOcr(paperId, { institute: 'FIITJEE' })
+  assert.equal(rb.rebuilt, true, rb.error || 'expected rebuild')
+  assert.ok((rb.withSol ?? 0) >= 10, `expected institute solutions on cards, withSol=${rb.withSol}`)
+  const saved = getOfficialPyqPendingPaper(paperId)
+  assert.equal(saved?.instituteSolutions?.rebuiltFromOcr, true)
+  assert.ok(
+    (saved?.questions || []).filter((q) => String(q?.solutionSource ?? '') === 'institute').length >= 10,
+  )
+  assert.equal(officialPyqQuestionsHaveCrossSubjectReprints(saved?.questions || []), false)
+})
+
+await test('2023 P1 smash heals: $$…$=…$, Delta_z after aligned, orbital hline boxes', () => {
+  const equalsSmash = [
+    '$$\\frac{281(7+6 i \\sin \\theta)}{7-3 i \\cos \\theta} \\times \\frac{7+3 i \\cos \\theta}{7+3 i \\cos \\theta}$=\\frac{281(49-9 \\sin 2 \\theta)}{49+9 \\cos ^{2} \\theta}$',
+    'for it to be real',
+    '$$\\begin{aligned}',
+    '& 2 \\sin \\theta+\\cos \\theta=0 \\\\',
+    '& \\Rightarrow n=281',
+    '\\end{aligned}$$',
+  ].join('\n')
+  const hEq = healInstituteSolutionMath(equalsSmash)
+  assert.match(hEq, /\$\$\\frac\{281[\s\S]*?\$\$\n\$\$=\\frac\{281/)
+  assert.equal(mathDrawFailure(hEq), '')
+
+  const delta = [
+    '$$\\begin{aligned}',
+    '& \\Delta_{\\mathrm{y}}=1 \\\\',
+    '\\end{aligned}$$\\Delta_{\\mathrm{z}}=$$\\left|\\begin{array}{ccc}',
+    '1 & 2 & 7 \\\\',
+    '1 & 0 & 11 \\\\',
+    '2 & -3 & \\gamma',
+    '\\end{array}\\right|$$=-2 \\gamma+56$$',
+  ].join('\n')
+  const hDelta = healInstituteSolutionMath(delta)
+  assert.match(hDelta, /\$\$\\Delta_\{\\mathrm\{z\}\}=\\left\|/)
+  assert.doesNotMatch(hDelta, /\\Delta_\{\\mathrm\{z\}\}=\$\$/)
+  assert.equal(mathDrawFailure(hDelta), '')
+
+  const orbital = [
+    ')',
+    '$$\\begin{aligned}',
+    '& \\mathrm{P} \\\\',
+    '& \\begin{array}{|l|}',
+    '\\hline 1 \\\\',
+    '\\hline',
+    '\\end{array} \\\\',
+    '& \\hline',
+    '\\end{aligned} \\begin{array}{|l|}',
+    '\\hline 4 \\\\',
+    '\\hline',
+    '\\end{array}$$',
+    '$\\mathrm{NH}_{3} \\rightarrow$ strong',
+    '$$\\begin{aligned}',
+    '& \\mathrm{R} \\rightarrow 4 \\\\',
+    '& \\mathrm{Fe}^{+3}=3 \\mathrm{~d}^{5}',
+    '\\end{aligned}$$\\text { S → } 1$$',
+  ].join('\n')
+  const hOrb = healInstituteSolutionMath(orbital)
+  assert.doesNotMatch(hOrb, /&\s*\\hline/)
+  assert.match(hOrb, /S → 1/)
+  assert.equal(mathDrawFailure(hOrb), '')
+
+  // 2023 P1 Q33: keep (p) when tidying \\item[(p)] → 3, (q) → 1…
+  const mapItem = cleanInstituteSolutionBody(
+    '$$\\begin{aligned}\n& P=18 \\mathrm{~W}\n\\end{aligned}$$\n\n\\item[(p)] → 3, (q) → 1, (r) → 4, (s) → 2',
+  )
+  assert.match(mapItem, /\(p\)\s*→\s*3/)
+  assert.match(mapItem, /\(q\)\s*→\s*1/)
+  assert.doesNotMatch(mapItem, /\\item/)
+  const mapBare = cleanInstituteSolutionBody(
+    '$$\\begin{aligned}\n& P=18 \\mathrm{~W}\n\\end{aligned}$$\n\n → 3, (q) → 1, (r) → 4, (s) → 2',
+  )
+  assert.match(mapBare, /\(p\)\s*→\s*3,\s*\(q\)\s*→\s*1/)
+})
+
+await test('Advanced restart OCR rebuilds Physics→Chem→Math with continuous slots (not mixed Q.1s)', () => {
+  const ocr = [
+    'PHYSICS',
+    'Q.1 A Vernier calipers question about physics only.',
+    '(A) 1 (B) 2 (C) 3 (D) 4',
+    'Ans. (A)',
+    'Sol. Physics vernier.',
+    'Q.2 A thin rod of mass M rotates about O.',
+    '(A) 1 (B) 2 (C) 3 (D) 4',
+    'Ans. (B)',
+    'Sol. Physics rod.',
+    'CHEMISTRY',
+    'Q.1 The spin only magnetic moment of a complex.',
+    '(A) 1 (B) 2 (C) 3 (D) 4',
+    'Ans. (C)',
+    'Sol. Chemistry moment.',
+    'Q.2 Colloids related statement.',
+    '(A) 1 (B) 2 (C) 3 (D) 4',
+    'Ans. (D)',
+    'Sol. Chemistry colloid.',
+    'MATHEMATICS',
+    'Q.1 Let $S_n$ be defined by a sum of cot inverse.',
+    '(A) 1 (B) 2 (C) 3 (D) 4',
+    'Ans. (A)',
+    'Sol. Mathematics sum.',
+    'Q.2 Determinant of a 3x3 matrix M.',
+    '(A) 1 (B) 2 (C) 3 (D) 4',
+    'Ans. (B)',
+    'Sol. Mathematics det.',
+  ].join('\n')
+  const paper = addOfficialPyqPendingPaper({
+    exam: 'jee-advanced',
+    year: 2021,
+    status: 'pending_review',
+    preparedText: ocr,
+    expectedQuestionCount: 6,
+    adminFacts: {
+      version: 1,
+      confirmedAt: Date.now(),
+      confirmedBy: 'admin',
+      totalQuestions: 6,
+      numbering: 'restart',
+      subjectOrder: ['physics', 'chemistry', 'mathematics'],
+      samePattern: true,
+      bySubject: {
+        physics: { rows: [{ from: 1, to: 2, type: 'single_correct', options: 4 }], passages: '' },
+        chemistry: { rows: [{ from: 1, to: 2, type: 'single_correct', options: 4 }], passages: '' },
+        mathematics: { rows: [{ from: 1, to: 2, type: 'single_correct', options: 4 }], passages: '' },
+      },
+      pattern: { rows: [{ from: 1, to: 2, type: 'single_correct', options: 4 }], passages: '' },
+    },
+    questions: [{ id: 'seed', text: 'seed', printedNumber: 1 }],
+  })
+  const rebuilt = rebuildOfficialPyqFromInstituteSolutionsOcr(paper.id, { institute: 'FIITJEE', ocrText: ocr })
+  assert.equal(rebuilt.ok, true, rebuilt.error || 'rebuild ok')
+  const qs = rebuilt.paper?.questions || []
+  const filled = qs.filter((q) => q && !q.placeholder && String(q.text || '').trim())
+  assert.ok(filled.length >= 6, `built ${filled.length}`)
+  const bySlot = (n) => qs.find((q) => Number(q.pyqSlot) === n) || qs[n - 1]
+  assert.match(String(bySlot(1)?.text || ''), /Vernier/i)
+  assert.equal(String(bySlot(1)?.subject || '').toLowerCase(), 'physics')
+  assert.match(String(bySlot(2)?.text || ''), /thin rod/i)
+  assert.equal(String(bySlot(3)?.subject || '').toLowerCase(), 'chemistry')
+  assert.match(String(bySlot(3)?.text || ''), /magnetic moment|complex/i)
+  assert.equal(String(bySlot(5)?.subject || '').toLowerCase(), 'mathematics')
+  assert.match(String(bySlot(5)?.text || ''), /S_n|cot/i)
+  assert.equal(rebuilt.paper?.instituteSolutions?.subjectOrdered, true)
+})
+
+await test('FIITJEE numerical Sol. keeps the full key and shares pair working (2021 P2)', () => {
+  const text = `\\section*{PHYSICS}
+\\item[] *Q. 15 The value of T_R / T_0 is
+(A) 1 (B) 2 (C) 3 (D) 4
+Sol. A
+\\item[] *Q. 16 The value of Q / RT_0 is
+(A) 1 (B) 2 (C) 3 (D) 4
+Sol. B
+\\item[] 15-16. Pressure on either side is equal
+The shared working for both questions is long enough to keep on each card.
+\\section*{CHEMISTRY}
+\\item[] *Q. 1 The value of x is ____
+Sol.: 3.57
+Moles of Sn = x/119 so x = 3.57 after the nitrobenzene step.
+\\item[] *Q. 2 The value of y is ____
+Sol.: 1.23
+y = 1.225 which rounds to 1.23.
+\\item[] *Q. 3 The value of x is ____
+Sol.: 1.875
+The titration gives x = 1.875.
+\\item[] *Q. 4 The value of y is ____
+Sol.: 18.75
+The sample percent is 18.75.
+\\section*{MATHEMATICS}
+*7. The radius of the circle C is ____
+Sol. 1.5
+*8. The value of alpha is ____
+Sol. 2
+Solution (7 and 8)
+The circle and parabola meet at alpha = 2 and radius 1.5.`
+  const read = readInstituteSolutions(text, { institute: 'FIITJEE' })
+  assert.doesNotMatch(String(read.entries.get('chemistry:1')?.solution || ''), /^\.57\b/)
+  assert.match(String(read.entries.get('chemistry:1')?.solution || ''), /3\.57/)
+  assert.doesNotMatch(String(read.entries.get('chemistry:2')?.solution || ''), /^\.23\b/)
+  assert.match(String(read.entries.get('chemistry:2')?.solution || ''), /1\.23/)
+  assert.doesNotMatch(String(read.entries.get('chemistry:3')?.solution || ''), /^\.875\b/)
+  assert.match(String(read.entries.get('chemistry:3')?.solution || ''), /1\.875/)
+  assert.doesNotMatch(String(read.entries.get('chemistry:4')?.solution || ''), /^8\.75\b/)
+  assert.match(String(read.entries.get('chemistry:4')?.solution || ''), /18\.75/)
+  assert.match(String(read.entries.get('physics:15')?.solution || ''), /Pressure on either side/)
+  assert.match(String(read.entries.get('physics:16')?.solution || ''), /Pressure on either side/)
+  assert.match(String(read.entries.get('mathematics:7')?.solution || ''), /circle and parabola/)
+  assert.match(String(read.entries.get('mathematics:7')?.solution || ''), /^1\.5\b/)
+})
+
+await test('realign puts the maths booklet Sol. back when Physics working sat on Maths Q7', async () => {
+  clearOfficialPyqPendingPapers()
+  const pad = Array.from({ length: 16 }, (_, i) => `Sol. ${(i % 4) + 1}`).join('\n')
+  const ocr = `FIITJEE SOLUTIONS TO JEE ADVANCED 2021
+\\section*{PHYSICS}
+\\item[] *Q. 1 The value of X is ____
+Sol. 0.30
+For equilibrium of the test tube the trapped air volume is 3 cc so X is 0.30.
+${pad}
+\\section*{MATHEMATICS}
+*1. The radius of the circle C is ____
+Sol. 1.5
+*2. The value of alpha is ____
+Sol. 2
+Solution (1 and 2)
+Let the equation of circle meet the parabola tangentially so the radius is 1.5.
+${'Working line for the booklet detector. '.repeat(12)}`
+  const paper = addOfficialPyqPendingPaper({
+    exam: 'jee-advanced',
+    year: 2021,
+    status: 'pending_review',
+    preparedText: ocr,
+    expectedQuestionCount: 3,
+    adminFacts: {
+      version: 1,
+      confirmedAt: Date.now(),
+      confirmedBy: 'admin',
+      totalQuestions: 3,
+      numbering: 'restart',
+      subjectOrder: ['physics', 'mathematics'],
+      samePattern: true,
+      bySubject: {
+        physics: { rows: [{ from: 1, to: 1, type: 'numerical', options: 0 }], passages: '' },
+        mathematics: { rows: [{ from: 1, to: 2, type: 'numerical', options: 0 }], passages: '' },
+      },
+      pattern: { rows: [{ from: 1, to: 2, type: 'numerical', options: 0 }], passages: '' },
+    },
+    questions: [
+      {
+        id: 'p1',
+        text: 'The value of X is ____',
+        subject: 'physics',
+        printedNumber: 1,
+        pyqSlot: 1,
+        questionType: 'numerical',
+        solution: '0.30\nFor equilibrium of the test tube the trapped air volume is 3 cc so X is 0.30.',
+        solutionSource: 'institute',
+        answerSource: 'institute',
+        typeSource: 'institute_ocr',
+      },
+      {
+        id: 'm1',
+        text: 'The radius of the circle C is ____',
+        subject: 'mathematics',
+        printedNumber: 1,
+        pyqSlot: 2,
+        questionType: 'numerical',
+        solution: 'For equilibrium of the test tube the trapped air volume is 3 cc so X is 0.30.',
+        solutionSource: 'institute',
+        answerSource: 'institute',
+        typeSource: 'institute_ocr',
+      },
+      {
+        id: 'm2',
+        text: 'The value of alpha is ____',
+        subject: 'mathematics',
+        printedNumber: 2,
+        pyqSlot: 3,
+        questionType: 'numerical',
+        solution: 'Solution (1 and 2)\nLet the equation of circle meet the parabola tangentially so the radius is 1.5.',
+        solutionSource: 'institute',
+        answerSource: 'institute',
+        typeSource: 'institute_ocr',
+      },
+    ],
+  })
+  const { realignOfficialPyqCardsFromInstituteOcr } = await import('../src/utils/officialPyqInstituteSolutions.js')
+  const aligned = realignOfficialPyqCardsFromInstituteOcr(paper.id, { institute: 'FIITJEE', ocrText: ocr })
+  assert.equal(aligned.ok, true, aligned.error || 'realign ok')
+  const saved = getOfficialPyqPendingPaper(paper.id)
+  const math7 = (saved.questions || []).find((q) => Number(q.pyqSlot) === 2) || saved.questions[1]
+  assert.match(String(math7?.solution || ''), /circle|parabola|radius is 1\\.5/i)
+  assert.doesNotMatch(String(math7?.solution || ''), /test tube/)
+})
+
+await test('institute math heal closes a long last display and joins split $$=', async () => {
+  const q5 =
+    'Momentum $$=\\sqrt{2 \\mathrm{~m}_{\\mathrm{p}} \\frac{\\mathrm{~m}_{\\mathrm{Q}}}{\\mathrm{~m}_{\\mathrm{p}}+\\mathrm{m}_{\\mathrm{Q}}} \\cdot \\delta \\mathrm{c}^{2}}=\\mathrm{c} \\sqrt{\\frac{2 \\mathrm{~m}_{\\mathrm{P}} \\mathrm{~m}_{\\mathrm{Q}}}{\\mathrm{~m}_{\\mathrm{p}}+\\mathrm{m}_{\\mathrm{Q}}} \\cdot \\delta}$'
+  const healed5 = healInstituteSolutionMath(q5)
+  assert.match(healed5, /\$\$\s*$/)
+  assert.doesNotMatch(healed5, /\${3,}\s*$/)
+  const q28 = 'Moles of Sn $$\n$$=\\frac{\\mathrm{x}}{119}$$\nMoles of nitrobenzene $$\n$$=\\frac{\\mathrm{x}}{357}$$'
+  const healed28 = healInstituteSolutionMath(q28)
+  assert.doesNotMatch(healed28, /\$\$\s*\n\s*\$\$=/)
+  assert.equal(mathDrawFailure(healed28), '')
+  const q24 = '$$\\begin{aligned}\n& \\mathrm{Co}^{+2}=3 \\mathrm{~d}^{7}\n\\end{aligned}$$\\left[\\mathrm{Cu}(\\mathrm{Py})_{4}\\right]^{+1}$$'
+  const healed24 = healInstituteSolutionMath(q24)
+  assert.equal(mathDrawFailure(healed24), '')
+  const q41 = '$$\\begin{aligned}\n& f(0)=1\n\\end{aligned}$$\\lim_{x \\rightarrow 0} \\frac{\\sin x}{x}=1$$'
+  assert.equal(mathDrawFailure(healInstituteSolutionMath(q41)), '')
+  const q40 = '$$\\begin{aligned}\n& q+r \\geq 2 \\sqrt{q r}\n\\end{aligned}$$\n$\\frac{\\sin \\mathrm{P}}{\\mathrm{p}}=1$\n$\\Rightarrow \\mathrm{p}<0$, false$'
+  const healed40 = healInstituteSolutionMath(q40)
+  const { visibleLatexSourceHits } = await import('../src/utils/visibleLatexSource.js')
+  assert.equal(mathDrawFailure(healed40), '')
+  assert.deepEqual(visibleLatexSourceHits(healed40), [])
+  assert.doesNotMatch(healed40, /<0\$,/)
+  const q43 = '$\\Rightarrow \\quad \\lambda= \\pm 1, as $ $ $$\\lambda>0$$, \\lambda=1$$'
+  const healed43 = healInstituteSolutionMath(q43)
+  assert.match(healed43, /as \$\\lambda>0, \\lambda=1\$/)
+  assert.equal(mathDrawFailure(healed43), '')
+  const printed43 = '$\\Rightarrow \\quad \\lambda= \\pm 1$, as $\\lambda>0, \\lambda=1$'
+  assert.equal(healInstituteSolutionMath(printed43), printed43)
+  const glued43 =
+    '(C) Area of $\\Delta \\mathrm{ABC}=9 / 2$\n\\item[(D)] $\\overrightarrow{\\mathrm{OA}}+\\overrightarrow{\\mathrm{OC}}=1$'
+  const kept43 = cleanInstituteSolutionBody(glued43)
+  assert.match(kept43, /\(D\)/)
+  assert.match(kept43, /9 \/ 2\$/)
+  assert.doesNotMatch(kept43, /9 \/ 2\\overrightarrow/)
+})
+
+await test('2021 P2 Chem Q1 figure drawings become options A–D, not the next question text', async () => {
+  const { unlabeledFigureOptions } = await import('../src/utils/instituteSolutionsMatch.js')
+  const q = `The reaction sequence(s) that would lead to $o$-xylene as the major product is(are
+![](https://cdn.mathpix.com/cropped/a.jpg)
+![](https://cdn.mathpix.com/cropped/b.jpg)
+![](https://cdn.mathpix.com/cropped/c.jpg)
+![](https://cdn.mathpix.com/cropped/d.jpg)`
+  const lifted = unlabeledFigureOptions(q)
+  assert.ok(lifted)
+  assert.equal(lifted.options.length, 4)
+  assert.match(lifted.stem, /xylene/)
+  assert.doesNotMatch(lifted.stem, /cdn\.mathpix/)
+  const { fillMissingPyqMcqOptions } = await import('../src/utils/pyqGeminiExtract.js')
+  const filled = fillMissingPyqMcqOptions(
+    {
+      text: q,
+      questionType: 'multiple_correct',
+      options: [
+        'The rate constant, k, of the reaction is 1',
+        '',
+        'At 50 s the rate is 2',
+        '',
+      ],
+    },
+    q,
+  )
+  assert.match(String(filled.options[0]), /cdn\.mathpix\.com\/cropped\/a\.jpg/)
+  assert.doesNotMatch(String(filled.options[0]), /rate constant/)
+  assert.doesNotMatch(String(filled.text), /cdn\.mathpix/)
+})
+
+await test('booklet mismatch flags a swapped solution, one lost drawing, glued options, and blank numerical boxes', async () => {
+  const { localOfficialPyqQualityCheck } = await import('../src/utils/officialPyqLocalQuality.js')
+  const pad = Array.from({ length: 16 }, (_, i) => `Sol. ${(i % 4) + 1}`).join('\n')
+  const ocr = [
+    'FIITJEE SOLUTIONS TO JEE ADVANCED 2021',
+    '\\section*{PHYSICS}',
+    '3 For a prism of prism angle 60 degrees the refractive indices are shown in the figure.',
+    '\\begin{itemize}',
+    '\\item[(A)] The value of delta e is greater than delta n',
+    '\\item[(B)] delta e is proportional to delta n',
+    '\\item[(C)] delta e lies between 2.0 and 3.0 milliradians',
+    '\\item[(C)] delta e lies between 1.0 and 1.6 milliradians',
+    '\\end{itemize}',
+    'Ans. B, C',
+    'Sol. Diagram at minimum deviation. Working stays long enough for the card.',
+    '11 The value of C is ____.',
+    'Ans. 100',
+    'Sol. The lamp current is 5 A and C is 100 microfarad. Working stays long enough.',
+    '![](https://cdn.mathpix.com/circuit.jpg)',
+    pad,
+    '\\section*{MATHEMATICS}',
+    '\\item[] *6. Let E denote the parabola y^2 = 8x. Let P = (-2, 4) and let Q and Q prime be tangents.',
+    'Ans. A, B, D',
+    'Sol. E = y^2 - 8x = 0 and a = 2. Q and Q prime are collinear with the focus. Working stays long enough. ![](https://cdn.mathpix.com/cropped/shared-booklet.jpg)',
+    'Working line for the booklet detector. '.repeat(12),
+  ].join('\n')
+  const quality = localOfficialPyqQualityCheck({
+    id: 'opyq-booklet-mismatch',
+    exam: 'jee-advanced',
+    status: 'pending_review',
+    preparedText: ocr,
+    questions: [
+      {
+        id: 'q3',
+        printedNumber: 3,
+        subject: 'physics',
+        questionType: 'multiple_correct',
+        typeSource: 'institute_ocr',
+        text: 'For a prism of prism angle 60 degrees the refractive indices are shown in the figure.',
+        options: [
+          'The value of delta e is greater than delta n',
+          'delta e is proportional to delta n',
+          'delta e lies between 2.0 and 3.0 milliradians',
+          'delta e lies between 1.0 and 1.6 milliradians delta e is proportional to delta n',
+        ],
+        correctIndices: [1, 2],
+        answerSource: 'institute',
+        solution: 'Diagram at minimum deviation. Working stays long enough for the card.',
+        solutionSource: 'institute',
+      },
+      {
+        id: 'q11',
+        printedNumber: 11,
+        subject: 'physics',
+        questionType: 'numerical',
+        typeSource: 'institute_ocr',
+        text: 'The value of C is ____.',
+        options: ['', '', '', ''],
+        correctNumerical: 100,
+        answerSource: 'institute',
+        solution: 'The lamp current is 5 A and C is 100 microfarad. Working stays long enough.',
+        solutionSource: 'institute',
+      },
+      {
+        id: 'q6',
+        printedNumber: 6,
+        subject: 'mathematics',
+        questionType: 'multiple_correct',
+        typeSource: 'institute_ocr',
+        text: 'Let E denote the parabola y^2 = 8x. Let P = (-2, 4) and let Q and Q prime be tangents.',
+        options: ['PFQ is right angled', 'QPQ prime is right angled', 'distance is 5 root 2', 'F lies on Q Q prime'],
+        correctIndices: [0, 1, 3],
+        answerSource: 'institute',
+        solution:
+          'Consider a circular loop of radius r in the x-y plane. The magnetic field is normal to the plane. ![](https://cdn.mathpix.com/cropped/shared-booklet.jpg)',
+        solutionSource: 'institute',
+      },
+    ],
+  })
+  assert.equal(quality.passed, false)
+  assert.ok(quality.failedGoTo.includes(1), 'glued option D fails')
+  assert.ok(quality.failedGoTo.includes(2), 'blank numerical boxes or lost drawing fails')
+  if (!quality.failedGoTo.includes(3)) {
+    assert.fail(`solution from another question fails: ${quality.failedGoTo.join(',')} ${quality.lines.join(' | ')}`)
+  }
+  const { repairOfficialPyqUntilQuality } = await import('../src/utils/officialPyqLocalQuality.js')
+  const repaired = repairOfficialPyqUntilQuality({
+    id: 'opyq-booklet-mismatch',
+    exam: 'jee-advanced',
+    status: 'pending_review',
+    preparedText: ocr,
+    questions: [
+      {
+        id: 'q3',
+        printedNumber: 3,
+        subject: 'physics',
+        questionType: 'multiple_correct',
+        typeSource: 'institute_ocr',
+        text: 'For a prism of prism angle 60 degrees the refractive indices are shown in the figure.',
+        options: [
+          'The value of delta e is greater than delta n',
+          'delta e is proportional to delta n',
+          'delta e lies between 2.0 and 3.0 milliradians',
+          'delta e lies between 1.0 and 1.6 milliradians',
+        ],
+        solution: 'Diagram at minimum deviation. Working stays long enough for the card.',
+        solutionSource: 'institute',
+        answerSource: 'institute',
+      },
+      {
+        id: 'q11',
+        printedNumber: 11,
+        subject: 'physics',
+        questionType: 'numerical',
+        typeSource: 'institute_ocr',
+        text: 'The value of C is ____.',
+        options: [],
+        solution: 'The lamp current is 5 A and C is 100 microfarad. Working stays long enough.',
+        solutionSource: 'institute',
+        answerSource: 'institute',
+      },
+      {
+        id: 'q6',
+        printedNumber: 6,
+        subject: 'mathematics',
+        questionType: 'multiple_correct',
+        typeSource: 'institute_ocr',
+        text: 'Let E denote the parabola y^2 = 8x. Let P = (-2, 4) and let Q and Q prime be tangents.',
+        options: ['PFQ is right angled', 'QPQ prime is right angled', 'distance is 5 root 2', 'F lies on Q Q prime'],
+        solution:
+          'Consider a circular loop of radius r in the x-y plane. The magnetic field is normal to the plane. ![](https://cdn.mathpix.com/cropped/shared-booklet.jpg)',
+        solutionSource: 'institute',
+        answerSource: 'institute',
+      },
+    ],
+  })
+  const fixed = repaired?.paper?.questions || []
+  assert.match(String(fixed[2]?.solution || ''), /parabola|collinear|focus/i, 'swapped solution is put back from the booklet')
+  assert.doesNotMatch(String(fixed[2]?.solution || ''), /circular loop/, 'physics working does not stay on the maths card')
+})
+
+await test('booklet realign keeps a page crop and does not rewrite a matching card (2021 P2 Q17)', async () => {
+  clearOfficialPyqPendingPapers()
+  const pad = Array.from({ length: 16 }, (_, i) => `Sol. ${(i % 4) + 1}`).join('\n')
+  const crop =
+    '/api/official-pyq/original/crops/opyq-crop-p13-c90fd0664ceeff73.png?page=13&x0=0.3647&y0=0.5051&x1=0.5989&y1=0.6138'
+  const scan = 'https://cdn.mathpix.com/cropped/meter-13.jpg?height=294&width=471&top_left_y=1394&top_left_x=759'
+  const stem =
+    'In order to measure the internal resistance of a cell of emf E, a meter bridge is used as shown in the figure. The value of r1 is ____ ohm.'
+  const ocr = `FIITJEE SOLUTIONS TO JEE ADVANCED 2021
+\\section*{PHYSICS}
+\\item[] *Q. 17 ${stem}
+![](${scan})
+Sol. 1
+The meter bridge balance gives the internal resistance after the null point reading.
+${pad}
+${'Working line for the booklet detector. '.repeat(12)}`
+  const paper = addOfficialPyqPendingPaper({
+    exam: 'jee-advanced',
+    year: 2021,
+    status: 'pending_review',
+    preparedText: ocr,
+    expectedQuestionCount: 1,
+    adminFacts: {
+      version: 1,
+      confirmedAt: Date.now(),
+      confirmedBy: 'admin',
+      totalQuestions: 1,
+      numbering: 'restart',
+      subjectOrder: ['physics'],
+      samePattern: true,
+      bySubject: {
+        physics: { rows: [{ from: 17, to: 17, type: 'numerical', options: 0 }], passages: '' },
+      },
+      pattern: { rows: [{ from: 17, to: 17, type: 'numerical', options: 0 }], passages: '' },
+    },
+    questions: [
+      {
+        id: 'p17',
+        text: `${stem}\n\\includegraphics{${crop}}`,
+        subject: 'physics',
+        printedNumber: 17,
+        pyqSlot: 1,
+        questionType: 'numerical',
+        solution: 'The meter bridge balance gives the internal resistance after the null point reading.',
+        solutionSource: 'institute',
+        answerSource: 'institute',
+        typeSource: 'institute_ocr',
+        correctNumerical: 1,
+      },
+    ],
+  })
+  const { realignOfficialPyqCardsFromInstituteOcr } = await import('../src/utils/officialPyqInstituteSolutions.js')
+  const first = realignOfficialPyqCardsFromInstituteOcr(paper.id, { institute: 'FIITJEE', ocrText: ocr })
+  assert.equal(first.ok, true, first.error || 'realign ok')
+  const saved = getOfficialPyqPendingPaper(paper.id)
+  assert.match(String(saved.questions[0].text || ''), /c90fd0664ceeff73/)
+  assert.doesNotMatch(String(saved.questions[0].text || ''), /cdn\.mathpix\.com/)
+  const second = realignOfficialPyqCardsFromInstituteOcr(paper.id, { institute: 'FIITJEE', ocrText: ocr })
+  assert.equal(second.changed, 0, 'a matching booklet card is not rewritten again')
+  assert.match(String(getOfficialPyqPendingPaper(paper.id).questions[0].text || ''), /c90fd0664ceeff73/)
+})
+
+await test('booklet realign ignores a stale per-subject table when facts use one pattern (2020 P1)', async () => {
+  clearOfficialPyqPendingPapers()
+  const pad = Array.from({ length: 16 }, (_, i) => `Sol. ${(i % 4) + 1}`).join('\n')
+  const stems = {
+    physics: [
+      'A football of radius R is kept on a horizontal floor and struck by a moving ball.',
+      'A light disc made of aluminium of radius R rolls on a rough horizontal track.',
+    ],
+    chemistry: [
+      'If the distribution of molecular speeds of a gas is as shown in the figure.',
+      'Which of the following liberates oxygen gas upon hydrolysis in water.',
+    ],
+  }
+  const block = (sub) =>
+    stems[sub]
+      .map((s, i) => `\\item[] Q. ${i + 1} ${s}\n(A) one\n(B) two\n(C) three\n(D) four\nSol. A\nWorking for ${sub} question ${i + 1} from the booklet.`)
+      .join('\n')
+  const ocr = `FIITJEE SOLUTIONS TO JEE ADVANCED 2020
+\\section*{PHYSICS}
+${block('physics')}
+\\section*{CHEMISTRY}
+${block('chemistry')}
+${pad}
+${'Working line for the booklet detector. '.repeat(12)}`
+  const row = (from, to) => ({ rows: [{ from, to, type: 'single_correct', options: 4 }], passages: '' })
+  const paper = addOfficialPyqPendingPaper({
+    exam: 'jee-advanced',
+    year: 2020,
+    status: 'pending_review',
+    preparedText: ocr,
+    expectedQuestionCount: 4,
+    questions: ['physics', 'chemistry'].flatMap((sub) =>
+      stems[sub].map((text, i) => ({
+        id: `${sub}-${i + 1}`,
+        text,
+        subject: sub,
+        printedNumber: i + 1,
+        questionType: 'single_correct',
+        options: ['one', 'two', 'three', 'four'],
+        correctIndex: 0,
+        answerSource: 'institute',
+        solution: `Working for ${sub} question ${i + 1} from the booklet.`,
+        solutionSource: 'institute',
+      })),
+    ),
+  })
+  // Same-pattern facts still carry the form's old per-subject rows (1–1 each).
+  updateOfficialPyqPendingPaper(paper.id, {
+    adminFacts: {
+      version: 1,
+      confirmedAt: Date.now(),
+      confirmedBy: 'admin',
+      totalQuestions: 4,
+      numbering: 'continuous',
+      subjectOrder: ['physics', 'chemistry'],
+      samePattern: true,
+      bySubject: { physics: row(1, 1), chemistry: row(1, 1) },
+      pattern: row(1, 2),
+    },
+  })
+  const { realignOfficialPyqCardsFromInstituteOcr } = await import('../src/utils/officialPyqInstituteSolutions.js')
+  const aligned = realignOfficialPyqCardsFromInstituteOcr(paper.id, { institute: 'FIITJEE', ocrText: ocr })
+  assert.equal(aligned.ok, true, aligned.error || 'realign ok')
+  const heads = getOfficialPyqPendingPaper(paper.id).questions.map((q) => String(q.text).slice(0, 12))
+  assert.deepEqual(heads, ['A football o', 'A light disc', 'If the distr', 'Which of the'])
+})
+
+await test('booklet realign keeps a passage page crop when facts recut the paragraph (2021 P2 Q15)', async () => {
+  clearOfficialPyqPendingPapers()
+  const pad = Array.from({ length: 16 }, (_, i) => `Sol. ${(i % 4) + 1}`).join('\n')
+  const crop =
+    '/api/official-pyq/original/crops/opyq-crop-p12-bc36aeacc02aac5c.png?page=12&x0=0.3477&y0=0.2178&x1=0.6305&y1=0.3330'
+  const scan = 'https://cdn.mathpix.com/cropped/cylinder-12.jpg?height=301&width=571&top_left_y=606&top_left_x=723'
+  const passage =
+    'Paragraph. A thermally insulating cylinder has a movable partition in the middle, as shown in the figure below. Each side has one mole of an ideal gas.'
+  const ocr = `FIITJEE SOLUTIONS TO JEE ADVANCED 2021
+\\section*{PHYSICS}
+\\section*{Paragraph}
+${passage}
+![](${scan})
+\\item[] *Q. 15 The value of T_R / T_0 is
+(A) 1 (B) 2 (C) 3 (D) 4
+Sol. A
+The partition moves until the pressures are equal and the right temperature is found.
+${pad}
+${'Working line for the booklet detector. '.repeat(12)}`
+  const paper = addOfficialPyqPendingPaper({
+    exam: 'jee-advanced',
+    year: 2021,
+    status: 'pending_review',
+    preparedText: ocr,
+    expectedQuestionCount: 1,
+    adminFacts: {
+      version: 1,
+      confirmedAt: Date.now(),
+      confirmedBy: 'admin',
+      totalQuestions: 1,
+      numbering: 'restart',
+      subjectOrder: ['physics'],
+      samePattern: true,
+      bySubject: {
+        physics: { rows: [{ from: 15, to: 15, type: 'single_correct', options: 4 }], passages: '15-15' },
+      },
+      pattern: { rows: [{ from: 15, to: 15, type: 'single_correct', options: 4 }], passages: '15-15' },
+    },
+    questions: [
+      {
+        id: 'p15',
+        text: 'The value of T_R / T_0 is',
+        options: ['1', '2', '3', '4'],
+        passageText: `${passage}\n\\includegraphics{${crop}}`,
+        passageSource: 'admin_facts',
+        subject: 'physics',
+        printedNumber: 15,
+        pyqSlot: 1,
+        questionType: 'single_correct',
+        solution: 'The partition moves until the pressures are equal and the right temperature is found.',
+        solutionSource: 'institute',
+        answerSource: 'institute',
+        typeSource: 'institute_ocr',
+        correctIndex: 0,
+      },
+    ],
+  })
+  const { realignOfficialPyqCardsFromInstituteOcr } = await import('../src/utils/officialPyqInstituteSolutions.js')
+  const aligned = realignOfficialPyqCardsFromInstituteOcr(paper.id, { institute: 'FIITJEE', ocrText: ocr })
+  assert.equal(aligned.ok, true, aligned.error || 'realign ok')
+  const saved = getOfficialPyqPendingPaper(paper.id)
+  assert.match(String(saved.questions[0].passageText || ''), /bc36aeacc02aac5c/)
+  assert.doesNotMatch(String(saved.questions[0].passageText || ''), /cdn\.mathpix\.com/)
+})
+
+await test('2020 P1 FIITJEE title heading, starred numbers, and printed keys rebuild Physics first', async () => {
+  assert.equal(normalizeInstituteAnswer('25.6 (25.60 to 25.60)'), '25.6')
+  assert.equal(normalizeInstituteAnswer('3.14 (0.50 to 0.50) or (3.13 to 3.15)'), '3.14 OR [3.13 to 3.15]')
+  const text = [
+    'Note: the time allocated in Physics, Chemistry & Mathematics are 20 minutes.',
+    '\\section*{FIITJEE \\\\ SOLUTIONS TO JEE (ADVANCED) - 2020 PART I: PHYSICS}',
+    'This section contains SIX questions.',
+    '\\item[] *1. A football of radius R is kept on a hole of radius r as shown in the figure below.',
+    '(A) one (B) two (C) three (D) four',
+    'Sol. B',
+    'Physics football working is long enough to keep as a solution.',
+    '\\item[] *6 An open-ended U-tube of uniform cross-sectional area contains water and kerosene oil.',
+    '(A) one (B) two (C) three (D) four',
+    'Sol. A',
+    'Physics tube working is long enough to keep as a solution.',
+    '\\item[11] Shown in the figure is a semicircular metallic strip that has thickness t and resistivity.',
+    '(A) one (B) two (C) three (D) four',
+    'Sol. C',
+    'Physics strip working is long enough to keep as a solution.',
+    '\\item[] *13. The value of x_R in cm is ____.',
+    'Sol. 25.6 (25.60 to 25.60)',
+    'Physics scale working is long enough to keep as a solution.',
+    '\\section*{PART II: CHEMISTRY}',
+    '\\item[] *1. If the distribution of molecular speeds of a gas is as per the figure shown below.',
+    '(A) one (B) two (C) three (D) four',
+    'Sol. B',
+    'Since the graph is symmetrical about the peak, the speeds coincide.',
+    '\\item[] *9. In the reaction scheme shown below, Q, R and S are the major products.',
+    '(A) one (B) two (C) three (D) four',
+    'Sol.',
+    'B, D',
+    'Chemistry scheme working is long enough to keep as a solution.',
+    '\\section*{PART III: MATHEMATICS}',
+    '\\item[] *1. Let C1 and C2 be two biased coins. The required probability is',
+    '(A) one (B) two (C) three (D) four',
+    'Sol. B',
+    'So required probability $=$$ $$\\left($$ $$\\frac{2}{3}\\right)^{2}=\\frac{4}{9}$$',
+  ].join('\n')
+  const read = readInstituteSolutions(text, { institute: 'FIITJEE' })
+  assert.deepEqual(read.subjects, ['physics', 'chemistry', 'mathematics'])
+  assert.ok(read.entries.get('physics:1'), 'Physics Q1')
+  assert.ok(read.entries.get('physics:6'), 'starred Physics Q6 without a dot')
+  assert.ok(read.entries.get('physics:11'), 'Physics Q11 from \\item[11]')
+  assert.equal(read.entries.get('physics:13').answer, '25.6')
+  assert.equal(read.entries.get('chemistry:9').answer, 'B, D')
+  const healed = healInstituteSolutionMath(read.entries.get('mathematics:1').solution)
+  assert.equal(mathDrawFailure(healed), '', healed)
+  resetAll()
+  const paper = addOfficialPyqPendingPaper({
+    exam: 'jee-advanced',
+    year: 2020,
+    paper: 'Paper 1',
+    status: 'pending_review',
+    expectedQuestionCount: 7,
+    uploadConfirmedExpected: 7,
+    preparedText: text,
+    questions: [{ id: 'seed', text: 'seed', printedNumber: 1 }],
+  })
+  const rebuilt = rebuildOfficialPyqFromInstituteSolutionsOcr(paper.id, { institute: 'FIITJEE', ocrText: text })
+  assert.equal(rebuilt.ok, true, rebuilt.error || 'rebuild ok')
+  const qs = rebuilt.paper?.questions || []
+  const bySlot = (n) => qs.find((q) => Number(q.pyqSlot) === n) || qs[n - 1]
+  assert.equal(String(bySlot(1)?.subject || '').toLowerCase(), 'physics')
+  assert.match(String(bySlot(1)?.text || ''), /football/i)
+  assert.equal(String(bySlot(5)?.subject || '').toLowerCase(), 'chemistry')
+  assert.match(String(bySlot(5)?.text || ''), /molecular speeds/i)
+  const chemMulti = qs.find((q) => /reaction scheme/i.test(String(q?.text || '')))
+  assert.deepEqual(chemMulti?.correctIndices, [1, 3])
+  assert.equal(chemMulti?.questionType, 'multiple_correct')
+  const physNum = qs.find((q) => /value of x_R/i.test(String(q?.text || '')))
+  assert.equal(Number(physNum?.correctNumerical), 25.6)
+  assert.equal(String(qs.find((q) => /biased coins/i.test(String(q?.text || '')))?.subject || '').toLowerCase(), 'mathematics')
+})
+
+await test('2020 P1 figure-choice drawings become options, and the question figure stays on the stem', async () => {
+  const { unlabeledFigureOptions } = await import('../src/utils/instituteSolutionsMatch.js')
+  const roller = [
+    'A small roller of diameter 20 cm has an axle (see figure below on the left). The position of the scale will look like',
+    '![](https://cdn.mathpix.com/cropped/stem-left.jpg)',
+    '![](https://cdn.mathpix.com/cropped/stem-right.jpg)',
+    '![](https://cdn.mathpix.com/cropped/opt-a.jpg)',
+    '![](https://cdn.mathpix.com/cropped/opt-b.jpg)',
+    '![](https://cdn.mathpix.com/cropped/opt-c.jpg)',
+    '![](https://cdn.mathpix.com/cropped/opt-d.jpg)',
+  ].join('\n')
+  const lifted = unlabeledFigureOptions(roller)
+  assert.ok(lifted, 'six drawings split')
+  assert.equal(lifted.options.length, 4)
+  assert.match(lifted.stem, /stem-left/)
+  assert.match(lifted.stem, /stem-right/)
+  assert.doesNotMatch(lifted.stem, /opt-a/)
+  assert.match(lifted.options[1], /opt-b/)
+  const wave = [
+    'Correct shape of the emergent wavefront will be (figures are schematic)',
+    '![](https://cdn.mathpix.com/cropped/glass.jpg)',
+    '![](https://cdn.mathpix.com/cropped/wave-a.jpg)',
+    '![](https://cdn.mathpix.com/cropped/wave-b.jpg)',
+    '![](https://cdn.mathpix.com/cropped/wave-c.jpg)',
+    '![](https://cdn.mathpix.com/cropped/wave-d.jpg)',
+  ].join('\n')
+  const shapes = unlabeledFigureOptions(wave)
+  assert.ok(shapes, 'five drawings split')
+  assert.match(shapes.stem, /glass/)
+  assert.equal(shapes.options.length, 4)
+  const column = [
+    'The isomers are listed in Column-I. Choose the relationship from Column-II.',
+    '![](https://cdn.mathpix.com/cropped/given.jpg)',
+    '![](https://cdn.mathpix.com/cropped/col-p.jpg)',
+    '![](https://cdn.mathpix.com/cropped/col-q.jpg)',
+    '![](https://cdn.mathpix.com/cropped/col-r.jpg)',
+    '![](https://cdn.mathpix.com/cropped/col-s.jpg)',
+  ].join('\n')
+  assert.equal(unlabeledFigureOptions(column), null, 'column drawings are not A-D options')
+  const { visibleLatexSourceHits } = await import('../src/utils/visibleLatexSource.js')
+  const smashed = healInstituteSolutionMath(
+    'So required probability $=$\\left(\\frac{2}{3}\\right)^{2}=\\frac{20}{81}$$\n$$\n$$',
+  )
+  assert.equal(mathDrawFailure(smashed), '', smashed)
+  assert.equal(visibleLatexSourceHits(smashed).length, 0, smashed)
+  const tube = healInstituteSolutionMath(
+    'Total no. of molecules in the tube $=$\\left(\\mathrm{n}_{1} \\mathrm{~S} \\ell\\right)$$\n$$F=-$\\beta v$\n\\includegraphics{https://cdn.mathpix.com/cropped/tube.jpg}$$',
+  )
+  assert.equal(mathDrawFailure(tube), '', tube)
+  assert.equal(visibleLatexSourceHits(tube).length, 0, tube)
+})
+
+await test('2020 P2 Q26: the wide reaction scheme stays on the stem; the misread (A) graph keeps the A place', async () => {
+  const { unlabeledFigureOptions } = await import('../src/utils/instituteSolutionsMatch.js')
+  const pic = (h, w, y, x) =>
+    `![](https://cdn.mathpix.com/cropped/q26-page-14.jpg?height=${h}&width=${w}&top_left_y=${y}&top_left_x=${x})`
+  const ask = [
+    'Which of the following plots is (are) correct for the given reaction?',
+    '$\\left([\\mathrm{P}]_{0}\\right.$ is the initial concentration of P)',
+  ]
+  const schemeLine = pic(199, 912, 331, 374)
+  const graphs = [pic(317, 303, 525, 1243), pic(322, 349, 871, 446), pic(301, 431, 892, 1255)]
+  const q26 = [...ask, schemeLine, '<smiles>CC(C)C[TeH+]</smiles>', ...graphs].join('\n')
+  const lifted = unlabeledFigureOptions(q26)
+  assert.ok(lifted, 'scheme + misread A + three graphs split')
+  assert.match(lifted.stem, /given reaction/)
+  assert.match(lifted.stem, /width=912/, 'scheme stays on the stem')
+  assert.equal(lifted.options.length, 4)
+  assert.match(lifted.options[0], /<smiles>/, 'A keeps its place')
+  assert.doesNotMatch(lifted.options.join('\n'), /width=912/, 'scheme is not an option')
+  assert.match(lifted.options[1], /width=303/)
+  assert.match(lifted.options[2], /width=349/)
+  assert.match(lifted.options[3], /width=431/)
+
+  // Four same-size drawings: unchanged, all four are options.
+  const four = [...ask, pic(300, 320, 300, 300), pic(310, 330, 300, 900), pic(305, 300, 700, 300), pic(300, 340, 700, 900)].join('\n')
+  const plain = unlabeledFigureOptions(four)
+  assert.equal(plain.options.length, 4)
+  assert.match(plain.options[0], /width=320/)
+  // Wide first drawing but no SMILES slot: unchanged (no option is invented).
+  const noSlot = [...ask, schemeLine, ...graphs].join('\n')
+  assert.match(unlabeledFigureOptions(noSlot).options[0], /width=912/)
+  // Five drawings (scheme + four graphs) already keep the scheme on the stem.
+  const five = [...ask, schemeLine, pic(310, 300, 525, 374), ...graphs].join('\n')
+  const fiveLifted = unlabeledFigureOptions(five)
+  assert.match(fiveLifted.stem, /width=912/)
+  assert.match(fiveLifted.options[0], /width=300/)
+
+  // Whole institute rebuild: the card gets the scheme on its stem, B–D graphs, and answer A.
+  const text = [
+    '\\section*{FIITJEE \\\\ SOLUTIONS TO JEE (ADVANCED) - 2020 PART II: CHEMISTRY}',
+    '\\item[] *5. The major product of the given ozonolysis reaction is shown in which option?',
+    '(A) one (B) two (C) three (D) four',
+    'Sol. B',
+    'Ozonolysis working is long enough to keep as a solution here.',
+    '\\item[] *6. The correct order of acid strength of the given oxoacids is in which option?',
+    '(A) one (B) two (C) three (D) four',
+    'Sol. C',
+    'Oxoacid working is long enough to keep as a solution here.',
+    '\\item[] *7. In an experiment the pan with compound X is deflected in a magnetic field.',
+    '(A) one (B) two (C) three (D) four',
+    'Sol. A, B, C',
+    'Diamagnetic substances are repelled, so the pan is deflected upwards.',
+    '\\begin{itemize}',
+    `\\item[8.] ${q26}`,
+    'Sol. A',
+    'The order of the above reaction is one because the substrate is a tertiary halide.',
+    '\\end{itemize}',
+  ].join('\n')
+  resetAll()
+  const paper = addOfficialPyqPendingPaper({
+    exam: 'jee-advanced',
+    year: 2020,
+    paper: 'Paper 2',
+    status: 'pending_review',
+    expectedQuestionCount: 4,
+    uploadConfirmedExpected: 4,
+    preparedText: text,
+    questions: [{ id: 'seed', text: 'seed', printedNumber: 1 }],
+  })
+  const rebuilt = rebuildOfficialPyqFromInstituteSolutionsOcr(paper.id, { institute: 'FIITJEE', ocrText: text })
+  assert.equal(rebuilt.ok, true, rebuilt.error || 'rebuild ok')
+  const card = (rebuilt.paper?.questions || []).find((q) => /given reaction/.test(String(q?.text || '')))
+  assert.ok(card, 'Q26 card built')
+  assert.match(String(card.text), /width=912/, 'scheme on the stem')
+  assert.doesNotMatch((card.options || []).join('\n'), /width=912/, 'scheme not an option')
+  assert.equal((card.options || []).length, 4)
+  assert.match(String(card.options[1]), /width=303/)
+  assert.equal(card.correctIndex ?? card.correctIndices?.[0], 0)
+  resetAll()
+})
+
+await test('2020 P1 Q12 closed display is not joined onto the next $$= line', async () => {
+  const q12 =
+    'No. of molecules going across the tube per second $$=\\left(\\mathrm{svn}_{1}\\right) $$\n$$=\\left(\\mathrm{sn}_{1}\\right)\\left(\\frac{\\mathrm{S} \\Delta \\mathrm{n}}{\\beta \\ell}\\right)$$'
+  assert.equal(mathDrawFailure(q12), '', q12)
+  const cleaned = cleanInstituteSolutionBody(q12)
+  assert.equal(mathDrawFailure(cleaned), '', cleaned)
+  assert.match(cleaned, /\$\$=\\left\(\\mathrm\{svn\}_\{1\}\\right\)\s*\$\$/)
+  assert.doesNotMatch(cleaned, /\$=\$/)
+  const q9 = healInstituteSolutionMath('Moles of Sn $$\n$$=\\frac{\\mathrm{x}}{119}$$')
+  assert.doesNotMatch(q9, /\$\$\s*\n\s*\$\$=/)
+})
+
+await test('numerical range key fills the number fields and drops a leftover letter index', async () => {
+  const { repairOfficialPyqUntilQuality } = await import('../src/utils/officialPyqLocalQuality.js')
+  const paper = {
+    id: 'opyq-range-key',
+    status: 'pending_review',
+    preparedText: 'Q. 16 Consider one mole of helium.\nSol. expansion work is 1.78',
+    questions: [
+      {
+        printedNumber: 16,
+        questionNumber: 16,
+        questionType: 'numerical',
+        text: 'Consider one mole of helium gas enclosed in a container at initial pressure P1.',
+        options: [],
+        solution: 'Expansion work $$W = RT \\ln 4$$ and the accepted band is the printed range.',
+        solutionSource: 'institute',
+        typeSource: 'institute_ocr',
+        answerSource: 'from_paper',
+        answerInstitute: '[1.77 to 1.79]',
+        correctIndex: 0,
+      },
+      {
+        printedNumber: 14,
+        questionNumber: 14,
+        questionType: 'numerical',
+        text: 'When water is filled carefully in a glass one can fill it above the rim.',
+        options: [],
+        solution: '.75 (3.65 to 3.85)\nSurface tension holds the extra height.',
+        solutionSource: 'institute',
+        typeSource: 'institute_ocr',
+        answerSource: 'institute',
+        answerInstitute: '[3.65 to 3.85]',
+        correctNumerical: 3.75,
+        numericalTolerance: 0.1,
+      },
+    ],
+  }
+  const repaired = repairOfficialPyqUntilQuality(paper)
+  const q16 = repaired.paper.questions.find((q) => Number(q.printedNumber) === 16)
+  const q14 = repaired.paper.questions.find((q) => Number(q.printedNumber) === 14)
+  assert.equal(q16.correctIndex, undefined)
+  assert.equal(Number(q16.correctNumerical), 1.78)
+  assert.ok(Number(q16.numericalTolerance) > 0)
+  assert.doesNotMatch(String(q14.solution), /^\.75/)
+  assert.match(String(q14.solution), /Surface tension/)
+})
+
+await test('FIITJEE \\item[19.] 182 with no Sol. line is the integer answer (2021 P2 Math Q19)', () => {
+  const text = `\\section*{MATHEMATICS}
+\\item[18.] Let E be the ellipse. Then the maximum distance is ____
+\\item[] Sol. 4
+Working for the ellipse question is long enough to keep.
+\\item[19.] For any real number x, let [x] denote the largest integer. If I is the integral, then the value of 9I is ____
+\\item[19.] 182
+Working: I = 182/9 so 9I = 182.`
+  const read = readInstituteSolutions(text, { institute: 'FIITJEE' })
+  assert.ok(read?.entries?.get('mathematics:19'), 'Q19 is parsed')
+  assert.equal(read.entries.get('mathematics:19').answer, '182')
+  assert.match(String(read.entries.get('mathematics:19').question || ''), /value of 9I/)
+})
+
+test('2020 P2 Q33: broken $ holes, stray $$ before \\times, and bare \\mathrm{H}_{2}$$ heal cleanly', () => {
+  const raw = [
+    'P.E. =-$\\frac{K q_{1} q_{2}}{r}',
+    'P$.E. of one H - atom in ground state $=$-$ $ $ $$\\frac{\\mathrm{K}(\\mathrm{e})(\\mathrm{e})}{\\mathrm{r}}$$',
+    '$$P.E. =\\frac{-9 \\times 10^{9} \\times\\left(1.6 \\times 10^{-19}\\right)^{2}}{0.529 \\times 10^{-10}}=-43.5538 \\times 10^{-19} \\mathrm{~J} / \\text { atom }',
+    'So, P.E. of two H - atoms (or one molecules of\\mathrm{H}_{2}$$ ) $$',
+    '$$=-2 \\times 43.5538 \\times 10^{-19}=-87.106 \\times 10^{-19} \\mathrm{~J} /$$ molecule So, P.E. of one mole of \\mathrm{H}_{2}$$ molecules $$',
+    '$$=-87.106 $$\\times 10^{-19} \\times 6.023 \\times 10^{23} \\mathrm{~J}$$',
+    '$$\\begin{aligned}',
+    '& =-524.6490 \\times 10^{4} \\\\',
+    '& =-5246.49 \\mathrm{~kJ} / \\mathrm{mol}^{-1} \\\\',
+    '& \\approx-5246.50 \\mathrm{kJmol}{ }^{-1}',
+    '\\end{aligned}$$',
+  ].join('\n')
+  const healed = healInstituteSolutionMath(raw)
+  const hits = visibleLatexSourceHits(healed)
+  assert.deepEqual(hits, [], `healed Q33 solution has no visible raw LaTeX (got ${JSON.stringify(hits)})\n${healed}`)
+})
+
+/** One "(P) → …" mapping per option, with no other option's label glued in. */
+function assertMatchListOptions(options, firsts) {
+  assert.equal(options?.length, 4, JSON.stringify(options))
+  options.forEach((o, i) => {
+    const plain = String(o)
+      .replace(/\$/g, '')
+      .replace(/\\quad/g, ' ')
+      .replace(/\\mathrm\{([A-Z])\}/g, '$1')
+      .replace(/\\rightarrow/g, '→')
+      .replace(/\s+/g, ' ')
+      .trim()
+    assert.match(plain, /^\(P\)\s*→\s*\(\d\)/, `option ${'ABCD'[i]} starts with its (P) row: ${o}`)
+    assert.equal((plain.match(/\(P\)/g) || []).length, 1, `option ${'ABCD'[i]} is one mapping: ${o}`)
+    assert.match(plain, /\(S\)\s*→\s*\(\d\)\s*$/, `option ${'ABCD'[i]} ends with its (S) row: ${o}`)
+    assert.doesNotMatch(String(o), /\\item|\\(?:begin|end)\{/, `option ${'ABCD'[i]} has no list markup: ${o}`)
+    assert.match(plain, new RegExp(`^\\(P\\)\\s*→\\s*\\(${firsts[i]}\\)`))
+  })
+}
+
+await test('2024 P1 Math Q17: \\item[(A)]–(D) match-list options with no itemize are four separate options', async () => {
+  const { instituteOptionsOf } = await import('../src/utils/instituteSolutionsMatch.js')
+  const q = [
+    'Let a, b, c, d be real. Match each entry in List-I to the correct entries in List-II.',
+    '\\begin{tabular}[t]{|l|l|l|l|}',
+    '\\hline (P) & If $\\mathrm{a}=0$, then & (1) & h is one-one. \\\\',
+    '\\hline (Q) & If $\\mathrm{a}=1$, then & (2) & h is onto. \\\\',
+    '\\hline (R) & If $\\mathrm{c}=1$, then & (3) & h is differentiable on R. \\\\',
+    '\\hline (S) & If $\\mathrm{d}=1$, then & (4) & the range of h is [0, 1]. \\\\',
+    '\\hline & & (5) & the range of h is \\{0, 1\\}. \\\\',
+    '\\hline',
+    '\\end{tabular}',
+    'The correct option is:',
+    '\\item[(A)] (P) → (4) (Q) → (3) (R) → (1) (S) → (2)',
+    '\\item[(B)] (P) → (5) (Q) → (2) (R) → (4) (S) → (3)',
+    '\\item[(C)] $\\quad(\\mathrm{P}) \\rightarrow(5) \\quad(\\mathrm{Q}) \\rightarrow(3) \\quad(\\mathrm{R}) \\rightarrow(2) \\quad(\\mathrm{S}) \\rightarrow(4)$',
+    '\\item[(D)] $\\quad(\\mathrm{P}) \\rightarrow(4) \\quad(\\mathrm{Q}) \\rightarrow(2) \\quad(\\mathrm{R}) \\rightarrow(1) \\quad(\\mathrm{S}) \\rightarrow(3)$',
+  ].join('\n')
+  assertMatchListOptions(instituteOptionsOf(q), [4, 5, 5, 4])
+})
+
+await test('2024 P1 Math Q16: List-I / List-II \\item rows in the first itemize are not read as the options', async () => {
+  const { instituteOptionsOf } = await import('../src/utils/instituteSolutionsMatch.js')
+  const q = [
+    'Let the lines L1 and L2 intersect. Match each entry in List-I to the correct entries in List-II.',
+    '\\end{itemize}',
+    'List - I',
+    'List - II',
+    '\\begin{itemize}',
+    '\\item[(P)] $\\quad \\gamma$ equals',
+    '\\item[(1)] $-\\hat{\\mathrm{i}}-\\hat{\\mathrm{j}}+\\hat{\\mathrm{k}}$',
+    '\\item[(Q)] A possible choice for $\\hat{\\mathrm{n}}$ is',
+    '\\item[(2)] $\\sqrt{\\frac{3}{2}}$',
+    '\\item[(R)] $\\overrightarrow{\\mathrm{OR}_{1}}$ equals',
+    '\\item[(3)] 1',
+    '\\item[(S)] A possible value is',
+    '\\item[(4)] $\\frac{1}{\\sqrt{6}}$',
+    '\\item[(5)] $\\sqrt{\\frac{2}{3}}$',
+    '\\end{itemize}',
+    '',
+    'The correct option is:',
+    '\\begin{itemize}',
+    '\\item[(A)] (P) → (3) (Q) → (4) (R) → (1) (S) → (2)',
+    '\\item[(B)] (P) → (5) (Q) → (4) (R) → (1) (S) → (2)',
+    '\\item[(C)] (P) → (3) (Q) → (4) (R) → (1) (S) → (5)',
+    '\\item[(D)] $\\quad(\\mathrm{P}) \\rightarrow(3) \\quad(\\mathrm{Q}) \\rightarrow(1) \\quad(\\mathrm{R}) \\rightarrow(4) \\quad(\\mathrm{S}) \\rightarrow(5)$',
+    '\\end{itemize}',
+  ].join('\n')
+  assertMatchListOptions(instituteOptionsOf(q), [3, 5, 3, 3])
+})
+
+await test('2024 P1 Physics Q15: plain (A)–(D) lines after a List tabular beat the table (1)–(4) cells', async () => {
+  const { instituteOptionsOf } = await import('../src/utils/instituteSolutionsMatch.js')
+  const q = [
+    'Match the quantities mentioned in List-I with their values in List-II and choose the correct option.',
+    '\\begin{tabular}[t]{|l|l|l|l|}',
+    '\\hline (P) & The capacitance between S1 and S4 is & (1) & $3 \\mathrm{C}_{0}$ \\\\',
+    '\\hline (Q) & The capacitance with S2 shorted to S3 is & (2) & $\\mathrm{C}_{0} / 2$ \\\\',
+    '\\hline (R) & The capacitance between S1 and S3 is & (3) & $\\mathrm{C}_{0} / 3$ \\\\',
+    '\\hline (S) & The capacitance between S1 and S2 is & (4) & $2 \\mathrm{C}_{0} / 3$ \\\\',
+    '\\hline & & (5) & $2 \\mathrm{C}_{0}$ \\\\',
+    '\\hline',
+    '\\end{tabular}',
+    '(A) P → 3; Q → 2; R → 4; S → 5',
+    '(B) P → 2; Q → 3; R → 2; S → 1',
+    '(C) P → 3; Q → 2; R → 4; S → 1',
+    '(D) P → 3; Q → 2; R → 2; S → 5',
+    '\\end{itemize}',
+  ].join('\n')
+  assert.deepEqual(instituteOptionsOf(q), [
+    'P → 3; Q → 2; R → 4; S → 5',
+    'P → 2; Q → 3; R → 2; S → 1',
+    'P → 3; Q → 2; R → 4; S → 1',
+    'P → 3; Q → 2; R → 2; S → 5',
+  ])
+})
+
+await test('statements (A)–(D) with "(1) A and B only" choices keep the digit options', async () => {
+  const { instituteOptionsOf } = await import('../src/utils/instituteSolutionsMatch.js')
+  const q = [
+    'Given below are four statements.',
+    '(A) Statement about alpha.',
+    '(B) Statement about beta.',
+    '(C) Statement about gamma.',
+    '(D) Statement about delta.',
+    'Choose the correct answer from the options given below:',
+    '(1) A and B only',
+    '(2) B and C only',
+    '(3) C and D only',
+    '(4) A and D only',
+  ].join('\n')
+  assert.deepEqual(instituteOptionsOf(q), ['A and B only', 'B and C only', 'C and D only', 'A and D only'])
+})
+
+await test('2024 P1 Chem Q3: two stem SMILES then four trailing SMILES become options A–D', async () => {
+  const { unlabeledFigureOptions } = await import('../src/utils/instituteSolutionsMatch.js')
+  const q = [
+    'Aspartame, an artificial sweetener, is a dipeptide aspartyl phenylalanine methyl ester. The structure of aspartame is',
+    'Structure of phenylalanine and aspartic acid are given below.',
+    '<smiles>N[C@H](Cc1ccccc1)C(=O)O</smiles>',
+    '',
+    'Phenylalanine',
+    '<smiles>N[C@@H](CC(=O)O)C(=O)O</smiles>',
+    '',
+    'Aspartic acid',
+    '<smiles>COC(=O)[C@H](Cc1ccccc1)NC(=O)C[C@H](N)C(=O)O</smiles>',
+    '<smiles>COC(=O)[C@H](Cc1ccccc1)NC(=O)[C@H](N)CC(=O)O</smiles>',
+    '<smiles>COC(=O)[C@H](CC(=O)O)NC(=O)[C@@H](N)Cc1ccccc1</smiles>',
+    '<smiles>COC(=O)C[C@H](N)C(=O)N[C@@H](Cc1ccccc1)C(=O)O</smiles>',
+    '\\end{itemize}',
+  ].join('\n')
+  const lifted = unlabeledFigureOptions(q)
+  assert.ok(lifted, 'four trailing SMILES are read as options')
+  assert.equal(lifted.options.length, 4)
+  lifted.options.forEach((o) => assert.match(o, /^<smiles>COC\(=O\)[^<]+<\/smiles>$/))
+  assert.match(lifted.stem, /Phenylalanine/)
+  assert.match(lifted.stem, /Aspartic acid/)
+  assert.doesNotMatch(lifted.stem, /COC\(=O\)/)
+  const compounds = [
+    'The correct order of acidity for the following compounds is',
+    '<smiles>O=C(O)c1c(O)cccc1O</smiles>',
+    'I',
+    '<smiles>O=C(O)c1ccccc1O</smiles>',
+    'II',
+    '<smiles>O=C(O)c1cccc(O)c1</smiles>',
+    'III',
+    '<smiles>O=C(O)c1ccc(O)cc1</smiles>',
+    'IV',
+  ].join('\n')
+  assert.equal(unlabeledFigureOptions(compounds), null, 'four labelled compounds are the question (2016 P2 Q23)')
+  assert.equal(unlabeledFigureOptions(compounds.replace(/\n(?:I{1,3}|IV)(?=\n|$)/g, '')), null, 'four structures alone stay on the stem')
+})
+
+await test('2024 P1 Chem Q4: "\\section*{Ans. (C) \\\\ Sol.}" is the key, not text glued onto option D', () => {
+  const text = [
+    '\\section*{CHEMISTRY}',
+    '\\item[Q.] 3 Pick the option. Working text is long enough here.',
+    '\\begin{itemize}',
+    '\\item[(A)] one',
+    '\\item[(B)] two',
+    '\\item[(C)] three',
+    '\\item[(D)] four',
+    '\\end{itemize}',
+    'Ans. (B)',
+    'Sol. The structure is the second one, as the working shows.',
+    '\\begin{itemize}',
+    '\\item[Q.] 4 Among the following options, select the option in which each complex in Set-I shows geometrical isomerism.',
+    '\\begin{itemize}',
+    '\\item[(A)] Set - I: $\\left[\\mathrm{Ni}(\\mathrm{CO})_{4}\\right]$',
+    '\\item[(B)] Set - I: $\\left[\\mathrm{PdCl}_{2}\\right]$',
+    '\\item[(C)] Set - I: $\\left[\\mathrm{Co}(\\mathrm{en})_{2} \\mathrm{Cl}_{2}\\right]$',
+    '\\item[(D)] Set - II: $\\left[\\mathrm{Cr}\\left(\\mathrm{H}_{2} \\mathrm{O}\\right)_{6}\\right] \\mathrm{Cl}_{3}$',
+    '\\end{itemize}',
+    '\\end{itemize}',
+    '',
+    '\\section*{Ans. (C) \\\\ Sol.}',
+    'The complexes in Set-II are ionization isomers, so the working picks option C.',
+    '\\item[Q.] 5 Next question text that is long enough to start a new block.',
+    '(A) one (B) two (C) three (D) four',
+    'Ans. A',
+    'Sol. Working for the next question.',
+  ].join('\n')
+  const read = readInstituteSolutions(text, { institute: 'Official JEE Advanced archive' })
+  const q4 = read?.entries?.get('chemistry:4')
+  assert.ok(q4, 'Chem Q4 is read')
+  assert.equal(q4.answer, 'C')
+  assert.match(q4.solution, /ionization isomers/)
+  assert.doesNotMatch(q4.question, /Ans\./)
+})
+
+await test('2024 P1 booklet match lists: \\item rows and a one-page tabular become List-I / List-II on the card', async () => {
+  resetAll()
+  const mathPad = Array.from({ length: 12 }, (_, i) => [
+    `\\item[Q.] ${i + 1} Find the value of the expression number ${i + 1} in this question.`,
+    `Ans. ${(i % 9) + 1}`,
+    `Sol. Working for question ${i + 1} is long enough to keep as a solution.`,
+  ].join('\n')).join('\n')
+  const ocr = [
+    'JEE ADVANCED 2024 PAPER 1 SOLUTIONS',
+    '\\section*{MATHEMATICS}',
+    mathPad,
+    '\\item[Q.] 13 Let the straight line touch a circle with centre $(0, \\alpha)$ and radius r.',
+    'Match each entry in List-I to the correct entries in List-II.',
+    'List - I',
+    '\\begin{tabular}[t]{|l|l|l|l|}',
+    '\\hline (P) & $\\alpha$ equals & (1) & (-2, 4) \\\\',
+    '\\hline (Q) & r equals & (2) & $\\sqrt{5}$ \\\\',
+    '\\hline (R) & $\\mathrm{A}_{1}$ equals & (3) & (-2, 6) \\\\',
+    '\\hline (S) & $\\mathrm{B}_{1}$ equals & (4) & 5 \\\\',
+    '\\hline & & (5) & $(2,4)$ \\\\',
+    '\\hline',
+    '\\end{tabular}',
+    'The correct option is:',
+    '\\begin{itemize}',
+    '\\item[(A)] (P) → (4) (Q) → (2) (R) → (1) (S) → (3)',
+    '\\item[(B)] (P) → (2) (Q) → (4) (R) → (1) (S) → (3)',
+    '\\item[(C)] (P) → (4) (Q) → (2) (R) → (5) (S) → (3)',
+    '\\item[(D)] (P) → (2) (Q) → (4) (R) → (3) (S) → (5)',
+    '\\end{itemize}',
+    '',
+    'Ans. C',
+    'Sol. The working gives alpha = 5 and r = root 5, so the circle points follow.',
+    '\\item[Q.] 14 Let the lines L1 and L2 intersect at R1 with a unit normal n.',
+    'Match each entry in List-I to the correct entries in List-II.',
+    '\\end{itemize}',
+    '',
+    'List - I',
+    'List - II',
+    '\\begin{itemize}',
+    '\\item[(P)] $\\quad \\gamma$ equals',
+    '\\item[(1)] $-\\hat{\\mathrm{i}}-\\hat{\\mathrm{j}}+\\hat{\\mathrm{k}}$',
+    '\\item[(Q)] A possible choice for $\\hat{\\mathrm{n}}$ is',
+    '\\item[(2)] $\\sqrt{\\frac{3}{2}}$',
+    '\\item[(R)] $\\overrightarrow{\\mathrm{OR}_{1}}$ equals',
+    '\\item[(3)] 1',
+    '\\item[(S)] A possible value of the dot product is',
+    '\\item[(4)] $\\frac{1}{\\sqrt{6}}$',
+    '\\item[(5)] $\\sqrt{\\frac{2}{3}}$',
+    '\\end{itemize}',
+    '',
+    'The correct option is:',
+    '\\begin{itemize}',
+    '\\item[(A)] (P) → (3) (Q) → (4) (R) → (1) (S) → (2)',
+    '\\item[(B)] (P) → (5) (Q) → (4) (R) → (1) (S) → (2)',
+    '\\item[(C)] (P) → (3) (Q) → (4) (R) → (1) (S) → (5)',
+    '\\item[(D)] (P) → (3) (Q) → (1) (R) → (4) (S) → (5)',
+    '\\end{itemize}',
+    '',
+    'Ans. C',
+    'Sol. The working gives gamma = 1 and the normal from the cross product.',
+  ].join('\n')
+  const paper = addOfficialPyqPendingPaper({
+    exam: 'jee-advanced',
+    year: 2024,
+    paper: 'Paper 1',
+    status: 'pending_review',
+    expectedQuestionCount: 14,
+    uploadConfirmedExpected: 14,
+    preparedText: ocr,
+    questions: [{ id: 'seed', text: 'seed', printedNumber: 1 }],
+  })
+  const rebuilt = rebuildOfficialPyqFromInstituteSolutionsOcr(paper.id, { institute: 'Official JEE Advanced archive', ocrText: ocr })
+  assert.equal(rebuilt.ok, true, rebuilt.error || 'rebuild ok')
+  const qs = rebuilt.paper?.questions || []
+  const circle = qs.find((q) => /touch a circle/.test(String(q?.text || '')))
+  const lines = qs.find((q) => /lines L1 and L2/.test(String(q?.text || '')))
+  assert.ok(circle && lines, 'both match-list cards are built')
+  for (const [card, rowP, rowFive] of [
+    [circle, /\(P\) \$\\alpha\$ equals/, /\(5\) \$\(2,4\)\$/],
+    [lines, /\(P\) \$\\quad \\gamma\$ equals/, /\(5\) \$\\sqrt\{\\frac\{2\}\{3\}\}\$/],
+  ]) {
+    const text = String(card.text)
+    assert.doesNotMatch(text, /\\begin\{tabular\}|\\item\b|\\hline/, text)
+    assert.match(text, /List-I\n/, text)
+    assert.match(text, /List-II\n/, text)
+    assert.match(text, rowP, text)
+    assert.match(text, rowFive, text)
+    assert.equal(card.options?.length, 4)
+    assert.equal(card.correctIndex, 2)
+  }
+  assert.ok(String(circle.text).indexOf('(S)') < String(circle.text).indexOf('\nList-II\n'), String(circle.text))
+  assert.doesNotMatch(String(lines.text), /\(1\)[^\n]*\n\(Q\)/, 'List-I and List-II rows are not interleaved')
+})
+
 resetAll()
 if (failed) {
   console.error(`\n${failed} institute solutions test(s) failed`)

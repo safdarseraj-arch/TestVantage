@@ -46,6 +46,13 @@ async function boot() {
     return
   }
 
+  try {
+    const { installAppErrorRuntimeHandlers } = await import('./utils/appErrorLog.js')
+    installAppErrorRuntimeHandlers()
+  } catch {
+    /* error log is optional at boot */
+  }
+
   if (redirectLocalhostTo127()) return
 
   // Must finish before any student page reads PYQ: papers published before Approve

@@ -110,7 +110,7 @@ function cardText(q) {
 /** 'choice' for option letters, 'number' for a value, '' when unknown ("3" may name option 3). @param {unknown} answer */
 function answerKind(answer) {
   const a = String(answer ?? '').trim()
-  if (!a || /^[1-4]$/.test(a)) return ''
+  if (!a || /^[1-4]$/.test(a) || a === 'Bonus') return ''
   return /^[A-H](?:, [A-H])*$/.test(a) ? 'choice' : 'number'
 }
 
@@ -286,24 +286,111 @@ export function matchInstituteEntries(cards, read, opts = {}) {
  * @param {unknown} question
  * @returns {string[] | null}
  */
+/**
+ * Mathpix sometimes parks (D) after \\end{itemize} while (A)–(C) stay inside
+ * (2021 P1 Math Q11). Fill empty letter slots from that trailing run.
+ * @param {string} text
+ * @param {string[]} out length-4 option slots
+ */
+function mergeTrailingLetterOptions(text, out) {
+  const next = out.slice()
+  const endAt = text.search(/\\end\{(?:enumerate|itemize)\}/i)
+  if (endAt < 0) return next
+  let rest = text.slice(endAt).replace(/^(?:\s*\\end\{(?:enumerate|itemize)\})+/i, '')
+  // Stop before Sol. / Ans. so solution text never becomes option D.
+  const solAt = rest.search(/(?:^|\n)\s*(?:\\item\s*\[\s*)?(?:Sol\.|Ans\.|Answer\b)/i)
+  if (solAt >= 0) rest = rest.slice(0, solAt)
+  for (const m of rest.matchAll(/(?:^|[\s$}])\(\s*([A-Da-d])\s*\)[ \t]*/g)) {
+    const idx = m[1].toUpperCase().charCodeAt(0) - 65
+    if (idx < 0 || idx > 3 || String(next[idx] ?? '').trim()) continue
+    const from = /** @type {number} */ (m.index) + m[0].length
+    const rel = rest.slice(from)
+    const stop = rel.search(/(?:^|[\s])\(\s*[A-Da-d]\s*\)|\\begin\{|\\item\s*\[/i)
+    const body = rel
+      .slice(0, stop >= 0 ? stop : undefined)
+      .replace(/\\end\{(?:itemize|enumerate)\}\s*$/i, '')
+      .trim()
+    if (body) next[idx] = body
+  }
+  return next
+}
+
+/**
+ * The last complete (A)–(D) run printed at line starts ("\item[(A)] …" or "(A) …"), or null.
+ * A match-list question prints its List-II as "(1)"–"(5)" items or table cells before the
+ * options (2024 P1 Math Q16/Q17, Physics Q15); those must not be read as the options.
+ * Null when a line-start "(1)"–"(4)" run follows, so statements (A)–(D) with
+ * "(1) A and B only" choices keep their digit options.
+ * `start` is where the (A) line begins.
+ * @param {unknown} question
+ * @returns {{ start: number, options: string[] } | null}
+ */
+export function lineLabelledLetterOptions(question) {
+  const text = String(question ?? '')
+  const labelRe = /(?:^|\n)[ \t]*(?:\\item\s*\[\s*)?\(\s*([A-Da-d])\s*\)(?:\s*\])?[ \t]*/g
+  const labels = [...text.matchAll(labelRe)]
+  let start = -1
+  for (let i = labels.length - 4; i >= 0; i -= 1) {
+    if (labels.slice(i, i + 4).every((m, k) => m[1].toUpperCase() === 'ABCD'[k])) {
+      start = i
+      break
+    }
+  }
+  if (start < 0) return null
+  const run = labels.slice(start, start + 4)
+  const lastAt = /** @type {number} */ (run[3].index) + run[3][0].length
+  const after = text.slice(lastAt)
+  if (/(?:^|\n)[ \t]*(?:\\item\s*\[\s*)?\(\s*[1-4]\s*\)/.test(after.replace(/^[^\n]*/, ''))) return null
+  const out = run.map((m, k) => {
+    const from = /** @type {number} */ (m.index) + m[0].length
+    let body = k < 3 ? text.slice(from, /** @type {number} */ (run[k + 1].index)) : text.slice(from)
+    if (k === 3) {
+      const stop = body.search(
+        /\n\s*(?:\\item\s*\[[^\]]*\]\s*)?(?:Sol\.|Ans\.|Answer\b)|\\(?:begin|end)\{(?:itemize|enumerate)\}|\n\s*\\item\b/i,
+      )
+      if (stop >= 0) body = body.slice(0, stop)
+    }
+    return body
+      .replace(/(?:\s*\\(?:end|begin)\{(?:itemize|enumerate)\})+\s*$/i, '')
+      .trim()
+  })
+  if (!out.every(Boolean)) return null
+  return { start: /** @type {number} */ (run[0].index) + (run[0][0].startsWith('\n') ? 1 : 0), options: out }
+}
+
 export function instituteOptionsOf(question) {
   const text = String(question ?? '')
+  const lettered = lineLabelledLetterOptions(text)
+  if (lettered) return lettered.options
   const env = text.match(/\\begin\{(?:enumerate|itemize)\}([\s\S]*?)\\end\{(?:enumerate|itemize)\}/)
   if (env) {
     // Prefer labelled items "\item[(1)] …" / "\item[(A)] …" so a missing (1) still lands in the right slot.
     /** @type {(string | null)[]} */
     const byLabel = []
     let labelled = 0
-    for (const m of env[1].matchAll(/\\item\s*\[\s*\(\s*([A-Da-d]|[1-4])\s*\)\s*\]\s*([\s\S]*?)(?=\\item\b|\\end\{|$)/g)) {
+    // Stop at the next \\item or \\end{itemize|enumerate} — never at \\end{array}
+    // inside a matrix option (2021 P1 Math Q11 option A).
+    for (const m of env[1].matchAll(
+      /\\item\s*\[\s*\(\s*([A-Da-d]|[1-4])\s*\)\s*\]\s*([\s\S]*?)(?=\\item\b|\\end\{(?:itemize|enumerate)\}|$)/g,
+    )) {
       const idx = /\d/.test(m[1]) ? Number(m[1]) - 1 : m[1].toUpperCase().charCodeAt(0) - 65
       if (idx < 0 || idx > 3) continue
-      byLabel[idx] = String(m[2] ?? '')
+      const body = String(m[2] ?? '')
         .replace(/\\end\{(?:itemize|enumerate)\}\s*$/i, '')
         .trim()
+      // A repeated label (2021 P2 Physics Q3 prints (C) twice) goes in the next empty slot.
+      let slot = idx
+      if (String(byLabel[slot] ?? '').trim()) {
+        slot = byLabel.findIndex((value, i) => i > idx && !String(value ?? '').trim())
+        if (slot < 0) slot = [0, 1, 2, 3].find((i) => !String(byLabel[i] ?? '').trim()) ?? -1
+      }
+      if (slot < 0 || slot > 3) continue
+      byLabel[slot] = body
       labelled += 1
     }
     if (labelled >= 2) {
-      const out = [0, 1, 2, 3].map((i) => String(byLabel[i] ?? '').trim())
+      let out = [0, 1, 2, 3].map((i) => String(byLabel[i] ?? '').trim())
+      out = mergeTrailingLetterOptions(text, out)
       // Keep empty slots so Ans. (2)/(3)/(4) still map to the right index when Mathpix skipped (1).
       if (out.filter(Boolean).length >= 2) return out
     }
@@ -316,7 +403,12 @@ export function instituteOptionsOf(question) {
           .trim(),
       )
       .filter(Boolean)
-    if (items.length >= 2 && items.length <= 5) return items
+    if (items.length >= 2 && items.length <= 5) {
+      const padded = [0, 1, 2, 3].map((i) => String(items[i] ?? '').trim())
+      const merged = mergeTrailingLetterOptions(text, padded)
+      if (merged.filter(Boolean).length > items.length) return merged
+      return items
+    }
   }
   /** @type {RegExpMatchArray[]} */
   let run = []
@@ -393,11 +485,190 @@ export function instituteOptionOrder(question, cardOptions) {
   return order.every((j) => j >= 0) && new Set(order).size === order.length ? { order } : null
 }
 
+/** Mathpix crop size from its link ("…?height=199&width=912…"); null when the link has none. */
+function mathpixFigureSize(url) {
+  const s = String(url ?? '')
+  const w = Number(s.match(/[?&]width=(\d+)/)?.[1])
+  const h = Number(s.match(/[?&]height=(\d+)/)?.[1])
+  return w > 0 && h > 0 ? { w, h } : null
+}
+
+/**
+ * A wide reaction scheme under the ask, then a lone SMILES line where Mathpix misread graph (A),
+ * then the three other graphs (2020 P2 Chem Q26). The scheme stays on the stem; the SMILES line
+ * holds the (A) place so B–D keep their letters. Null for any other shape.
+ * @param {string} text @param {RegExpMatchArray[]} figs exactly four pictures
+ * @returns {{ stem: string, options: string[] } | null}
+ */
+function schemeThenMisreadOption(text, figs) {
+  const sizes = figs.map((m) => mathpixFigureSize(m[1] || m[2]))
+  if (sizes.some((s) => !s)) return null
+  const [wide, ...graphs] = sizes
+  const widestGraph = Math.max(...graphs.map((s) => s.w))
+  if (wide.w / wide.h < 3 || wide.w < widestGraph * 1.8) return null
+  if (graphs.some((s) => s.w / s.h > 2)) return null
+  const schemeEnd = (figs[0].index ?? 0) + figs[0][0].length
+  const between = text.slice(schemeEnd, figs[1].index ?? 0)
+  const codes = between.match(/<smiles\b[^>]*>[\s\S]*?<\/smiles>/gi) || []
+  if (codes.length !== 1) return null
+  if (/[A-Za-z]{3,}/.test(between.replace(codes[0], ' '))) return null
+  const ask = text.slice(0, figs[0].index ?? 0).replace(/\\(?:begin|end)\{(?:itemize|enumerate)\}/gi, ' ')
+  if (ask.trim().length < 20) return null
+  const tail = text.slice((figs[3].index ?? 0) + figs[3][0].length)
+  if (/[A-Za-z]{4,}/.test(tail.replace(/\\(?:begin|end)\{(?:itemize|enumerate)\}/gi, ' ').replace(/\$[^$]*\$/g, ' '))) return null
+  const stem = text
+    .slice(0, schemeEnd)
+    .replace(/\\(?:begin|end)\{(?:itemize|enumerate)\}\s*$/i, '')
+    .trim()
+  const options = [codes[0].trim(), ...figs.slice(1).map((m) => `\\includegraphics{${m[1] || m[2]}}`)]
+  return { stem, options }
+}
+
+/**
+ * Four unlabeled reaction drawings under the ask are the printed options (2021 P2 Chem Q1).
+ * A labelled (A)–(D) list is left to {@link instituteOptionsOf}.
+ * @param {unknown} question
+ * @returns {{ stem: string, options: string[] } | null}
+ */
+export function unlabeledFigureOptions(question) {
+  const text = String(question ?? '')
+  if (!text.trim()) return null
+  if (/\\item\s*\[\s*\(?\s*[A-Da-d1-4]\s*\)?\s*\]/.test(text)) return null
+  if (/(?:^|\n)\s*\(\s*[A-Da-d]\s*\)\s+\S/.test(text)) return null
+  // Column drawings are the printed lists, not A–D figure options (2020 P1 Chem Q6).
+  if (/\bColumn\s*[-–]?\s*I\b/i.test(text) && /\bColumn\s*[-–]?\s*II\b/i.test(text)) return null
+  const figRe = /!\[[^\]]*\]\((https?:\/\/[^)\s]+)\)|\\includegraphics(?:\[[^\]]*\])?\{([^}]+)\}/g
+  const figs = [...text.matchAll(figRe)]
+  // Four drawings are the options. A question drawing plus four option drawings
+  // (2020 P1 Physics Q5) or two question drawings plus four options (Q3) still
+  // leaves the last four as A–D.
+  if (figs.length < 4 || figs.length > 6) {
+    // 2024 P1 Chem Q3: 2 stem <smiles> + 4 trailing option <smiles> with no A–D labels.
+    // Four structures alone are the question's compounds when the choices are text
+    // ("I > II > III > IV", 2016 P2 Q23), and an I–IV label between them names a compound.
+    const smiles = [...text.matchAll(/<smiles>[\s\S]*?<\/smiles>/gi)]
+    const romanLabelBetween = (from, to) => /(?:^|\n)[ \t]*\(?\s*(?:I{1,3}|IV)\s*\)?[ \t]*(?=\n|$)/.test(text.slice(from, to))
+    if (smiles.length >= 5 && smiles.length <= 6) {
+      const optSmiles = smiles.slice(-4)
+      const firstS = optSmiles[0].index ?? -1
+      const lastS = optSmiles[3]
+      if (romanLabelBetween(firstS, (lastS.index ?? 0) + lastS[0].length)) return null
+      const afterS = text
+        .slice((lastS.index ?? 0) + lastS[0].length)
+        .replace(/\\(?:begin|end)\{(?:itemize|enumerate)\}/gi, ' ')
+        .replace(/\$[^$]*\$/g, ' ')
+        .replace(/[^A-Za-z]+/g, ' ')
+        .trim()
+      if (firstS >= 20 && !/[A-Za-z]{4,}/.test(afterS)) {
+        const stemS = text
+          .slice(0, firstS)
+          .replace(/\\(?:begin|end)\{(?:itemize|enumerate)\}\s*$/i, '')
+          .trim()
+        if (stemS.length >= 20) {
+          return { stem: stemS, options: optSmiles.map((m) => m[0]) }
+        }
+      }
+    }
+    return null
+  }
+  const scheme = figs.length === 4 ? schemeThenMisreadOption(text, figs) : null
+  if (scheme) return scheme
+  const optionFigs = figs.length === 4 ? figs : figs.slice(-4)
+  const first = optionFigs[0].index ?? -1
+  if (first < 12) return null
+  const last = optionFigs[3]
+  const after = text.slice((last.index ?? 0) + last[0].length)
+  const afterPlain = after
+    .replace(/\\(?:begin|end)\{(?:itemize|enumerate)\}/gi, ' ')
+    .replace(/\$[^$]*\$/g, ' ')
+    .replace(/[^A-Za-z]+/g, ' ')
+    .trim()
+  if (figs.length !== 4 && /[A-Za-z]{4,}/.test(afterPlain)) return null
+  const stem = text
+    .slice(0, first)
+    .replace(/\\(?:begin|end)\{(?:itemize|enumerate)\}\s*$/i, '')
+    .trim()
+  if (stem.length < 20) return null
+  const options = optionFigs.map((m) => `\\includegraphics{${m[1] || m[2]}}`)
+  return { stem, options }
+}
+
 /**
  * The institute's option answer in the card's order ("C" → "A", "(3)" read as option 3); ''
  * when an option has no place.
  * @param {string} answer normalised ("A, C" or "3") @param {number[]} order
  */
+function optionPlain(value) {
+  return String(value ?? '')
+    .replace(/\s+/g, ' ')
+    .trim()
+}
+
+/**
+ * Rebuild options the scan split or glued. Uses only pieces already on the card.
+ * Returns a new array when something changed, else null.
+ * @param {unknown} options
+ */
+export function repairInstituteCardOptions(options) {
+  const opts = (Array.isArray(options) ? options : []).map((o) => String(o ?? ''))
+  if (opts.filter((o) => o.trim()).length < 2) return null
+  const next = opts.slice()
+  let changed = false
+  for (let i = 0; i < next.length; i += 1) {
+    let body = next[i].trim()
+    if (!body) continue
+    for (let j = 0; j < next.length; j += 1) {
+      if (i === j) continue
+      const other = next[j].trim()
+      if (other.length < 12 || body === other) continue
+      const compactBody = body.replace(/\s+/g, ' ').trim()
+      const compactOther = other.replace(/\s+/g, ' ').trim()
+      if (compactBody.endsWith(compactOther) && compactBody !== compactOther) {
+        const cut = body.toLowerCase().lastIndexOf(other.toLowerCase())
+        body = (cut > 0 ? body.slice(0, cut) : body.slice(0, body.length - other.length)).trim()
+        next[i] = body
+        changed = true
+      }
+    }
+  }
+  for (let i = 0; i < next.length - 1; i += 1) {
+    const cur = next[i]
+    const nxt = next[i + 1]
+    const done = cur.match(/([\s\S]*?=\s*-?\d+)\s*\$?\s*\n+([\s\S]+)$/)
+    if (!done) continue
+    const leftover = done[2].trim()
+    if (leftover.length < 4 || leftover.length > 90) continue
+    const smashedZero = /\\frac\s*\{\s*0\s*\}/.test(nxt)
+    const leftoverHasSin = /\\sin/.test(leftover)
+    if (smashedZero && leftoverHasSin && /\\int/.test(`${leftover}\n${nxt}`)) {
+      next[i] = /\$\s*$/.test(cur.slice(0, done[1].length + 2)) || /\$/.test(done[1])
+        ? `${done[1].trim().replace(/\$\s*$/, '')}$`
+        : done[1].trim()
+      const intBit =
+        (nxt.match(
+          /(?:\\mathrm\{x\}|x)\s*\\int(?:\^\s*(?:\{?\\mathrm\{x\}\}?|x)|_\{?0\}?\^\{?\\?m?a?t?h?r?m?\{?x\}?\})?[\s\S]*?(?:\\mathrm\{f\}|f)\s*(?:\(|\\left\()[\s\S]*?(?:\\mathrm\{d\}|d)\s*(?:t|\\mathrm\{t\})/,
+        ) || [])[0] ||
+        (nxt.match(/(?:\\mathrm\{x\}|x)\s*\\int[\s\S]*?(?:d\s*t|\\mathrm\{d\}\s*t)/) || [])[0] ||
+        ''
+      let integrand = intBit.replace(/^(?:\\mathrm\{x\}|x)\s*/, '').replace(/\\int\s*\^\s*(?:\{\s*(?:\\mathrm\{x\}|x)\s*\}|x)/, '\\int_{0}^{x}')
+      if (/\\mathrm\{[a-z]+\s*$/i.test(integrand)) integrand += '}'
+      const numerator = `\\sin x ${integrand || '\\int_{0}^{x} f(t) dt'}`.replace(/\s+/g, ' ').trim()
+      const rebuilt = nxt
+        .replace(/\\frac\s*\{\s*0\s*\}\s*\{/, () => `\\frac{${numerator}}{`)
+        .replace(/\n+[\s\S]*$/, '')
+        .trim()
+      next[i + 1] = rebuilt.startsWith('$') && !rebuilt.endsWith('$') ? `${rebuilt}$` : rebuilt
+      changed = true
+      continue
+    }
+    if (optionPlain(nxt).includes(optionPlain(leftover)) || leftover.split(/\s+/).some((w) => w.length > 2 && nxt.includes(w))) {
+      next[i] = done[1].trim()
+      changed = true
+    }
+  }
+  return changed ? next : null
+}
+
 export function mapInstituteAnswerLetters(answer, order) {
   const a = String(answer ?? '').trim()
   const letters = /^[1-4]$/.test(a) ? [LETTERS[Number(a) - 1]] : a.match(/[A-H]/g) || []

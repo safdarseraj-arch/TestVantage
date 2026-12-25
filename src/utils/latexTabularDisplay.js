@@ -957,6 +957,16 @@ function reactionPartsFromItem(raw) {
 export function alignReactantLeftReactions(text) {
   const src = String(text ?? '')
   if (!src.trim() || !/\(\s*[1-5]\s*\)/.test(src)) return src
+  // Match List-I/II tables already draw as tabular (P–S × 1–5). Injecting
+  // reaction-align HTML into those cells leaves smashed dollars after
+  // sanitize / convertLatexTabularToArray (2023 P1 Q51 cut-off fraction).
+  if (
+    /\\begin\{tabular\}/i.test(src) &&
+    (/(?:List|Column)\s*[-–]?\s*I{1,2}\b/i.test(src) || /\\multicolumn\b/i.test(src)) &&
+    (src.match(/\(\s*[PQRS]\s*\)/g) || []).length >= 2
+  ) {
+    return src
+  }
   const parts = src.split(/(?=\(\s*[1-5]\s*\))/)
   let changed = false
   const out = parts.map((part) => {

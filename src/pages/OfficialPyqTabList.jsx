@@ -229,7 +229,7 @@ function OfficialPyqTabList({
                             onQualityFix(p)
                           }}
                         >
-                          {qualityBusyId === paperKey ? 'Checking…' : 'Run quality check and fix'}
+                          {qualityBusyId === paperKey ? 'Checking…' : 'Run quality check and fix (Q + solutions)'}
                         </button>
                       ) : null}
                       {onDelete ? (

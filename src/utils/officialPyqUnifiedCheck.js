@@ -13,6 +13,8 @@ import {
   factTypeOfCard,
   isMatrixGridCard,
 } from './matrixGridPyq.js'
+import { solutionIsOnlyPrintedKeyLine } from './printedAnswerKey.js'
+import { repairInstituteCardOptions } from './instituteSolutionsMatch.js'
 
 const OPENING = /^Then\b/
 
@@ -97,6 +99,8 @@ function cardHasFigure(q) {
   if (String(q?.questionImage ?? '').trim()) return true
   const blob = `${cardBlob(q)}\n${String(q?.passageText ?? '')}`
   if (/\\includegraphics|!\[[^\]]*\]\([^)]+\)|cdn\.mathpix/i.test(blob)) return true
+  // A printed reaction equation on the card is the scheme (2021 P2 Chem Q14 / Q22).
+  if (/\\xrightarrow|\\longrightarrow/.test(blob)) return true
   try {
     return /sheet-config|data-sheet|<svg\b/i.test(prepareTextForMathTextDisplay(String(q?.text ?? '')))
   } catch {
@@ -104,9 +108,74 @@ function cardHasFigure(q) {
   }
 }
 
-/** Where one question's scan text ends: the next Q number, a section heading, the next stem/paragraph, the printed "Answer: [0.7 to 0.8]" / "Ans. +1" key, Sol., or a starred next item (*86.). */
+/**
+ * Mathpix often dumps "(iii) …" on its own line after a \\xrightarrow that only
+ * holds (i)/(ii). That left-wraps under Styrene/P on screen (2023 P1 Q37). A page
+ * crop of the printed scheme is preferred; otherwise foldOrphanedReactionIiiSteps
+ * must have already stacked (iii) under the arrow.
+ */
+function orphanedReactionIiiLeftWrap(text) {
+  const t = String(text ?? '')
+  if (!/\\xrightarrow\b/.test(t)) return false
+  if (/\/api\/official-pyq\/original\/crops\//i.test(t)) return false
+  // Bare "(iii) …" line still outside any arrow stack (fold should have removed these).
+  if (!/(?:^|\n)\s*\(\s*iii\s*\)\s*(?:\$|\\mathrm|\\ce|\\text|[A-Za-z])/im.test(t)) return false
+  return /\\xrightarrow\s*\[[^\]]*\(\s*ii\s*\)/i.test(t)
+}
+
+/**
+ * Styrene / P–Q / R–S scheme split into 3+ orphan $$ rows (paper prints two).
+ * Prefer a page crop; otherwise foldStyreneSchemeToTwoLines should have joined them.
+ */
+function styreneSchemeExplodedToThreeLines(text) {
+  const t = String(text ?? '')
+  if (!/Styrene/i.test(t) || !/following reaction scheme/i.test(t)) return false
+  if (/\/api\/official-pyq\/original\/crops\//i.test(t)) return false
+  const chem = [...t.matchAll(/\$\$([^$]+)\$\$/g)].filter((m) =>
+    /\\(?:xrightarrow|longrightarrow)/.test(m[1]),
+  )
+  return chem.length >= 3
+}
+
+/** True when solution text expects a drawing. */
+function solutionMentionsFigure(solution) {
+  const s = String(solution ?? '')
+  // A glued end-solutions / answer-key blob often says "Venn diagram" for a later
+  // question (2022 P1 Q1 picked up Q3). That is not this card's figure need.
+  if (
+    /\bIf we make the Venn diagram\b/i.test(s) ||
+    /\n---\s*page\s*---/i.test(s) ||
+    /\bANSWER\s+KEY\b/i.test(s) ||
+    (s.length > 2500 &&
+      (/(?:\\item\s*\[\s*)?\d{1,2}\s*[.)]\s*(?:\d|Let |\$|[A-D]\b)/.test(s) ||
+        /\b(?:2\.\s+0\.5|3\.\s+0\.80)\b/i.test(s)))
+  ) {
+    return false
+  }
+  // "equivalent circuit diagram" / "free-body diagram" / "Venn diagram" as prose,
+  // with no "shown/refer/see", is not a missing crop by itself (2022 P1 Q1/Q25).
+  // "For Figure -1 (Blue light)" labels the stem figure — not a missing Sol. crop (2023 P1 Q19).
+  const stripped = s
+    .replace(/\b(?:equivalent\s+)?(?:circuit|free[-\s]?body)\s+diagram\b/gi, ' ')
+    .replace(/\b(?:phasor|vector|block|ray|venn)\s+diagram\b/gi, ' ')
+    .replace(/\bFor\s+Figure\s*-?\s*\d+\b/gi, ' ')
+    .replace(/\b(?:see\s+)?Figure\s*-?\s*\d+\b/gi, ' ')
+  return /\b(?:figure|diagram|graph|shown below|as shown|see (?:the )?(?:fig|figure))\b/i.test(stripped)
+}
+
+function solutionHasFigure(solution) {
+  const s = String(solution ?? '')
+  return /\\includegraphics|!\[[^\]]*\]\([^)]+\)|cdn\.mathpix|original-crop|data:image\//i.test(s)
+}
+function passageHasFigure(passage) {
+  return solutionHasFigure(passage)
+}
+
+
+
+/** Where one question's scan text ends: the next Q number, a section heading, the next stem/paragraph, the printed "Answer: [0.7 to 0.8]" / "Ans. +1" key, Sol., answer-key / solutions booklet, or a starred next item (*86.). */
 const QUESTION_END =
-  /\b[Qq]\s*\.?\s*\d{1,2}\b|\\item\s*\[\s*[Qq]|\\section\*?\{|\bQuestion Stem\b|\b(?:Paragraph|PARAGRAPH)\b|\b(?:Answer|Ans)\.?\s*[:.]?\s*(?:\[|\(|\$|[+\u2212\uFF0B-]?\s*\d|[A-D]\b)|\bSol\.\s|\*\s*\d{1,2}\./i
+  /\b[Qq]\s*\.?\s*\d{1,2}\b|\\item\s*\[\s*(?:\*?\s*[Qq]|\]\s*\*?\s*[Qq]\s*\.?\s*\d|\]\s*\*?\s*\d{1,2}|[0-9]{1,2}\s*\.)|\\section\*?\{|\bSECTION\s*[-–]?\s*\d+\b|\bQuestion Stem\b|\b(?:Paragraph|PARAGRAPH)\b|\b(?:Answer|Ans)\.?\s*[:.]?\s*(?:\[|\(|\$|[+\u2212\uFF0B-]?\s*\d|[A-D]\b)|\bSol(?:ution)?\.?\s*[:.]?(?:\s|$|[A-D0-9(])|\*\s*\d{1,2}\.|\bANSWER\s+KEY\b|\bSOLUTIONS?\s+TO\b|\n---\s*page\s*---/i
 
 /**
  * Two questions can open with the same words ("One mole of a monatomic ideal gas undergoes…"),
@@ -169,6 +238,13 @@ function optionLabelMissing(q) {
     ...(parsed?.listI || []).map((row) => String(row.label || row.letter || '').replace(/[()]/g, '')),
     ...(parsed?.listII || []).map((row) => String(row.label || row.letter || '').replace(/[()]/g, '')),
   ])
+  // Display peel can drop image-only List-I row bodies while leaving "(I)" markers;
+  // still count those stem markers so I→P options are not falsely flagged.
+  if (!have.size || ![...have].some((L) => /^(?:I{1,3}|IV|[PQRS]|[1-5])$/i.test(L))) {
+    for (const m of String(q?.text ?? '').matchAll(/\(\s*([PQRSTpqrst1-5]|I{1,3}|IV)\s*\)/g)) {
+      have.add(m[1].toUpperCase())
+    }
+  }
   const used = new Set()
   for (const opt of filled(q.options)) {
     for (const m of opt.matchAll(/\(\s*([PQRSTpqrst1-5]|I{1,3}|IV)\s*\)/g)) used.add(m[1].toUpperCase())
@@ -176,6 +252,20 @@ function optionLabelMissing(q) {
   const missing = [...used].filter((label) => !have.has(label))
   if (!missing.length) return ''
   return `Option label ${missing.join(', ')} is not in the lists`
+}
+
+function answerKeySaved(q) {
+  if (q?.bonusMarksToAll === true || q?.zeroMarksToAll === true) return true
+  if (Array.isArray(q?.correctIndices) && q.correctIndices.length) return true
+  if (q?.correctIndex != null && q.correctIndex !== '') return true
+  if (q?.correctInteger != null && q.correctInteger !== '') return true
+  if (q?.correctNumerical != null && q.correctNumerical !== '') return true
+  if (Array.isArray(q?.numericalAlternatives) && q.numericalAlternatives.length) return true
+  const grid = q?.matrixAnswerKey
+  if (grid && typeof grid === 'object' && Object.values(grid).some((row) => (Array.isArray(row) ? row.length : row != null && row !== ''))) {
+    return true
+  }
+  return false
 }
 
 function answerNotInOptions(q) {
@@ -252,8 +342,9 @@ function paperLevelMessages(list, factCard, adminSlots) {
     )
   } else if (cards.length !== factCard.expectedQuestionCount) {
     const who = factCard.source === 'admin' ? 'Paper facts (confirmed by you) say' : 'Facts card says'
+    // Count filled cards only — placeholders in `list` made "54 vs 54" look absurd.
     messages.push(
-      `${who} ${factCard.expectedQuestionCount} questions. This paper has ${list.length}. Do not approve.`,
+      `${who} ${factCard.expectedQuestionCount} questions. This paper has ${cards.length}. Do not approve.`,
     )
   } else if (adminSlots) {
     const line = subjectCountLine(cards, adminSlots)
@@ -306,7 +397,15 @@ export function reviewOfficialPyqCards(questions, ocr = '', facts = null, checkO
       if (reasons.length) fails.push({ n, reason: reasons[0] })
       return
     }
-    for (const part of [text, passage, ...opts]) {
+    const solution = String(q.solution ?? '')
+    // Stub solutions truncate mid-$…$ on purpose (deepSolutionGenerator / old fixtures
+    // mis-tagged from_paper). Only real worked solutions must draw.
+    const stubSolution =
+      String(q.solutionSource || '') === 'draft' ||
+      /replace with full working before publish/i.test(solution) ||
+      (/\bQuick eliminations\b/i.test(solution) && /…/.test(solution))
+    const drawParts = stubSolution ? [text, passage, ...opts] : [text, passage, ...opts, solution]
+    for (const part of drawParts) {
       const draw = mathDrawFailure(part)
       if (draw) {
         reasons.push(draw === 'draw failure' ? 'The math did not draw' : draw === 'leftover TeX' ? 'TeX is still showing after drawing' : draw)
@@ -315,6 +414,45 @@ export function reviewOfficialPyqCards(questions, ocr = '', facts = null, checkO
     }
     const lost = nothingLost(q, ocr)
     if (lost) reasons.push(lost)
+    if (['numerical', 'integer', 'passage_integer'].includes(type) && filled(q?.options).length) {
+      reasons.push('An integer or numerical question should have no options')
+    }
+    const numericalSaved =
+      (q?.correctNumerical != null && q.correctNumerical !== '') ||
+      (q?.correctInteger != null && q.correctInteger !== '') ||
+      (/numerical|integer/.test(type) && /\d/.test(String(q?.answerInstitute ?? '')))
+    const letterAnswer =
+      !numericalSaved &&
+      ((Array.isArray(q?.correctIndices) && q.correctIndices.length > 0) ||
+        (q?.correctIndex != null && q?.correctIndex !== ''))
+    if (letterAnswer && opts.length < 2) {
+      reasons.push('This answer is a letter, and the options are missing')
+    }
+    if (
+      /numerical|integer/.test(type) &&
+      numericalSaved &&
+      (() => {
+        const head = String(solution ?? '')
+          .split('\n')
+          .map((line) => line.trim())
+          .find(Boolean)
+        return Boolean(head) && /\d/.test(head) && /^[\d.[\]() ,\-–toOR]+$/i.test(head)
+      })()
+    ) {
+      reasons.push('The solution still starts with the printed answer, not the working')
+    }
+    if (q?.optionCropCut === true) {
+      reasons.push('An option picture is cut off')
+    }
+    if (q?.figureCropCut === true) {
+      reasons.push('A picture on this card is cut off')
+    }
+    if (/(?:^|\n)\s*\}\s*(?:\n|$)/.test(text)) {
+      reasons.push('A leftover brace from the page is still in the question')
+    }
+    if (repairInstituteCardOptions(q?.options)) {
+      reasons.push('An option still has another option glued on, or a limit option is split')
+    }
     if (/single_correct|multiple_correct|matrix_match/.test(type)) {
       // Confirmed paper facts name the option count; their own message says it.
       if (opts.length < 4 && !(slot?.options > 0)) reasons.push('An MCQ option is empty')
@@ -344,8 +482,52 @@ export function reviewOfficialPyqCards(questions, ocr = '', facts = null, checkO
     if (/shown in the figure/i.test(text) && !cardHasFigure(q)) {
       reasons.push('The question says shown in the figure, and there is no figure')
     }
+    const hasInlineReactionArrow =
+      /\\(?:rightleftharpoons|longrightarrow|xrightarrow|rightarrow|leftrightarrow|ce\b)|[→⇌]/.test(text)
+    if (
+      /(?:consider(?:ing)? the following reaction|following reaction(?:\s+scheme|\s+sequence)?|reaction sequence given below)\b/i.test(
+        text,
+      ) &&
+      !cardHasFigure(q) &&
+      !hasInlineReactionArrow
+    ) {
+      reasons.push('The question points at a reaction scheme, and there is no figure')
+    }
+    if (orphanedReactionIiiLeftWrap(text)) {
+      reasons.push(
+        'A multi-step reaction arrow left (iii) on its own line (it will wrap left) — crop the printed scheme from the page, or fold (iii) under the arrow',
+      )
+    }
+    if (styreneSchemeExplodedToThreeLines(text)) {
+      reasons.push(
+        'The reaction scheme is split into three or more lines (the paper prints two) — crop the printed scheme from the page, or fold into two lines',
+      )
+    }
+    // Key-only Ans. lines often keep OCR bleed like "as shown in the figure" with no drawing.
+    const stemFigureCoversSolution =
+      cardHasFigure(q) &&
+      /\b(?:the |this )?(?:graph|figure|diagram)\b/i.test(solution) &&
+      !/\b(?:shown below|see (?:the )?(?:fig|figure)|as shown)\b/i.test(solution)
+    if (
+      solutionMentionsFigure(solution) &&
+      !solutionHasFigure(solution) &&
+      !solutionIsOnlyPrintedKeyLine(solution) &&
+      !stemFigureCoversSolution &&
+      !(passageHasFigure(passage) && /\b(?:graph|figure|diagram)\b/i.test(solution))
+    ) {
+      reasons.push('The solution needs a figure — crop from the page and place on Solution')
+    }
     const answer = answerNotInOptions(q)
     if (answer) reasons.push(answer)
+    if (type === 'single_correct' && Array.isArray(q?.correctIndices) && q.correctIndices.length > 1) {
+      reasons.push('This question has more than one correct option, and the card is marked single correct')
+    }
+    if (
+      !answerKeySaved(q) &&
+      (q?.answerSource === 'institute' || q?.solutionSource === 'institute' || q?.typeSource === 'institute_ocr')
+    ) {
+      reasons.push('No answer is saved')
+    }
     if (adminSlots) reasons.push(...adminFactReasons(q, slot))
     if (reasons.length) fails.push({ n, reason: reasons[0] })
   })

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import env_loader  # noqa: F401 - loads .env before genai.Client()
+from gemini_client import make_gemini_client
 
 import asyncio
 import logging
@@ -14,7 +15,7 @@ from google.genai import types
 
 logger = logging.getLogger(__name__)
 
-client = genai.Client()
+client = make_gemini_client()
 
 _CACHE_TTL = "600s"
 _DEFAULT_CACHE_MODEL = "gemini-3.7-flash"

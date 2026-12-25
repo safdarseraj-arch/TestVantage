@@ -3,7 +3,7 @@
  */
 import { spawn } from 'child_process'
 import http from 'http'
-import { existsSync, openSync } from 'fs'
+import { existsSync, openSync, readdirSync, statSync } from 'fs'
 import { dirname, join } from 'path'
 import { fileURLToPath } from 'url'
 import { freePort } from './dev-server-utils.mjs'
@@ -51,10 +51,37 @@ async function isHybridApiHealthy() {
   return poolOk
 }
 
+/** Newest backend .py change (seconds); uvicorn runs without --reload, so a helper started before it is stale. */
+function newestBackendCodeTime() {
+  let newest = 0
+  for (const name of readdirSync(ROOT)) {
+    if (!name.endsWith('.py')) continue
+    try {
+      newest = Math.max(newest, statSync(join(ROOT, name)).mtimeMs / 1000)
+    } catch {
+      /* file vanished */
+    }
+  }
+  return newest
+}
+
+async function helperStartedAt() {
+  const health = await pingPath('/api/health', { collectBody: true })
+  try {
+    return Number(JSON.parse(health.body)?.started_at) || 0
+  } catch {
+    return 0
+  }
+}
+
 async function main() {
   if (await isHybridApiHealthy()) {
-    console.log(`TestVantages Hybrid AI already running at http://${HYBRID_HOST}:${HYBRID_PORT}`)
-    process.exit(0)
+    const startedAt = await helperStartedAt()
+    if (startedAt && newestBackendCodeTime() <= startedAt) {
+      console.log(`TestVantages Hybrid AI already running at http://${HYBRID_HOST}:${HYBRID_PORT}`)
+      process.exit(0)
+    }
+    console.log('TestVantages Hybrid AI is older than the backend code — restarting it')
   }
 
   const mainPy = join(ROOT, 'main.py')

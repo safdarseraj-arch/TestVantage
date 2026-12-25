@@ -267,6 +267,24 @@ export function repairHybridDraftForBank(draft) {
   const typeBeforeClear = next.questionType
   const needsAction = hybridRowNeedsAction(next)
   if (needsAction) {
+    if (draft?.needsAction !== true) {
+      try {
+        const qid = String(draft?.id ?? draft?.question_id ?? '').trim()
+        void import('./appErrorLog.js')
+          .then((m) =>
+            m.recordAppError({
+              source: 'hybrid',
+              kind: 'needs_action',
+              message: 'Hybrid AI draft needs action (tags / answer incomplete)',
+              questionId: qid || undefined,
+              detail: String(draft?.text ?? draft?.question_text ?? '').slice(0, 140) || undefined,
+            }),
+          )
+          .catch(() => {})
+      } catch {
+        /* never block hybrid repair */
+      }
+    }
     next.needsAction = true
     next.bankStatus = 'draft'
     next.subject = ''

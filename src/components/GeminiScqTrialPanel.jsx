@@ -658,7 +658,7 @@ export default function GeminiScqTrialPanel({ questions = [], onRefresh, onMessa
       )}
       <div className="gemini-scq-trial-row gemini-pyq-actions">
         <Link to="/official-pyq" className="btn btn-ghost">
-          Import official PYQ
+          Approve PYQ papers
         </Link>
         <button
           type="button"
@@ -704,12 +704,12 @@ export default function GeminiScqTrialPanel({ questions = [], onRefresh, onMessa
               : ` ${pyqYear}`}
           . Tags go on the PYQ bank paper (not generic drafts). This is <strong>not</strong> a
           licensed official NTA / IIT paper. Labels: <strong>PYQ-style (AI)</strong>. For real
-          papers, use <Link to="/official-pyq">Import official PYQ</Link> (download from NTA /
+          papers, use <Link to="/official-pyq">Approve PYQ papers</Link> (download from NTA /
           Advanced archive, then approve). Toughness follows the real sitting — no 40/30/30 mix.
         </p>
       ) : (
         <p className="form-hint">
-          Need real previous-year papers? Use <Link to="/official-pyq">Import official PYQ</Link> —
+          Need real previous-year papers? Use <Link to="/official-pyq">Approve PYQ papers</Link> —
           Hybrid AI cannot legally dump copyrighted NTA papers.
         </p>
       )}

@@ -8,9 +8,13 @@
 
 import {
   flattenTabularMatchLists,
+  giveOrphanFiguresToThinListIRows,
   looksLikeMatchingListStem,
   normalizeMatchAnswerKey,
   optionsLookLikeMatchAnswers,
+  placeAsShownFiguresIntoListIRows,
+  placeAsShownStemFigureBeforeLists,
+  rejoinListIRowsSplitIntoListII,
   rewriteLatexItemLabels,
   separateInterleavedMatchColumns,
   stripUnlabeledListTwoDump,
@@ -22,7 +26,9 @@ import {
   stripEmptyImageMarkdown,
 } from './mathpixMedia.js'
 import {
+  keepStructuredQuestionLines,
   repairArrayBodiesMissingRowBreaks,
+  restoreVerticalStatisticListLines,
   unwrapProseTabular,
 } from './repairMatrixStem.js'
 import { stripPageBreakAndSectionGlue, stripTrailingPyqSectionHeader } from './bulkExtractClean.js'
@@ -97,12 +103,17 @@ export function sanitizeStemForDisplay(text, options = []) {
     t = unwrapProseTabular(t)
     t = repairArrayBodiesMissingRowBreaks(t)
     t = flattenTabularMatchLists(t)
+    // Plural “figures” → per List-I row; singular “the figure” → stem before lists.
+    t = placeAsShownFiguresIntoListIRows(t)
+    t = placeAsShownStemFigureBeforeLists(t)
+    // Trailing / List-II-stolen List-I crops (2023 P1 Chem Q16 row S).
+    t = giveOrphanFiguresToThinListIRows(t)
     t = peelForeignComprehensionFromStem(t)
     t = stripOfficialPyqPaperChrome(t)
     t = normalizeBrokenMathpixGraphics(t)
     t = stripRepeatedQuestionNumberPrefix(t)
     t = rewriteLatexItemLabels(t)
-    t = separateInterleavedMatchColumns(t)
+    t = rejoinListIRowsSplitIntoListII(separateInterleavedMatchColumns(t))
     t = normalizeMatchAnswerKey(t)
     t = repairSmashedPiecewiseCases(t)
     t = repairOrphanPiecewiseArray(t)
@@ -187,7 +198,16 @@ export function sanitizeStemForDisplay(text, options = []) {
     if (/\bGiven\s*:/i.test(t)) {
       t = t.replace(/([.?!])[ \t]+(\$[^$\n]{1,16}\$\s+is the\s)/g, '$1\n$2')
     }
-    return t.replace(/---\s*page\s*---/gi, '\n').replace(/[ \t]{2,}/g, ' ').trim()
+    // Pandemic count lists / Box-I…IV inventory rows: restore paper line breaks so
+    // upload, storage, and quality heal keep the same layout as preview (MathText).
+    t = restoreVerticalStatisticListLines(t)
+    if (keepStructuredQuestionLines(t)) {
+      t = t.replace(/[^\S\n]+/g, ' ').replace(/\n{3,}/g, '\n\n')
+    } else {
+      // Ordinary prose may still use spaces; do not invent breaks.
+      t = t.replace(/[ \t]{2,}/g, ' ')
+    }
+    return t.replace(/---\s*page\s*---/gi, '\n').trim()
   } catch (err) {
     console.error('sanitizeStemForDisplay failed', err)
     return raw.replace(/---\s*page\s*---/gi, '\n').replace(/[ \t]{2,}/g, ' ').trim()

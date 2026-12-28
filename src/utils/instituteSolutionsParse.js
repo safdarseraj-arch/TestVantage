@@ -911,7 +911,8 @@ export function healInstituteSolutionMath(text) {
   // `$$($\\beta v$)\\left…` — a short inline inside an open display.
   s = s.replace(/\$\$\(\$(\\[A-Za-z]+[^$\n]{0,40}?)\$\)/g, (_, inner) => `$$(${inner})`)
   // A prose line that opens `$=` and closes with one `$` (2020 P1 Physics Q16).
-  s = s.replace(/(^|\n)([^\n$]*)\$=([^\n]*?\d[^\n$]*)\$\$?(?=\n|$)/g, (_, lead, pre, body) => `${lead}${pre}$$=${body}$$`)
+  // Keep separate inline formulas on the same line separate (2019 P1 Q46).
+  s = s.replace(/(^|\n)([^\n$]*)\$=([^\n$]*?\d[^\n$]*)\$\$?(?=\n|$)/g, (_, lead, pre, body) => `${lead}${pre}$$=${body}$$`)
   // Auto-fix split the same line: `of $=$$\n$$16 / 9=1.78$$`
   s = s.replace(/\$=\$\$\s*\$\$([^\n$]+)\$\$/g, (_, body) => `$$=${body}$$`)
   // A display broken across two lines: `$$(\\beta v$$` then `$$)\\left…$$`

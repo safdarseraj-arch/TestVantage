@@ -182,10 +182,17 @@ export default function BookIngestPanel({ onImported }) {
       exam,
       continues: before?.lastExercise || undefined,
       storeOriginal: (paperId, file) => uploadOfficialPyqOriginal(paperId, file),
+      deferGapHeal: true,
       signal,
       onProgress,
     })
     const ids = result.parts.map((p) => p.paperId).filter(Boolean)
+    try {
+      const { startOfficialPyqUploadRepair } = await import('../utils/officialPyqUploadRepair.js')
+      for (const id of ids) void startOfficialPyqUploadRepair(/** @type {string} */ (id), { reason: 'book_range' })
+    } catch {
+      /* the saved exercises can still be repaired from the Pending list */
+    }
     const found = result.parts.reduce((n, p) => n + p.count, 0)
     setLastRun({ kind: 'questions', range, ...result })
     if (ids.length && !inRun) onImported?.(ids)

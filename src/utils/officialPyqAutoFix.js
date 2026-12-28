@@ -275,6 +275,7 @@ export function officialPyqAutoFixTodo(paper) {
       officialPyqCardNeedsOriginalPage(card) &&
       (Number(card?.autoFix?.pageTries) || 0) < OFFICIAL_PYQ_AUTO_FIX_PAGE_TRIES
     if (structureRetry || pageRetry) return !officialPyqCardHumanEdited(card) || keyOnly.has(goTo)
+    if (printedSolutionRetry(card)) return true
     if (alreadyTried(card, keyOnly.has(goTo))) return false
     return !officialPyqCardHumanEdited(card) || keyOnly.has(goTo)
   })
@@ -317,6 +318,20 @@ function storedStructureCrop(card) {
   return compared
 }
 
+/**
+ * An older Auto-fix may have tried this card before printed-solution crops existed.
+ * Give that card one free crop from the original PDF.
+ */
+function printedSolutionRetry(card) {
+  return Boolean(
+    card &&
+      !card.adminApproved &&
+      !officialPyqCardHumanEdited(card) &&
+      solutionNeedsPrintedPageCrop(card) &&
+      card.autoFix?.printedSolutionTried !== officialPyqAutoFixSignature(card),
+  )
+}
+
 /** A person's wording is never rewritten, but the answer printed on the page may still be filled in. */
 function answerOnlyGoTo(paper) {
   try {
@@ -357,6 +372,9 @@ function markAttempt(paperId, index, signatures, info) {
   }
   updateOfficialPyqPendingPaper(paperId, { questions })
 }
+/** @type {Map<string, Promise<any>>} */
+const activeAutoFixes = new Map()
+
 /**
  * @param {string} paperId
  * @param {{
@@ -368,6 +386,21 @@ function markAttempt(paperId, index, signatures, info) {
  * }} [opts] `storedOnly`: apply only corrections a Compare run already saved; no Gemini, no Mathpix.
  */
 export async function autoFixFlaggedOfficialPyqCards(paperId, opts = {}) {
+  // One Auto-fix at a time per paper: the upload, the preview and Confirm facts may all start it.
+  const running = activeAutoFixes.get(paperId)
+  if (running) return running
+  const job = runAutoFixFlaggedOfficialPyqCards(paperId, opts).finally(() => {
+    activeAutoFixes.delete(paperId)
+  })
+  activeAutoFixes.set(paperId, job)
+  return job
+}
+
+/**
+ * @param {string} paperId
+ * @param {Parameters<typeof autoFixFlaggedOfficialPyqCards>[1]} [opts]
+ */
+async function runAutoFixFlaggedOfficialPyqCards(paperId, opts = {}) {
   const { signal, onProgress, max = OFFICIAL_PYQ_AUTO_FIX_MAX, compare = compareOfficialPyqCardRemote, storedOnly = false } = opts
   let paper = getOfficialPyqPendingPaper(paperId)
   if (!paper) return { ok: false, error: 'Paper not found.' }
@@ -541,7 +574,8 @@ export async function autoFixFlaggedOfficialPyqCards(paperId, opts = {}) {
       !storedNewerCorrection(card) &&
       !storedStructureCrop(card) &&
       !structureRetry &&
-      !pageRetry
+      !pageRetry &&
+      !printedSolutionRetry(card)
     ) {
       out.skippedTried.push(goTo)
     }
@@ -551,6 +585,9 @@ export async function autoFixFlaggedOfficialPyqCards(paperId, opts = {}) {
   out.notTried = [...out.notTried, ...todo.slice(run.length)]
   for (let i = 0; i < run.length; i += 1) {
     if (signal?.aborted) return { ...out, ok: false, aborted: true, error: 'Stopped.' }
+    if (String(getOfficialPyqPendingPaper(paperId)?.status || '') !== 'pending_review') {
+      return { ...out, ok: false, error: 'Auto-fix stopped because the paper is no longer pending.' }
+    }
     const goTo = run[i]
     const index = goTo - 1
     onProgress?.(i, run.length, `Auto-fix · Question ${i + 1} of ${run.length} (Q ${goTo})`)
@@ -657,6 +694,18 @@ export async function autoFixFlaggedOfficialPyqCards(paperId, opts = {}) {
     // A blank-box solution, or a solution that is only a scan picture, is the printed Sol. block.
     if (!officialPyqCardHumanEdited(workingCard) && solutionNeedsPrintedPageCrop(workingCard)) {
       try {
+        const beforePrinted = getOfficialPyqPendingPaper(paperId)
+        if (beforePrinted?.questions?.[index] && String(beforePrinted.status) === 'pending_review') {
+          const qs = beforePrinted.questions.slice()
+          qs[index] = {
+            ...qs[index],
+            autoFix: {
+              ...(qs[index].autoFix || {}),
+              printedSolutionTried: officialPyqAutoFixSignature(qs[index]),
+            },
+          }
+          updateOfficialPyqPendingPaper(paperId, { questions: qs })
+        }
         const printed = await repairSolutionFromPrintedPage(paperId, index)
         if (printed.ok) {
           const freshPrinted = getOfficialPyqPendingPaper(paperId)?.questions?.[index]
@@ -716,6 +765,19 @@ export async function autoFixFlaggedOfficialPyqCards(paperId, opts = {}) {
         if (err instanceof DOMException && err.name === 'AbortError') return { ...out, ok: false, aborted: true, error: 'Stopped.' }
         if (err?.code) return { ...out, ok: false, error: err.message || 'Compare stopped.' }
         result = { verdict: 'error', error: err instanceof Error ? err.message : 'Compare failed.' }
+      }
+      const afterCompare = getOfficialPyqPendingPaper(paperId)
+      if (!afterCompare || String(afterCompare.status) !== 'pending_review') {
+        return { ...out, ok: false, error: 'Auto-fix stopped because the paper is no longer pending.' }
+      }
+      const currentCard = afterCompare.questions?.[index]
+      if (
+        !currentCard ||
+        officialPyqAutoFixSignature(currentCard) !== officialPyqAutoFixSignature(liveCard) ||
+        (officialPyqCardHumanEdited(currentCard) && !officialPyqCardHumanEdited(liveCard))
+      ) {
+        out.stillFlagged.push(goTo)
+        continue
       }
       compared = saveOfficialPyqCompareResult(paperId, index, result, liveCard)?.questions?.[index]?.originalCompare
     }

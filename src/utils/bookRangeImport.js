@@ -135,6 +135,7 @@ function partExtract(extracted, text) {
  *   file?: File the range's PDF (fetched from the server when omitted)
  *   extracted?: any an already-read scan (tests)
  *   storeOriginal?: (paperId: string, file: File) => Promise<unknown>
+ *   deferGapHeal?: boolean the caller fills gaps and runs Auto-fix after import
  *   solutionStore?: BookSolutionStore | null where answers for other ranges are kept (the server when omitted; null: none)
  *   onProgress?: (pct: number, label?: string) => void
  *   signal?: AbortSignal
@@ -275,7 +276,9 @@ export async function importBookRange(args) {
       /* quality runs again from the Pending list if needed */
     }
     // Background: fill empty stems / missing figures from the stored pages PDF when safe.
-    void import('./officialPyqHealFromSavedPdf.js')
+    if (args.deferGapHeal) {
+      /* The caller runs gap filling and Auto-fix together, in that order. */
+    } else void import('./officialPyqHealFromSavedPdf.js')
       .then(({ maybeAutoHealOfficialPyqGapsFromSavedPdf }) =>
         Promise.all(
           ids.map((pid) =>

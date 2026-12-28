@@ -42,8 +42,28 @@ export async function repairSolutionFromPrintedPage(paperId, index, opts = {}) {
   })
   const urls = Array.isArray(got?.urls) ? got.urls.map((u) => String(u || '').trim()).filter(Boolean) : []
   if (!got?.ok || !urls.length) return { ok: false, saved: false }
+  const latestPaper = getOfficialPyqPendingPaper(paperId)
+  const latest = latestPaper?.questions?.[index]
+  if (
+    !latest ||
+    String(latestPaper?.status) !== 'pending_review' ||
+    latest.adminApproved ||
+    String(latest.text ?? '') !== String(card.text ?? '') ||
+    String(latest.solution ?? '') !== String(card.solution ?? '') ||
+    Number(latest.adminEditedAt || 0) !== Number(card.adminEditedAt || 0)
+  ) {
+    return { ok: false, saved: false, error: 'The question changed while its solution was being cut.' }
+  }
   const draft = officialPyqDraftFromCard(card)
-  draft.solution = urls.map((url) => `\\includegraphics{${url}}`).join('\n')
+  draft.solution = urls
+    .map((url) => {
+      const marked =
+        url.includes('/api/official-pyq/original/crops/') && url.includes('?') && !url.includes('printed_solution=')
+          ? `${url}&printed_solution=1`
+          : url
+      return `\\includegraphics{${marked}}`
+    })
+    .join('\n')
   draft.source = PRINTED_SOLUTION_CROP_SOURCE
   const saved = saveOfficialPyqCardEdit(paperId, index, draft)
   return { ok: Boolean(saved.ok), saved: Boolean(saved.ok), error: saved.error || '' }

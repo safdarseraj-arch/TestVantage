@@ -805,6 +805,56 @@ export default function OfficialPyqPending({ kind = 'official', embedded = false
     }
   }, [bump])
 
+  useEffect(() => {
+    let cancelled = false
+    let timer = 0
+    let changedId = ''
+    const refresh = (final = false) => {
+      timer = 0
+      if (cancelled) return
+      bump()
+      if (final && changedId && changedId === openPreviewIdRef.current) {
+        setPreviewReload((n) => n + 1)
+        setCardEditTick((n) => n + 1)
+      }
+      setOpenedPaper((prev) => {
+        if (!prev?.id) return prev
+        return lookupSavedPaperSummary(prev.id) || prev
+      })
+    }
+    const onRepair = (event) => {
+      const detail = /** @type {CustomEvent} */ (event).detail || {}
+      changedId = String(detail.paperId || '')
+      if (detail.final) {
+        if (timer) window.clearTimeout(timer)
+        refresh(true)
+      } else if (!timer) {
+        timer = window.setTimeout(refresh, 1500)
+      }
+    }
+    window.addEventListener('testvantage:official-pyq-upload-repair', onRepair)
+    const resume = window.setTimeout(() => {
+      if (cancelled || !isAdminLoggedIn()) return
+      try {
+        const saved = JSON.parse(localStorage.getItem('testvantage-official-pyq-upload-repair') || '{}')
+        if (!Object.values(saved || {}).some((s) => s && ['queued', 'running'].includes(/** @type {any} */ (s).state))) return
+      } catch {
+        return
+      }
+      void import('../utils/officialPyqUploadRepair.js')
+        .then(({ resumeOfficialPyqUploadRepairs }) => {
+          if (!cancelled) resumeOfficialPyqUploadRepairs()
+        })
+        .catch(() => {})
+    }, 1500)
+    return () => {
+      cancelled = true
+      window.removeEventListener('testvantage:official-pyq-upload-repair', onRepair)
+      window.clearTimeout(resume)
+      if (timer) window.clearTimeout(timer)
+    }
+  }, [bump])
+
   const [missingSlots, setMissingSlots] = useState(/** @type {number[]} */ ([]))
 
   const filledPreviewCount = previewMeta.filled
@@ -1209,36 +1259,32 @@ export default function OfficialPyqPending({ kind = 'official', embedded = false
           originalNote = ` The original paper (${file.name}) could not be stored for Compare, so Auto-fix cannot read missing answers or figures from it. Open this paper and press “Attach original PDF”.`
         }
       }
-      // When the paper still has empty stems / missing figures and a PDF is on file,
-      // Mathpix-fill those gaps only (same as “Fix gaps from saved PDF”). Skips if none.
+      // Every upload repairs flagged questions in the background, after the original PDF is stored.
+      // The paper opens at once; closing its preview does not stop the repair.
       if (paper?.id && String(paper.status || '') === 'pending_review') {
-        void import('../utils/officialPyqHealFromSavedPdf.js')
-          .then(({ maybeAutoHealOfficialPyqGapsFromSavedPdf }) =>
-            maybeAutoHealOfficialPyqGapsFromSavedPdf(paper.id, { reason: 'upload' }),
-          )
-          .then((heal) => {
-            if (!heal || heal.skipped || !heal.ok) return
-            bump()
-            if (heal.stemsFilled || heal.figuresFilled) {
-              setMessage((prev) =>
-                [
-                  String(prev || '').trim(),
-                  heal.note ||
-                    `Auto-filled ${heal.stemsFilled || 0} empty stem(s) and ${heal.figuresFilled || 0} missing figure(s) from the saved PDF.`,
-                ]
-                  .filter(Boolean)
-                  .join(' '),
-              )
-              setPreviewReload((n) => n + 1)
-              setCardEditTick((n) => n + 1)
-              setOpenedPaper((prev) =>
-                prev?.id === paper.id ? lookupSavedPaperSummary(paper.id) || prev : prev,
-              )
-            }
+        try {
+          const { startOfficialPyqUploadRepair } = await import('../utils/officialPyqUploadRepair.js')
+          void startOfficialPyqUploadRepair(paper.id, {
+            reason: 'upload',
+            onHeal: (heal) => {
+              if (!heal || heal.skipped || !heal.ok) return
+              bump()
+              if (heal.stemsFilled || heal.figuresFilled) {
+                setMessage((prev) =>
+                  [
+                    String(prev || '').trim(),
+                    heal.note ||
+                      `Auto-filled ${heal.stemsFilled || 0} empty stem(s) and ${heal.figuresFilled || 0} missing figure(s) from the saved PDF.`,
+                  ]
+                    .filter(Boolean)
+                    .join(' '),
+                )
+              }
+            },
           })
-          .catch(() => {
-            /* auto gap-fill is best-effort; the button remains */
-          })
+        } catch {
+          /* the saved paper can still be repaired from the Pending list */
+        }
       }
       openOfficialPaper(paper)
       setExtractSummary(extractSummaryFromNotes(paper.notes) || (summary ? formatOfficialPyqExtractSummary(summary) : ''))

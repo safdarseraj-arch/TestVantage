@@ -1490,11 +1490,28 @@ function drawnReason(q) {
 
 /** A crop whose top is already in the footer band is the publisher line, not the drawing (2019 P2 Chem Q8). */
 export function originalCropIsPageFooter(q) {
-  const blob = [String(q?.text ?? ''), String(q?.passageText ?? ''), String(q?.solution ?? ''), ...(Array.isArray(q?.options) ? q.options.map((o) => String(o ?? '')) : [])].join('\n')
+  const fields = [
+    { text: String(q?.text ?? ''), solution: false },
+    { text: String(q?.passageText ?? ''), solution: false },
+    { text: String(q?.solution ?? ''), solution: true },
+    ...(Array.isArray(q?.options) ? q.options.map((o) => ({ text: String(o ?? ''), solution: false })) : []),
+  ]
   const re = /\/api\/official-pyq\/original\/crops\/[^?\s})"]+\?([^}\s)"]+)/g
-  for (const m of blob.matchAll(re)) {
-    const y0 = Number(new URLSearchParams(m[1]).get('y0'))
-    if (Number.isFinite(y0) && y0 >= 0.85) return true
+  for (const field of fields) {
+    for (const m of field.text.matchAll(re)) {
+      const params = new URLSearchParams(m[1])
+      const y0 = Number(params.get('y0'))
+      const y1 = Number(params.get('y1'))
+      // The printed Sol. locator starts at the printed "Sol." and stops above the footer.
+      // A solution may begin on the last line of a page and continue on the next (2019 P1 Q8).
+      const printedSolution =
+        field.solution &&
+        (params.get('printed_solution') === '1' ||
+          q?.editSource === 'auto_printed_solution_crop' ||
+          q?.autoFix?.source === 'auto_printed_solution_crop')
+      if (printedSolution && y1 > y0 && y1 <= 0.92) continue
+      if (Number.isFinite(y0) && y0 >= 0.85) return true
+    }
   }
   return false
 }
@@ -1967,6 +1984,30 @@ function cardDamageReason(q, fresh, passageLostFigure, solutionRules = true, ite
 
 /** Strip SECTION / marking-scheme / next-Q / smashed Delta, heal broken $$, salvage PDF junk, or clear only when unusable. */
 function withInstituteSolutionRepaired(q) {
+  const raw = String(q?.solution ?? '')
+  if (!raw.includes('$') || q?.adminApproved === true || cardLockedAsHandEdit(q)) {
+    return withInstituteSolutionCleanup(q)
+  }
+  const clean = (value) => {
+    const s = String(value ?? '')
+    return Boolean(s.trim()) && !mathDrawFailure(s) && visibleLatexSourceHits(s).length === 0
+  }
+  let base = q
+  if (!clean(raw)) {
+    const fixed = repairMismatchedInlineMath(raw)
+    if (fixed !== raw && clean(fixed)) base = { ...q, solution: fixed }
+  }
+  const out = withInstituteSolutionCleanup(base)
+  const baseText = String(base.solution ?? '')
+  // Later cleanup must not turn readable maths back into broken dollars.
+  if (String(out?.solution ?? '') !== baseText && clean(baseText) && !clean(out?.solution)) {
+    const pre = cleanInstituteSolutionBody(baseText)
+    return { ...q, solution: clean(pre) ? pre : baseText }
+  }
+  return out
+}
+
+function withInstituteSolutionCleanup(q) {
   const raw = String(q?.solution ?? '')
   if (!raw.trim()) return q
   if (instituteSolutionLooksLikeRawPdf(raw)) {
@@ -3119,11 +3160,59 @@ function withInstituteBookletStemTidy(q) {
 }
 
 /** Persist a KaTeX-safe wrap when the stored card still fails mathDrawFailure. */
+/**
+ * Repair inline maths whose opening or closing dollar the scan doubled or lost:
+ * "L.H.D. $$=2$ and … at \mathrm{x}=1$" (2019 P1 Q46).
+ */
+export function repairMismatchedInlineMath(text) {
+  const source = String(text ?? '')
+  if (!source.includes('$')) return source
+  return source
+    .split(/(\$\$\s*\\begin\{[a-zA-Z]+\*?\}(?:(?!\$\$)[\s\S])*?\\end\{[a-zA-Z]+\*?\}\s*\$\$)/g)
+    .map((part, i) => {
+      if (i % 2 === 1) return part
+      return part
+        .split('\n')
+        .map((line) => {
+          if (!line.includes('$')) return line
+          let out = line
+          // "$$=2$" inside a sentence is an inline equation.
+          out = out.replace(/(^|[^$])\$\$([=<>][^$\n]*)\$(?!\$)/g, '$1$$$2$')
+          // A maths command followed by a closing dollar, with no opening dollar.
+          const pieces = out.split(/(\$\$[^$\n]+\$\$|\$[^$\n]+\$)/g)
+          out = pieces
+            .map((piece, k) => {
+              if (k % 2 === 1) return piece
+              return piece.replace(
+                /(^|[\s,;:(])(\\(?:mathrm|mathbf|frac|sqrt|alpha|beta|theta|lambda|pi|Delta|left)\b[^$\n]*?)\$(?=$|[\s.,;:)])/g,
+                (_m, before, math) => `${before}$${math}$`,
+              )
+            })
+            .join('')
+          // A prose line that ends in $$ after all of its inline maths is closed.
+          if (/[A-Za-z]{3,}\${2,3}\s*$/.test(out) && !/\\(?:begin|end)\{/.test(out)) {
+            const trimmed = out.replace(/\${2,3}\s*$/, '')
+            const singles = (trimmed.match(/\$/g) || []).length
+            if (singles % 2 === 0 && !trimmed.includes('$$')) out = trimmed
+          }
+          return out
+        })
+        .join('\n')
+    })
+    .join('')
+}
+
 function withMathDrawRepaired(q) {
   if (!q || typeof q !== 'object') return q
   const fixPart = (raw) => {
     let s = String(raw ?? '')
     if (!s.trim()) return s
+    if (mathDrawFailure(s)) {
+      const mismatched = repairMismatchedInlineMath(s)
+      if (mismatched !== s && !mathDrawFailure(mismatched) && visibleLatexSourceHits(mismatched).length === 0) {
+        return mismatched
+      }
+    }
     const gi = repairGreatestIntegerBracketsInMath(s)
     if (gi !== s) s = gi
     // multirow[t]{(S)$fig$} smash before other heals (2023 P1 Chem Q16).
@@ -3806,6 +3895,28 @@ export function repairOfficialPyqUntilQuality(paper) {
     if (!changed) break
     failedGoTo = failedNow()
   }
+  // A later booklet restore can put back the scan's mismatched dollars.
+  let delimitersChanged = false
+  for (let i = 0; i < questions.length; i += 1) {
+    const q = questions[i]
+    if (!q || q.adminApproved === true || cardLockedAsHandEdit(q)) continue
+    let next = q
+    for (const key of ['text', 'passageText', 'solution']) {
+      if (typeof q[key] !== 'string' || !q[key].includes('$')) continue
+      if (!mathDrawFailure(q[key])) continue
+      const fixed = repairMismatchedInlineMath(q[key])
+      if (fixed !== q[key] && !mathDrawFailure(fixed) && visibleLatexSourceHits(fixed).length === 0) {
+        next = { ...next, [key]: fixed }
+      }
+    }
+    if (next !== q) {
+      questions[i] = next
+      cleaned.delete(i)
+      delimitersChanged = true
+      questionsChanged = true
+    }
+  }
+  if (delimitersChanged) failedGoTo = failedNow()
   const review = reviewOfficialPyqCards(
     questions.map((q, index) => prepare(index) || q),
     ocr,

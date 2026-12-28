@@ -18,6 +18,7 @@ import {
 import { OFFICIAL_PYQ_AUTO_FIX_MAX, autoFixFlaggedOfficialPyqCards, officialPyqAutoFixTodo } from '../utils/officialPyqAutoFix.js'
 import { getOfficialPyqPendingPaper } from '../utils/officialPyqPendingStore.js'
 import { OFFICIAL_PYQ_FACTS_CONFIRMED_EVENT, autoFixAfterOfficialPyqFactsConfirmed } from '../utils/officialPyqFactsAutoFix.js'
+import { OFFICIAL_PYQ_UPLOAD_REPAIR_EVENT, getOfficialPyqUploadRepair, isOfficialPyqUploadRepairActive } from '../utils/officialPyqUploadRepair.js'
 
 const AUTO_RUN_KEY = 'testvantage-official-pyq-auto-fix-auto'
 
@@ -91,6 +92,7 @@ export default function OfficialPyqOriginalComparePanel({ paperId, flaggedGoTo =
 
   useEffect(() => {
     if (busy || !status?.available || !status?.gemini_key || !isAdminLoggedIn()) return
+    if (isOfficialPyqUploadRepairActive(paperId)) return
     const paper = getOfficialPyqPendingPaper(paperId)
     if (String(paper?.status) !== 'pending_review') return
     // Attaching the original is the request to read the flagged cards against it.
@@ -99,6 +101,7 @@ export default function OfficialPyqOriginalComparePanel({ paperId, flaggedGoTo =
     if (!todo.length) return
     const key = `${paperId}:${Number(paper.originalAttachedAt) || 0}:${todo.join(',')}`
     if (autoRanRef.current.has(key)) return
+    if (getOfficialPyqUploadRepair(paperId)?.handledKey === key) return
     autoRanRef.current.add(key)
     void runAutoFix(true)
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -245,8 +248,28 @@ export default function OfficialPyqOriginalComparePanel({ paperId, flaggedGoTo =
     }
   }
 
+  const [, setUploadRepairTick] = useState(0)
+  useEffect(() => {
+    const onRepair = (event) => {
+      const detail = /** @type {CustomEvent} */ (event).detail || {}
+      if (detail.paperId !== paperId) return
+      setUploadRepairTick((n) => n + 1)
+      if (!detail.final) return
+      // The upload already tried these alerts; do not start a second automatic run.
+      const paper = getOfficialPyqPendingPaper(paperId)
+      const todo = paper ? officialPyqAutoFixTodo(paper) : []
+      autoRanRef.current.add(`${paperId}:${Number(paper?.originalAttachedAt) || 0}:${todo.join(',')}`)
+    }
+    window.addEventListener(OFFICIAL_PYQ_UPLOAD_REPAIR_EVENT, onRepair)
+    return () => window.removeEventListener(OFFICIAL_PYQ_UPLOAD_REPAIR_EVENT, onRepair)
+  }, [paperId])
+
   async function runAutoFix(auto = false) {
     if (busy) return
+    if (isOfficialPyqUploadRepairActive(paperId)) {
+      if (!auto) setSummary('Automatic repair is already running for this uploaded paper.')
+      return
+    }
     setError('')
     setSummary('')
     if (!status?.available) {
@@ -289,7 +312,7 @@ export default function OfficialPyqOriginalComparePanel({ paperId, flaggedGoTo =
    * @param {number} [before] card count before the confirm
    */
   async function runAfterFactsConfirmed(before) {
-    if (busy) {
+    if (busy || isOfficialPyqUploadRepairActive(paperId)) {
       setSummary('Facts confirmed. Auto-fix is already running on this paper, so it was not started twice.')
       return
     }
@@ -332,6 +355,12 @@ export default function OfficialPyqOriginalComparePanel({ paperId, flaggedGoTo =
 
   return (
     <div className="official-pyq-original-compare" data-testid="official-pyq-original-compare">
+      {getOfficialPyqUploadRepair(paperId)?.label &&
+      String(getOfficialPyqPendingPaper(paperId)?.status) === 'pending_review' ? (
+        <p className="official-pyq-progress" role="status" data-testid="official-pyq-upload-repair-preview">
+          {getOfficialPyqUploadRepair(paperId).label}
+        </p>
+      ) : null}
       <p className="form-hint">
         {status?.available ? (
           <>

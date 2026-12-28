@@ -5,6 +5,7 @@
  */
 
 import { cropLinesIntoSmilesPlaces, isOriginalCropUrl } from './mathpixMedia.js'
+import { isPrintedSolutionCrop } from './officialPyqCropIdentity.js'
 import {
   getOfficialPyqPendingPaper,
   listOfficialPyqPendingSummaries,
@@ -133,8 +134,21 @@ export function cropGrowLimit(box, neighbors, dir) {
 function loadImage(url) {
   return new Promise((resolve, reject) => {
     const img = new Image()
-    img.onload = () => resolve(img)
-    img.onerror = () => reject(new Error('crop image'))
+    // A stalled picture must not hold up this paper or every upload waiting behind it.
+    const timer = setTimeout(() => {
+      img.onload = null
+      img.onerror = null
+      img.src = ''
+      reject(new Error('crop image timed out'))
+    }, 45000)
+    img.onload = () => {
+      clearTimeout(timer)
+      resolve(img)
+    }
+    img.onerror = () => {
+      clearTimeout(timer)
+      reject(new Error('crop image'))
+    }
     img.src = url
   })
 }
@@ -158,21 +172,57 @@ async function edgeCut(url, edge) {
 
 /** @type {Map<string, ImageData>} */
 const pages = new Map()
+/** @type {Map<string, Promise<ImageData | null>>} */
+const loadingPages = new Map()
+/** Footer positions stay available after the much larger page pixels leave memory. */
+/** @type {Map<string, number | null>} */
+const pageFooters = new Map()
+const MAX_CACHED_PAGE_BYTES = 128 * 1024 * 1024
+const MAX_CACHED_PAGES = 4
 
 async function pagePixels(paperId, page) {
   const key = `${paperId}:${page}`
   const hit = pages.get(key)
-  if (hit) return hit
-  const img = await loadImage(`/api/official-pyq/original/${encodeURIComponent(paperId)}/page/${page}`)
-  const canvas = document.createElement('canvas')
-  canvas.width = img.naturalWidth || img.width
-  canvas.height = img.naturalHeight || img.height
-  const ctx = canvas.getContext('2d')
-  if (!ctx) return null
-  ctx.drawImage(img, 0, 0)
-  const pixels = ctx.getImageData(0, 0, canvas.width, canvas.height)
-  pages.set(key, pixels)
-  return pixels
+  if (hit) {
+    pages.delete(key)
+    pages.set(key, hit)
+    return hit
+  }
+  const loading = loadingPages.get(key)
+  if (loading) return loading
+  const task = (async () => {
+    const img = await loadImage(`/api/official-pyq/original/${encodeURIComponent(paperId)}/page/${page}`)
+    const canvas = document.createElement('canvas')
+    canvas.width = img.naturalWidth || img.width
+    canvas.height = img.naturalHeight || img.height
+    try {
+      const ctx = canvas.getContext('2d')
+      if (!ctx) return null
+      ctx.drawImage(img, 0, 0)
+      const pixels = ctx.getImageData(0, 0, canvas.width, canvas.height)
+      pageFooters.set(key, pageFooterLimit(pixels))
+      pages.set(key, pixels)
+      let bytes = 0
+      for (const cached of pages.values()) bytes += cached.width * cached.height * 4
+      while (pages.size > 1 && (pages.size > MAX_CACHED_PAGES || bytes > MAX_CACHED_PAGE_BYTES)) {
+        const oldest = pages.keys().next().value
+        if (oldest === undefined) break
+        const removed = pages.get(oldest)
+        if (removed) bytes -= removed.width * removed.height * 4
+        pages.delete(oldest)
+      }
+      return pixels
+    } finally {
+      canvas.width = 0
+      canvas.height = 0
+    }
+  })()
+  loadingPages.set(key, task)
+  try {
+    return await task
+  } finally {
+    loadingPages.delete(key)
+  }
 }
 
 function darkAt(page, x, y) {
@@ -346,6 +396,96 @@ function inkPastEdge(page, box, dir, limit, maxGap = 8) {
   return dir === 'right' ? Math.min(limit, (found + 3) / page.width) : Math.max(limit, (found - 3) / page.width)
 }
 
+/**
+ * Atom labels sit just above vertical chemical bonds, separated by a tiny white gap
+ * (2024 P2 Q41). Include only small labels aligned with those bonds.
+ */
+function atomLabelsAboveBonds(page, box, limit) {
+  const px = boxPx(page, box)
+  const h = page.height
+  const w = page.width
+  const near = Math.max(3, Math.round(h * 0.004))
+  const bondLen = Math.max(6, Math.round(h * 0.008))
+  const bonds = []
+  for (let x = Math.max(0, px.x0); x < Math.min(w, px.x1); x += 1) {
+    let start = -1
+    for (let y = px.y0; y <= px.y0 + near && y < px.y1; y += 1) {
+      if (darkAt(page, x, y)) {
+        start = y
+        break
+      }
+    }
+    if (start < 0) continue
+    let length = 0
+    for (let y = start; y < Math.min(px.y1, start + bondLen); y += 1) {
+      if (!darkAt(page, x, y)) break
+      length += 1
+    }
+    if (length >= bondLen) {
+      bonds.push(x)
+      continue
+    }
+    // Double bonds drawn diagonally also lead to an atom label (2019 P1 Q22).
+    for (const dx of [-1, 1]) {
+      let xx = x
+      let diagonal = 0
+      for (let y = start; y < Math.min(px.y1, start + bondLen); y += 1) {
+        if (y > start && darkAt(page, xx + dx, y)) xx += dx
+        else if (!darkAt(page, xx, y)) break
+        diagonal += 1
+      }
+      if (diagonal >= bondLen && Math.abs(xx - x) >= 2) {
+        bonds.push(x)
+        break
+      }
+    }
+  }
+  if (!bonds.length) return null
+
+  let y = px.y0 - 1
+  let gap = 0
+  while (y > 0 && rowDark(page, y, px.x0, px.x1) < 2) {
+    y -= 1
+    gap += 1
+    if (gap > near) return null
+  }
+  const bottom = y
+  let top = y
+  const maxHeight = Math.max(8, Math.round(h * 0.018))
+  while (y > 0 && bottom - y <= maxHeight && rowDark(page, y, px.x0, px.x1) >= 2) {
+    top = y
+    y -= 1
+  }
+  if (bottom - top + 1 < 3 || bottom - y > maxHeight) return null
+  if (textRow(page, top, px.x0, px.x1)) return null
+
+  // Group the label pixels into horizontal pieces.
+  const columns = []
+  for (let x = Math.max(0, px.x0); x < Math.min(w, px.x1); x += 1) {
+    for (let r = top; r <= bottom; r += 1) {
+      if (darkAt(page, x, r)) {
+        columns.push(x)
+        break
+      }
+    }
+  }
+  if (!columns.length) return null
+  const groups = []
+  const join = Math.max(2, Math.round(w * 0.004))
+  for (const x of columns) {
+    const last = groups[groups.length - 1]
+    if (last && x - last[1] <= join) last[1] = x
+    else groups.push([x, x])
+  }
+  const tolerance = Math.max(2, Math.round(w * 0.003))
+  for (const [a, b] of groups) {
+    if (b - a > w * 0.035) return null
+    if (!bonds.some((x) => x >= a - tolerance && x <= b + tolerance)) return null
+  }
+  const next = Math.max(limit, (top - 2) / h)
+  return next < box.y0 ? next : null
+}
+
 /** Drop an option label sitting on the top of the crop, above the drawing. */
 function trimOptionLabel(page, box) {
   const px = boxPx(page, box)
@@ -370,26 +510,101 @@ function trimOptionLabel(page, box) {
   return box
 }
 
+/** @type {WeakMap<object, number | null>} */
+const footerCache = new WeakMap()
+
+/**
+ * The long horizontal rule above the publisher's footer. Returns the last safe
+ * bottom edge for a crop, or null when the page has no such rule.
+ * @param {{ width: number, height: number, data: ArrayLike<number> }} page
+ * @returns {number | null}
+ */
+export function pageFooterLimit(page) {
+  if (!page?.width || !page?.height || !page.data) return null
+  if (footerCache.has(page)) return footerCache.get(page) ?? null
+  const w = page.width
+  const h = page.height
+  let result = null
+  const from = Math.floor(h * 0.85)
+  const to = Math.min(h - 1, Math.ceil(h * 0.97))
+  for (let y = from; y <= to; y += 1) {
+    if (rowDark(page, y, 0, w) < w * 0.6) continue
+    let run = 0
+    let longest = 0
+    let gap = 0
+    let left = -1
+    let right = -1
+    for (let x = 0; x < w; x += 1) {
+      if (darkAt(page, x, y)) {
+        if (left < 0) left = x
+        right = x
+        run += gap + 1
+        gap = 0
+        longest = Math.max(longest, run)
+      } else if (run > 0) {
+        gap += 1
+        if (gap > 2) {
+          run = 0
+          gap = 0
+        }
+      }
+    }
+    if (longest < w * 0.65) continue
+    let end = y
+    while (end + 1 < h && rowDark(page, end + 1, 0, w) >= w * 0.6) end += 1
+    if (end - y + 1 > Math.max(4, h * 0.012)) {
+      y = end
+      continue
+    }
+    // A footer rule is separated from the content above and has publisher text below it.
+    const above = Math.max(0, y - Math.max(2, Math.round(h * 0.002)))
+    if (rowDark(page, above, 0, w) > w * 0.03) {
+      y = end
+      continue
+    }
+    let footerInk = 0
+    const belowEnd = Math.min(h, end + 1 + Math.round(h * 0.035))
+    for (let b = end + 1; b < belowEnd; b += 1) footerInk += rowDark(page, b, Math.max(0, left), Math.min(w, right + 1))
+    if (footerInk < w * 0.1) {
+      y = end
+      continue
+    }
+    // Nothing substantial is printed below a footer except its own small lines.
+    result = Math.max(0, (y - Math.max(2, Math.round(h * 0.003))) / h)
+    break
+  }
+  footerCache.set(page, result)
+  return result
+}
+
 async function recrop(paperId, box) {
-  const res = await fetch(`/api/official-pyq/original/${encodeURIComponent(paperId)}/crop`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    // growBoxOnPage already fitted box against page pixels and sibling neighbors; server refine must not expand it into the next row (2025 P1 Q30).
-    body: JSON.stringify({ ...box, refine: false }),
-  })
-  if (!res.ok) return null
-  const data = await res.json()
-  const url = String(data?.url ?? '').trim()
-  return url && isOriginalCropUrl(url) ? url : null
+  try {
+    const res = await fetch(`/api/official-pyq/original/${encodeURIComponent(paperId)}/crop`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      // growBoxOnPage already fitted box against page pixels and sibling neighbors; server refine must not expand it into the next row (2025 P1 Q30).
+      body: JSON.stringify({ ...box, refine: false }),
+      ...(typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function'
+        ? { signal: AbortSignal.timeout(45000) }
+        : {}),
+    })
+    if (!res.ok) return null
+    const data = await res.json()
+    const url = String(data?.url ?? '').trim()
+    return url && isOriginalCropUrl(url) ? url : null
+  } catch {
+    // Keep the original picture and the other repairs already made on this paper.
+    return null
+  }
 }
 
 /**
  * Grow one original-page crop while the edge is still cut.
  * @returns {Promise<{ url: string, cut: boolean }>}
  */
-async function growCrop(paperId, url, neighbors, { option = false } = {}) {
+async function growCrop(paperId, url, neighbors, { option = false, printedSolution = false } = {}) {
   const cached = checked.get(url)
-  if (cached && !option) return { url: cached, cut: false }
+  if (cached && !option && !printedSolution) return { url: cached, cut: false }
   let box = parseOriginalCropBox(url)
   if (!box) return { url, cut: false }
   let page = null
@@ -413,14 +628,36 @@ async function growCrop(paperId, url, neighbors, { option = false } = {}) {
     return { url, cut }
   }
   const start = { ...box }
-  const grown = growBoxOnPage(page, box, neighbors, { option })
+  const footer = pageFooterLimit(page)
+  let grown
+  if (printedSolution) {
+    // The printed Sol. locator already bounded this block. Only remove a footer that got in.
+    const trimmed = { ...box }
+    if (footer != null && box.y1 > footer && box.y0 < footer - 0.005) trimmed.y1 = footer
+    grown = { box: trimmed, cut: false }
+  } else {
+    grown = growBoxOnPage(page, box, neighbors, { option })
+  }
   box = grown.box
   const cut = grown.cut
   let current = url
   const same = ['x0', 'y0', 'x1', 'y1'].every((k) => Math.abs(box[k] - start[k]) < 0.0005)
   if (!same) {
     const next = await recrop(paperId, box)
-    if (next) current = next
+    if (next) {
+      current = next
+      if (printedSolution && current.includes('?') && !current.includes('printed_solution=')) {
+        current += '&printed_solution=1'
+      }
+    } else {
+      // The unchanged picture still needs repair; do not remember it as clean.
+      checked.delete(url)
+      return { url, cut: true }
+    }
+  }
+  if (printedSolution) {
+    if (current.includes('?') && !current.includes('printed_solution=')) current += '&printed_solution=1'
+    return { url: current, cut }
   }
   if (!cut) checked.set(url, current)
   return { url: current, cut }
@@ -436,6 +673,12 @@ async function growCrop(paperId, url, neighbors, { option = false } = {}) {
 export function growBoxOnPage(page, startBox, neighbors, { option = false } = {}) {
   const start = { ...startBox }
   let box = { ...startBox }
+  let completedTop = false
+  const footer = pageFooterLimit(page)
+  if (footer != null && box.y1 > footer && box.y0 < footer - 0.005) {
+    box.y1 = footer
+    start.y1 = footer
+  }
   if (option) box = trimOptionLabel(page, box)
   const edges = /** @type {const} */ ([
     ['bottom', 'down'],
@@ -445,7 +688,7 @@ export function growBoxOnPage(page, startBox, neighbors, { option = false } = {}
   ])
   const maxGrow = option ? 0.05 : 0.15
   const cap = {
-    down: Math.min(0.98, start.y1 + maxGrow),
+    down: Math.min(0.98, start.y1 + maxGrow, footer != null && start.y0 < footer ? footer : 0.98),
     up: Math.max(0.02, start.y0 - maxGrow),
     right: Math.min(0.98, start.x1 + maxGrow),
     left: Math.max(0.02, start.x0 - maxGrow),
@@ -457,7 +700,13 @@ export function growBoxOnPage(page, startBox, neighbors, { option = false } = {}
       const near = cropGrowLimit(box, neighbors, dir)
       const limit = dir === 'down' || dir === 'right' ? Math.min(near, cap[dir]) : Math.max(near, cap[dir])
       const nowCut = boxEdgeCut(page, box, edge)
-      const grownTo = nowCut || dir !== 'down' ? null : inkPastEdge(page, box, dir, limit, option ? 8 : 45)
+      const grownTo = nowCut
+        ? null
+        : dir === 'down'
+          ? inkPastEdge(page, box, dir, limit, option ? 8 : 45)
+          : dir === 'up' && !option && step === 0
+            ? atomLabelsAboveBonds(page, box, limit)
+            : null
       if (!nowCut && grownTo == null) break
       const nextBox = { ...box }
       if (dir === 'down') {
@@ -481,13 +730,389 @@ export function growBoxOnPage(page, startBox, neighbors, { option = false } = {}
       }
       box = nextBox
     }
+    if (dir === 'up' && !option && box.y0 < start.y0 && boxEdgeCut(page, start, 'top')) {
+      // A single blank scan row inside a line must not leave the top of that line cut off.
+      const limit = Math.max(cropGrowLimit(box, neighbors, 'up'), cap.up)
+      const px = boxPx(page, box)
+      let top = px.y0
+      let last = -1
+      let gap = 0
+      const maxGap = Math.max(1, Math.round(page.height * 0.0015))
+      // The rest of a cut formula can look like a text line; include only one short line.
+      const maxRise = Math.max(6, Math.round(page.height * 0.016))
+      let ended = false
+      for (let y = px.y0 - 1; y > Math.max(0, Math.round(limit * page.height), px.y0 - maxRise); y -= 1) {
+        if (rowDark(page, y, px.x0, px.x1) > 0) {
+          last = y
+          gap = 0
+        } else {
+          gap += 1
+          if (gap > maxGap) {
+            ended = true
+            break
+          }
+        }
+      }
+      if (last >= 0 && ended) {
+        top = Math.max(Math.round(limit * page.height), last - 2)
+        box = { ...box, y0: Math.min(box.y0, top / page.height) }
+        completedTop = true
+      }
+    }
     box = pullOffText(page, box, edge)
   }
   if (option) box = trimOptionLabel(page, box)
-  box = trimTextLineInside(page, box, 'top')
+  if (!completedTop) box = trimTextLineInside(page, box, 'top')
   box = trimTextLineInside(page, box, 'bottom')
+  if (footer != null && box.y1 > footer && box.y0 < footer - 0.005) box.y1 = footer
+  if (!option) box = trimBelowSharedFigureRow(page, box, neighbors)
+  box = finishClippedLabels(page, box, neighbors, footer)
+  if (!option) box = includeReactionArrowLabels(page, box, neighbors, start)
   const cutEdges = ['bottom', 'top', 'left', 'right'].filter((edge) => boxEdgeCut(page, box, edge))
   return { box, cut: cutEdges.length > 0, cutEdges }
+}
+
+/**
+ * Side-by-side drawings share a row of captions. Remove answer text caught below
+ * that row when one drawing's crop extends farther down than its siblings (2019 P1 Q22).
+ */
+function trimBelowSharedFigureRow(page, box, neighbors) {
+  const row = [box]
+  for (const other of neighbors || []) {
+    if (!other || other.page !== box.page) continue
+    if (Math.abs(other.y0 - box.y0) > 0.02) continue
+    if (other.x1 > box.x0 + 0.005 && other.x0 < box.x1 - 0.005) continue
+    if (row.some((r) => Math.abs(r.x0 - other.x0) < 0.005 && Math.abs(r.x1 - other.x1) < 0.005)) continue
+    row.push(other)
+  }
+  if (row.length < 3) return box
+  row.sort((a, b) => a.x0 - b.x0)
+  const h = page.height
+  const left = Math.max(0, Math.round(row[0].x0 * page.width))
+  const right = Math.min(page.width, Math.round(row[row.length - 1].x1 * page.width))
+  const top = Math.round(Math.max(...row.map((r) => r.y0)) * h)
+  const bottom = Math.round(box.y1 * h)
+  const shortest = Math.round(Math.min(...row.map((r) => r.y1)) * h)
+  if (bottom - shortest < h * 0.012) return box
+
+  // Split the area into horizontal bands separated by white rows across the whole set.
+  const bands = []
+  let band = null
+  for (let y = Math.max(0, top); y < Math.min(h, bottom); y += 1) {
+    if (rowDark(page, y, left, right) > 0) {
+      if (!band) {
+        band = { top: y, bottom: y }
+        bands.push(band)
+      } else band.bottom = y
+    } else band = null
+  }
+  for (let i = 1; i < bands.length - 1; i += 1) {
+    const caption = bands[i]
+    const height = caption.bottom - caption.top + 1
+    if (height > h * 0.016 || caption.top < top + h * 0.025) continue
+    // Every drawing has a small caption on this same line.
+    const captioned = row.every((r) => {
+      const a = Math.round(r.x0 * page.width)
+      const b = Math.round(r.x1 * page.width)
+      let lo = b
+      let hi = a
+      for (let y = caption.top; y <= caption.bottom; y += 1) {
+        for (let x = a; x < b; x += 1) {
+          if (darkAt(page, x, y)) {
+            lo = Math.min(lo, x)
+            hi = Math.max(hi, x)
+          }
+        }
+      }
+      return hi >= lo && hi - lo <= page.width * 0.025
+    })
+    if (!captioned) continue
+    const next = bands[i + 1]
+    const boundary = Math.floor((caption.bottom + next.top) / 2)
+    if (boundary > shortest + h * 0.004) continue
+    // The following lines must spread across at least two neighbouring drawing columns.
+    const occupied = row.filter((r) => {
+      for (let y = next.top; y <= next.bottom; y += 1) {
+        if (rowDark(page, y, Math.round(r.x0 * page.width), Math.round(r.x1 * page.width)) > 0) return true
+      }
+      return false
+    })
+    if (occupied.length < 2) continue
+    return { ...box, y1: boundary / h }
+  }
+  return box
+}
+
+/**
+ * Finish a small label whose stroke crosses the crop edge (2026 P1 Q29).
+ * Follow only connected ink, and stop before the next picture.
+ */
+function finishClippedLabels(page, initial, neighbors, footer) {
+  let box = { ...initial }
+  for (const edge of /** @type {const} */ (['bottom', 'top', 'left', 'right'])) {
+    const px = boxPx(page, box)
+    const vertical = edge === 'bottom' || edge === 'top'
+    const forward = edge === 'bottom' || edge === 'right'
+    const sign = forward ? 1 : -1
+    const size = vertical ? page.height : page.width
+    const crossSize = vertical ? page.width : page.height
+    const boundary = edge === 'bottom' ? px.y1 - 1 : edge === 'top' ? px.y0 : edge === 'right' ? px.x1 - 1 : px.x0
+    const from = Math.max(0, vertical ? px.x0 : px.y0)
+    const to = Math.min(crossSize, vertical ? px.x1 : px.y1)
+    const ink = (distance, cross) => {
+      const a = boundary + sign * distance
+      const c = cross
+      if (a < 0 || a >= size || c < 0 || c >= crossSize) return false
+      const x = vertical ? c : a
+      const y = vertical ? a : c
+      const i = (y * page.width + x) * 4
+      return page.data[i] + page.data[i + 1] + page.data[i + 2] < 600
+    }
+    let limit = forward ? 0.98 : 0.02
+    if (edge === 'bottom' && footer != null && box.y0 < footer) limit = Math.min(limit, footer)
+    const dir = edge === 'bottom' ? 'down' : edge === 'top' ? 'up' : edge
+    for (const other of neighbors || []) {
+      if (!other || other.page !== box.page) continue
+      if (vertical ? !overlapsX(box, other) : !overlapsY(box, other)) continue
+      if (dir === 'down' && other.y0 >= box.y1 - 0.008 && other.y0 > box.y0 + 0.01) limit = Math.min(limit, other.y0)
+      if (dir === 'up' && other.y1 <= box.y0 + 0.008 && other.y1 < box.y1 - 0.01) limit = Math.max(limit, other.y1)
+      if (dir === 'right' && other.x0 >= box.x1 - 0.008 && other.x0 > box.x0 + 0.01) limit = Math.min(limit, other.x0)
+      if (dir === 'left' && other.x1 <= box.x0 + 0.008 && other.x1 < box.x1 - 0.01) limit = Math.max(limit, other.x1)
+    }
+    const maxDistance = Math.max(4, Math.round(size * 0.012))
+    const maxWidth = Math.max(12, Math.round(crossSize * 0.045))
+    const pad = Math.round((to - from) * 0.04)
+    const seen = new Set()
+    let farthest = 0
+    let touchesEdge = false
+    for (let c = from + pad; c < to - pad; c += 1) {
+      if (!ink(0, c) || seen.has(`${0}:${c}`)) continue
+      const queue = [[0, c]]
+      seen.add(`${0}:${c}`)
+      let bad = false
+      let depth = 0
+      let lo = c
+      let hi = c
+      for (let n = 0; n < queue.length; n += 1) {
+        const [d, k] = queue[n]
+        depth = Math.max(depth, d)
+        lo = Math.min(lo, k)
+        hi = Math.max(hi, k)
+        if (d > maxDistance || hi - lo > maxWidth || queue.length > 1500) {
+          bad = true
+          break
+        }
+        for (let dd = -1; dd <= 1; dd += 1) {
+          for (let dc = -1; dc <= 1; dc += 1) {
+            const nd = d + dd
+            const nk = k + dc
+            if (nd < 0 || (!dd && !dc)) continue
+            const key = `${nd}:${nk}`
+            if (seen.has(key) || !ink(nd, nk)) continue
+            seen.add(key)
+            queue.push([nd, nk])
+          }
+        }
+      }
+      if (!bad && depth > 0) farthest = Math.max(farthest, depth)
+      if (!bad && depth === 0) touchesEdge = true
+    }
+    let margin = 1
+    if (!farthest && touchesEdge) {
+      // The label ends exactly on the edge; add only blank pixels so a sharper render keeps it whole.
+      margin = Math.max(2, Math.round(size * 0.003))
+      for (let d = 1; d <= margin; d += 1) {
+        let blocked = false
+        for (let c = from; c < to; c += 1) {
+          if (ink(d, c)) {
+            blocked = true
+            break
+          }
+        }
+        if (blocked) {
+          margin = d - 1
+          break
+        }
+      }
+      if (!margin) continue
+    } else if (!farthest) continue
+    const last = boundary + sign * farthest
+    // Include the last ink pixel and, when there is room, a little white space.
+    let target = forward ? (last + 1 + margin) / size : (last - margin) / size
+    const required = !farthest
+      ? forward ? (last + 2) / size : (last - 1) / size
+      : forward ? (last + 1) / size : last / size
+    if (forward) {
+      if (required > limit + 0.00001) continue
+      target = Math.min(target, limit)
+      if (edge === 'bottom') box.y1 = Math.max(box.y1, target)
+      else box.x1 = Math.max(box.x1, target)
+    } else {
+      if (required < limit - 0.00001) continue
+      target = Math.max(target, limit)
+      if (edge === 'top') box.y0 = Math.min(box.y0, target)
+      else box.x0 = Math.min(box.x0, target)
+    }
+  }
+  return box
+}
+
+/**
+ * Reagents printed directly over a reaction arrow belong to the reaction (2019 P1 Q24).
+ * Keep one short label line, and stop before the question text above it.
+ */
+function includeReactionArrowLabels(page, box, neighbors, start) {
+  const px = boxPx(page, box)
+  const w = page.width
+  const h = page.height
+  const x0 = Math.max(0, px.x0)
+  const x1 = Math.min(w, px.x1)
+  const minLen = Math.max(24, Math.round(w * 0.05))
+  const maxLen = Math.round(w * 0.35)
+  const headLen = Math.max(6, Math.round(w * 0.018))
+  const headHeight = Math.max(5, Math.round(h * 0.009))
+  const arrows = []
+
+  const vertical = (x, y, dir, max) => {
+    let n = 0
+    for (let k = 1; k <= max; k += 1) {
+      if (!darkAt(page, x, y + dir * k)) break
+      n += 1
+    }
+    return n
+  }
+  const hasHead = (end, inward, y) => {
+    let upper = 0
+    let lower = 0
+    for (let k = 0; k < headLen; k += 1) {
+      const x = end + inward * k
+      const up = vertical(x, y, -1, headHeight + 1)
+      const down = vertical(x, y, 1, headHeight + 1)
+      if (up > headHeight || down > headHeight) return false
+      upper = Math.max(upper, up)
+      lower = Math.max(lower, down)
+    }
+    return upper >= 2 && lower >= 2
+  }
+
+  const from = Math.max(1, px.y0)
+  const originalTop = start ? Math.max(px.y0, Math.round(start.y0 * h)) : px.y0
+  const to = Math.min(h - 1, px.y1 - 1, originalTop + Math.round(h * 0.032))
+  for (let y = from; y <= to; y += 1) {
+    let x = x0
+    while (x < x1) {
+      if (!darkAt(page, x, y)) {
+        x += 1
+        continue
+      }
+      const a = x
+      while (x < x1 && darkAt(page, x, y)) x += 1
+      const b = x - 1
+      const length = b - a + 1
+      if (length < minLen || length > maxLen) continue
+      if (arrows.some((r) => Math.abs(r.y - y) <= 3 && Math.abs(r.a - a) < headLen && Math.abs(r.b - b) < headLen)) continue
+      let thin = 0
+      let middle = 0
+      for (let c = a + Math.round(length * 0.3); c <= b - Math.round(length * 0.3); c += 1) {
+        middle += 1
+        if (vertical(c, y, -1, 4) + vertical(c, y, 1, 4) <= 3) thin += 1
+      }
+      if (!middle || thin < middle * 0.8) continue
+      if (hasHead(b, -1, y) || hasHead(a, 1, y)) arrows.push({ a, b, y })
+    }
+  }
+  if (!arrows.length) return box
+
+  let target = px.y0
+  let labelBoundary = null
+  let labelTopmost = null
+  const maxGap = Math.max(3, Math.round(h * 0.005))
+  const maxHeight = Math.max(8, Math.round(h * 0.02))
+  for (const arrow of arrows) {
+    const inset = Math.max(headLen, Math.round((arrow.b - arrow.a) * 0.2))
+    const a = arrow.a + inset
+    const b = arrow.b - inset
+    if (b <= a) continue
+    let y = arrow.y - 1
+    // Leave the arrow shaft and find the white gap beneath its reagent.
+    while (y > 0 && arrow.y - y <= maxGap && rowDark(page, y, a, b + 1) > 0) y -= 1
+    if (arrow.y - y > maxGap) continue
+    while (y > 0 && arrow.y - y <= maxGap && rowDark(page, y, a, b + 1) === 0) y -= 1
+    if (y <= 0 || arrow.y - y > maxGap) continue
+
+    const bottom = y
+    let top = y
+    let gap = 0
+    let ended = false
+    for (; y > 0 && bottom - y <= maxHeight; y -= 1) {
+      if (rowDark(page, y, a, b + 1) > 0) {
+        top = y
+        gap = 0
+      } else {
+        gap += 1
+        if (gap >= Math.max(2, Math.round(h * 0.002))) {
+          ended = true
+          break
+        }
+      }
+    }
+    if (!ended || bottom - top + 1 < 3 || bottom - y > maxHeight) continue
+
+    // Dots and tall letters at either end of the arrow are part of the same label.
+    const fullA = Math.max(x0, arrow.a)
+    const fullB = Math.min(x1, arrow.b + 1)
+    let fullGap = 0
+    for (let r = top; r > 0 && bottom - r <= maxHeight; r -= 1) {
+      if (rowDark(page, r, fullA, fullB) > 0) {
+        top = Math.min(top, r)
+        fullGap = 0
+      } else {
+        fullGap += 1
+        if (fullGap >= Math.max(2, Math.round(h * 0.002))) break
+      }
+    }
+
+    // A sentence above the figure usually extends beyond the reaction arrows.
+    let outside = 0
+    let inside = 0
+    const margin = Math.round(w * 0.012)
+    for (let r = top; r <= bottom; r += 1) {
+      for (let c = x0; c < x1; c += 1) {
+        if (!darkAt(page, c, r)) continue
+        if (arrows.some((other) => c >= other.a - margin && c <= other.b + margin)) inside += 1
+        else outside += 1
+      }
+    }
+    if (!inside || outside > inside * 0.15) continue
+
+    let pad = 0
+    const wantPad = Math.max(2, Math.round(h * 0.002))
+    while (pad < wantPad && top - pad - 1 > 0 && rowDark(page, top - pad - 1, x0, x1) === 0) pad += 1
+    const next = top - pad
+    labelBoundary = labelBoundary == null ? next : Math.min(labelBoundary, next)
+    labelTopmost = labelTopmost == null ? top : Math.min(labelTopmost, top)
+    if (next < target) target = next
+  }
+  // Growing a cut reagent label must not carry the crop into the question above it.
+  if (
+    labelBoundary != null &&
+    start &&
+    Math.round(start.y0 * h) >= labelTopmost &&
+    px.y0 < labelBoundary
+  ) {
+    let extraInk = false
+    for (let y = Math.max(0, px.y0); y < labelBoundary; y += 1) {
+      if (rowDark(page, y, x0, x1) > 0) {
+        extraInk = true
+        break
+      }
+    }
+    if (extraInk) return { ...box, y0: labelBoundary / h }
+  }
+  if (target >= px.y0) return box
+  const limit = Math.max(0.02, cropGrowLimit(box, neighbors || [], 'up'))
+  if (target / h < limit) return box
+  return { ...box, y0: target / h }
 }
 
 /**
@@ -746,8 +1371,102 @@ function smilesCount(text) {
   return (String(text ?? '').match(/<smiles\b/gi) || []).length
 }
 
+/** @type {Map<string, number>} */
+const cutSolutionTried = new Map()
+
+/**
+ * A solution made of one picture can lose its last lines if picture fitting trims
+ * the cut text away. Locate the whole printed Sol. block instead (2019 P2 Q7).
+ */
+async function restoreCutPrintedSolution(paperId, index, card) {
+  const solution = String(card?.solution ?? '').trim()
+  const urls = figureUrls(solution)
+  if (urls.length !== 1) return ''
+  const url = urls[0]
+  const box = parseOriginalCropBox(url)
+  if (!box) return ''
+  const rest = solution
+    .replace(/\\includegraphics(?:\[[^\]]*\])?\{[^}]+\}/g, '')
+    .replace(/!\[[^\]]*\]\([^)]+\)/g, '')
+    .replace(url, '')
+    .trim()
+  if (rest) return ''
+  const key = `${paperId}:${index}:${url}`
+  const tried = cutSolutionTried.get(key)
+  if (tried && Date.now() - tried < 5 * 60 * 1000) return ''
+  try {
+    const page = await pagePixels(paperId, box.page)
+    if (!page) return ''
+    /** @type {Array<'bottom' | 'top' | 'left' | 'right'>} */
+    let cutEdges = /** @type {const} */ (['bottom', 'top', 'left', 'right']).filter((edge) =>
+      boxEdgeCut(page, box, edge),
+    )
+    // An earlier pass may have trimmed the cut line away, leaving a clean edge but an incomplete solution.
+    if (!cutEdges.length && card.figureCropCut === true && !isPrintedSolutionCrop(card, url)) {
+      cutEdges = ['bottom', 'top']
+    }
+    if (!cutEdges.length) return ''
+    cutSolutionTried.set(key, Date.now())
+    const { officialPyqPrintedNumberPlace } = await import('./officialPyqOriginalCompare.js')
+    const place = officialPyqPrintedNumberPlace(paperId, index, card)
+    const res = await fetch(`/api/official-pyq/original/${encodeURIComponent(paperId)}/printed-solution-crop`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        printed_number: place.number,
+        card_text: String(card.text ?? ''),
+        occurrence: place.occurrence,
+        same_number_count: place.sameNumberCount,
+      }),
+      ...(typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function'
+        ? { signal: AbortSignal.timeout(120000) }
+        : {}),
+    })
+    if (!res.ok) return ''
+    const got = await res.json()
+    const found = Array.isArray(got?.urls) ? got.urls.map((u) => String(u || '').trim()).filter(Boolean) : []
+    if (!got?.ok || !found.length) return ''
+    const boxes = found.map(parseOriginalCropBox)
+    if (boxes.some((b) => !b)) return ''
+    const same = boxes.find((b) => b && b.page === box.page)
+    if (!same) return ''
+    const overlapW = Math.max(0, Math.min(box.x1, same.x1) - Math.max(box.x0, same.x0))
+    const overlapH = Math.max(0, Math.min(box.y1, same.y1) - Math.max(box.y0, same.y0))
+    const area = (box.x1 - box.x0) * (box.y1 - box.y0)
+    // The located solution must be the same block, and must extend past a cut edge.
+    if ((overlapW * overlapH) / area < 0.7) return ''
+    const extendsPastCut =
+      (cutEdges.includes('bottom') &&
+        (same.y1 > box.y1 + 0.001 || boxes.some((b) => b && b.page > box.page))) ||
+      (cutEdges.includes('top') &&
+        (same.y0 < box.y0 - 0.001 || boxes.some((b) => b && b.page < box.page))) ||
+      (cutEdges.includes('left') && same.x0 < box.x0 - 0.001) ||
+      (cutEdges.includes('right') && same.x1 > box.x1 + 0.001)
+    if (!extendsPastCut) return ''
+    const result = []
+    for (let i = 0; i < found.length; i += 1) {
+      let next = found[i]
+      const b = boxes[i]
+      if (!b) return ''
+      const p = await pagePixels(paperId, b.page)
+      if (!p) return ''
+      const footer = pageFooterLimit(p)
+      if (footer != null && b.y1 > footer && b.y0 < footer - 0.005) {
+        const trimmed = await recrop(paperId, { ...b, y1: footer })
+        if (!trimmed) return ''
+        next = trimmed
+      }
+      if (next.includes('?') && !next.includes('printed_solution=')) next += '&printed_solution=1'
+      result.push(`\\includegraphics{${next}}`)
+    }
+    return result.join('\n')
+  } catch {
+    return ''
+  }
+}
+
 function cardHumanLocked(q) {
-  return q?.adminEdited === true && !officialPyqCardIsMachineEdited(q)
+  return q?.adminApproved === true || (q?.adminEdited === true && !officialPyqCardIsMachineEdited(q))
 }
 
 /**
@@ -828,7 +1547,7 @@ export async function expandCutOriginalOptionCrops(paperId) {
         }
       }
     }
-    const growPart = async (part) => {
+    const growPart = async (part, solutionPart = false) => {
       let next = part
       let partCut = false
       const partBoxes = figureUrls(part).map(parseOriginalCropBox).filter(Boolean)
@@ -836,7 +1555,8 @@ export async function expandCutOriginalOptionCrops(paperId) {
       for (const url of figureUrls(part)) {
         const box = parseOriginalCropBox(url)
         if (!box) continue
-        const grown = await growCrop(paperId, url, partNeighbors.filter((b) => b !== box))
+        const printedSolution = solutionPart && isPrintedSolutionCrop(q, url)
+        const grown = await growCrop(paperId, url, partNeighbors.filter((b) => b !== box), { printedSolution })
         if (grown.cut) {
           figureCut = true
           partCut = true
@@ -867,21 +1587,101 @@ export async function expandCutOriginalOptionCrops(paperId) {
       }
     }
     if (passage) passage = await growPart(passage)
-    if (solution) solution = await growPart(solution)
+    const restoredSolution = solution ? await restoreCutPrintedSolution(paperId, i, q) : ''
+    if (restoredSolution) {
+      solution = restoredSolution
+      moved = true
+    }
+    if (solution) solution = await growPart(solution, true)
+    const footerCrops = []
+    const footerSafe = []
+    for (const url of figureUrls(solution)) {
+      const box = parseOriginalCropBox(url)
+      if (!box || box.y0 < 0.85 || !isPrintedSolutionCrop(q, url)) continue
+      const key = `${paperId}:${box.page}`
+      const page = pageFooters.has(key)
+      const footer = pageFooters.get(key) ?? null
+      if (footer != null && box.y1 <= footer + 0.0001) footerSafe.push(url)
+      else if (!page && Array.isArray(q.footerSafeCropUrls) && q.footerSafeCropUrls.includes(url)) footerSafe.push(url)
+    }
+    for (const part of [text, passage, solution, ...options]) {
+      for (const url of figureUrls(part)) {
+        const box = parseOriginalCropBox(url)
+        if (!box || box.y1 < 0.84) continue
+        const key = `${paperId}:${box.page}`
+        const page = pageFooters.has(key)
+        const footer = pageFooters.get(key) ?? null
+        if (footer != null) {
+          // The saved limit is a few pixels above the rule; only flag a crop that reaches the rule itself.
+          if (box.y1 > footer + 0.0025) footerCrops.push(url)
+        } else if (!page && Array.isArray(q.footerCropUrls) && q.footerCropUrls.includes(url)) {
+          footerCrops.push(url)
+        }
+      }
+    }
+    const footerChanged =
+      JSON.stringify(footerCrops) !== JSON.stringify(q.footerCropUrls || []) ||
+      JSON.stringify(footerSafe) !== JSON.stringify(q.footerSafeCropUrls || [])
     const hadCut = q.optionCropCut === true
     const hadFigureCut = q.figureCropCut === true
-    if (!moved && hadCut === cut && hadFigureCut === figureCut) continue
+    if (!moved && !footerChanged && hadCut === cut && hadFigureCut === figureCut) continue
     const next = { ...q, options, text, solution }
+    if (!Array.isArray(q.options) && !options.length) {
+      if (q.options === undefined) delete next.options
+      else next.options = q.options
+    }
     if (q.passageText != null || passage) next.passageText = passage
     if (cut) next.optionCropCut = true
     else delete next.optionCropCut
     if (figureCut) next.figureCropCut = true
     else delete next.figureCropCut
+    if (footerCrops.length) next.footerCropUrls = footerCrops
+    else delete next.footerCropUrls
+    if (footerSafe.length) next.footerSafeCropUrls = footerSafe
+    else delete next.footerSafeCropUrls
     nextQuestions[i] = next
     changed = true
   }
   if (!changed) return false
-  return Boolean(updateOfficialPyqPendingPaper(paperId, { questions: nextQuestions, releaseAdminEditIndexes: nextQuestions.map((q, i) => (q !== questions[i] ? i : -1)).filter((i) => i >= 0) }))
+  // Pictures take time to cut. Keep anything another step or the admin saved meanwhile.
+  const latest = getOfficialPyqPendingPaper(paperId)
+  if (!latest || String(latest.status) !== 'pending_review') return false
+  const live = Array.isArray(latest.questions) ? latest.questions : []
+  if (live.length !== questions.length) return false
+  const merged = live.slice()
+  const released = []
+  for (let i = 0; i < questions.length; i += 1) {
+    if (nextQuestions[i] === questions[i]) continue
+    const before = questions[i]
+    const now = live[i]
+    if (!now || cardHumanLocked(now)) continue
+    const same =
+      String(now.id ?? '') === String(before?.id ?? '') &&
+      ['text', 'passageText', 'solution', 'options'].every(
+        (key) => JSON.stringify(now[key] ?? '') === JSON.stringify(before?.[key] ?? ''),
+      ) &&
+      Number(now.adminEditedAt || 0) === Number(before?.adminEditedAt || 0)
+    if (!same) continue
+    const next = { ...now, ...nextQuestions[i] }
+    // Preserve metadata written while the pictures were being cut.
+    for (const key of Object.keys(now)) {
+      if (!['text', 'passageText', 'solution', 'options', 'optionCropCut', 'figureCropCut', 'footerCropUrls', 'footerSafeCropUrls'].includes(key)) {
+        next[key] = now[key]
+      }
+    }
+    for (const key of ['optionCropCut', 'figureCropCut']) {
+      if (nextQuestions[i][key]) next[key] = true
+      else delete next[key]
+    }
+    if (nextQuestions[i].footerCropUrls) next.footerCropUrls = nextQuestions[i].footerCropUrls
+    else delete next.footerCropUrls
+    if (nextQuestions[i].footerSafeCropUrls) next.footerSafeCropUrls = nextQuestions[i].footerSafeCropUrls
+    else delete next.footerSafeCropUrls
+    merged[i] = next
+    released.push(i)
+  }
+  if (!released.length) return false
+  return Boolean(updateOfficialPyqPendingPaper(paperId, { questions: merged, releaseAdminEditIndexes: released }))
 }
 
 /**

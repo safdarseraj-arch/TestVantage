@@ -4,6 +4,11 @@
  */
 
 import { getOfficialPyqExamLabel } from '../data/officialPyqSources.js'
+import {
+  cleanOfficialPyqQuestionList,
+  keepDuplicateOptionsRemoved,
+  keepPrintedTextOnSave,
+} from './officialPyqFinalCleanup.js'
 import { alignQuestionsToAdminFactSlots } from './officialPyqAdminFacts.js'
 import {
   deleteOfficialPyqPapersFromIdb,
@@ -1516,7 +1521,11 @@ export function addOfficialPyqPendingPaper(input) {
   const paperName = normalizeOtherPaperName(input.paperName)
   if (other && !paperName) throw new Error('Type the name of this paper. It cannot be empty.')
   if (book && !String(input.bookId || '').trim()) throw new Error('A book part needs its book id.')
-  const questions = Array.isArray(input.questions) ? input.questions : []
+  const incoming = Array.isArray(input.questions) ? input.questions : []
+  const questions =
+    String(input.status ?? 'pending_review') === 'pending_review'
+      ? cleanOfficialPyqQuestionList(incoming, String(input.preparedText ?? ''))
+      : incoming
   const uniq = `${now}-${Math.random().toString(36).slice(2, 9)}`
   const session = !other && input.session ? String(input.session) : undefined
   const slug = paperName.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '')
@@ -1675,7 +1684,7 @@ export function officialPyqAutoRewriteBlocked(paper) {
 
 /**
  * @param {string} id
- * @param {Partial<OfficialPyqPendingPaper> & { allowPublishedQuestionWrite?: boolean, releaseAdminEditIndexes?: number[] }} updates
+ * @param {Partial<OfficialPyqPendingPaper> & { allowPublishedQuestionWrite?: boolean, releaseAdminEditIndexes?: number[], preserveUndo?: boolean }} updates
  */
 export function updateOfficialPyqPendingPaper(id, updates) {
   const root = loadRoot()
@@ -1721,6 +1730,7 @@ export function updateOfficialPyqPendingPaper(id, updates) {
     allowEmptyQuestions: _allowEmptyQuestions,
     allowPublishedQuestionWrite: _allowPublishedQuestionWrite,
     releaseAdminEditIndexes: _releaseAdminEditIndexes,
+    preserveUndo: _preserveUndo,
     ...safeUpdates
   } = updates || {}
   const adminFacts = Object.prototype.hasOwnProperty.call(safeUpdates, 'adminFacts')
@@ -1732,6 +1742,20 @@ export function updateOfficialPyqPendingPaper(id, updates) {
       String(prev.preparedText ?? '').trim() ||
       String(memoryPaperById?.get(prev.id)?.preparedText ?? '')
     nextQuestions = alignQuestionsToAdminFactSlots(nextQuestions, adminFacts, ocr)
+  }
+  if (
+    wantsQuestions &&
+    !publishedLocked &&
+    String(prev.status) === 'pending_review' &&
+    (!updates.status || String(updates.status) === 'pending_review') &&
+    updates.preserveUndo !== true
+  ) {
+    nextQuestions = keepDuplicateOptionsRemoved(prev.questions, nextQuestions)
+    nextQuestions = keepPrintedTextOnSave(
+      prev.questions,
+      nextQuestions,
+      () => getOfficialPyqPendingOcrText(id) || String(prev.preparedText ?? ''),
+    )
   }
   const nextNotes = Object.prototype.hasOwnProperty.call(safeUpdates, 'notes')
     ? String(safeUpdates.notes ?? '')

@@ -5,6 +5,8 @@
  */
 
 import { solutionDrawingAsTextReason } from './solutionDrawingAsText.js'
+import { cardHasConfirmedFooterCrop, isPrintedSolutionCrop } from './officialPyqCropIdentity.js'
+import { cleanOfficialPyqKnownLeftovers, officialPyqKnownLeftoverReason } from './officialPyqFinalCleanup.js'
 import {
   cutPrintedSolutionTail,
   peelMatchingSolutionProseFromStem,
@@ -327,7 +329,7 @@ function hasScrapOption(q) {
   return scrapOpt || leftovers || blank || repeats || cut
 }
 
-export const LOCAL_QUALITY_REVISION = 91
+export const LOCAL_QUALITY_REVISION = 92
 
 /**
  * Layout slips that draw without errors but look wrong (2024 P1 Math Q14/Q15/Q17, Chem Q4):
@@ -1490,6 +1492,7 @@ function drawnReason(q) {
 
 /** A crop whose top is already in the footer band is the publisher line, not the drawing (2019 P2 Chem Q8). */
 export function originalCropIsPageFooter(q) {
+  if (cardHasConfirmedFooterCrop(q)) return true
   const fields = [
     { text: String(q?.text ?? ''), solution: false },
     { text: String(q?.passageText ?? ''), solution: false },
@@ -1506,10 +1509,13 @@ export function originalCropIsPageFooter(q) {
       // A solution may begin on the last line of a page and continue on the next (2019 P1 Q8).
       const printedSolution =
         field.solution &&
-        (params.get('printed_solution') === '1' ||
+        (isPrintedSolutionCrop(q, m[0]) ||
+          params.get('printed_solution') === '1' ||
           q?.editSource === 'auto_printed_solution_crop' ||
           q?.autoFix?.source === 'auto_printed_solution_crop')
-      if (printedSolution && y1 > y0 && y1 <= 0.92) continue
+      const verifiedAboveFooter =
+        Array.isArray(q?.footerSafeCropUrls) && q.footerSafeCropUrls.includes(m[0])
+      if (printedSolution && y1 > y0 && (y1 <= 0.92 || verifiedAboveFooter)) continue
       if (Number.isFinite(y0) && y0 >= 0.85) return true
     }
   }
@@ -1858,6 +1864,13 @@ export function officialPyqCardNeedsOriginalPage(q) {
 }
 
 function cardDamageReason(q, fresh, passageLostFigure, solutionRules = true, items = [], ocr = '') {
+  // Keep the specific existing explanation when it already names the problem.
+  const existing = existingCardDamageReason(q, fresh, passageLostFigure, solutionRules, items, ocr)
+  if (existing) return existing
+  return solutionRules ? officialPyqKnownLeftoverReason(q, ocr) : existing
+}
+
+function existingCardDamageReason(q, fresh, passageLostFigure, solutionRules = true, items = [], ocr = '') {
   if (/(?:^|\n)\s*\}\s*(?:\n|$)/.test(String(q?.text ?? ''))) {
     return 'A leftover brace from the page is still in the question'
   }
@@ -3791,6 +3804,19 @@ export function repairOfficialPyqUntilQuality(paper) {
       shown[index] = cleanCard(adopted, ocr)
     } else {
       shown[index] = view
+    }
+    // Restoring from the scan can put back a printed number or repeated options.
+    if (
+      (!paper?.status || String(paper.status) === 'pending_review') &&
+      questions[index] &&
+      !isOfficialPyqPlaceholder(questions[index])
+    ) {
+      const tidy = cleanOfficialPyqKnownLeftovers(questions[index], ocr)
+      if (tidy !== questions[index]) {
+        questions[index] = tidy
+        shown[index] = cleanCard(tidy, ocr)
+        questionsChanged = true
+      }
     }
     cleaned.add(index)
     return shown[index]

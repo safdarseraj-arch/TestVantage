@@ -32,6 +32,23 @@ function openingPattern(rest) {
 export function stemWithoutPrintedNumber(q, ocr) {
   const text = String(q?.text ?? '')
   const printed = Number(q?.printedNumber)
+  // Sections restart their numbering, so the number printed on the page can differ from the
+  // card's place in the subject (2019 P1 Chem Q17 is printed "Q.5"). Trust an explicit Q marker
+  // in the scan followed by the same opening words.
+  const explicitLead = text.match(MARKER_LEAD_RE)
+  const leadAny = text.match(NUMBER_LEAD_RE)
+  const candidate = explicitLead || leadAny
+  if (candidate && Number(candidate[1]) !== printed) {
+    const rest = text.slice(candidate[0].length)
+    const words = rest.trim().split(/\s+/).slice(0, 4)
+    if (words.length >= 3 && /^[A-Z][a-z]{2,}$/.test(words[0])) {
+      const opening = words.map(escapeRe).join('\\s+')
+      const explicit = new RegExp(
+        `(?:\\\\item\\s*\\[\\s*\\*?\\s*Q\\s*\\.?\\s*\\]\\s*|\\bQ\\s*\\.\\s*)${Number(candidate[1])}\\s*[.)]?\\s*${opening}`,
+      )
+      if (explicit.test(String(ocr ?? ''))) return rest.trimStart()
+    }
+  }
   if (!Number.isFinite(printed) || printed <= 0) return ''
   const marker = text.match(MARKER_LEAD_RE)
   if (marker && Number(marker[1]) === printed && text.slice(marker[0].length).trim()) {

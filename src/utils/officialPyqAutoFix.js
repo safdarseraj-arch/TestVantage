@@ -34,7 +34,9 @@ import {
   officialPyqPrintedKeyMissingGoTo,
   persistOfficialPyqQualityRun,
   officialPyqCardNeedsOriginalPage,
+  originalCropIsPageFooter,
 } from './officialPyqLocalQuality.js'
+import { cleanOfficialPyqKnownLeftovers, officialPyqKnownLeftoverReason } from './officialPyqFinalCleanup.js'
 import {
   applyAutoSchemeCropToCard,
   cardNeedsReactionSchemeCrop,
@@ -43,6 +45,7 @@ import { repairSolutionDrawingAsText, SOLUTION_DRAWING_CROP_SOURCE } from './off
 import {
   PRINTED_SOLUTION_CROP_SOURCE,
   repairSolutionFromPrintedPage,
+  solutionCanFallBackToPrintedPage,
   solutionNeedsPrintedPageCrop,
 } from './officialPyqPrintedSolutionCrop.js'
 import { solutionDrawingAsText } from './solutionDrawingAsText.js'
@@ -102,6 +105,9 @@ export function officialPyqAlertGoTo(paper) {
   questions.forEach((q, i) => {
     if (!q || isOfficialPyqPlaceholder(q) || q.adminApproved === true) return
     if (drawnProblems(q).length) out.add(i + 1)
+    if (String(paper?.status ?? 'pending_review') === 'pending_review') {
+      if (originalCropIsPageFooter(q) || officialPyqKnownLeftoverReason(q, ocr)) out.add(i + 1)
+    }
     // List-I row crops after the table / KaTeX where OCR has paper figures.
     if (matchListPaperAlignmentBroken(q, ocr)) out.add(i + 1)
   })
@@ -197,6 +203,9 @@ export function officialPyqAutoFixRejectReason(card, draft, ctx = {}) {
   if (figure) return figure
   const next = applyOfficialPyqCardDraft(card, draft)
   if (!String(next.text ?? '').trim()) return 'the corrected question text is empty'
+  if (originalCropIsPageFooter(next) && !originalCropIsPageFooter(card)) {
+    return 'the correction adds a picture that includes the page footer'
+  }
   const lost = droppedPrintedWords(card, next)
   if (lost.length) return `the correction drops words printed in the question (${lost.slice(0, 4).join(', ')})`
   // Never save a "fix" that still draws structures from scan codes (Q81 / 2012 P2).
@@ -276,6 +285,7 @@ export function officialPyqAutoFixTodo(paper) {
       (Number(card?.autoFix?.pageTries) || 0) < OFFICIAL_PYQ_AUTO_FIX_PAGE_TRIES
     if (structureRetry || pageRetry) return !officialPyqCardHumanEdited(card) || keyOnly.has(goTo)
     if (printedSolutionRetry(card)) return true
+    if (fallbackRetry(card)) return true
     if (alreadyTried(card, keyOnly.has(goTo))) return false
     return !officialPyqCardHumanEdited(card) || keyOnly.has(goTo)
   })
@@ -332,6 +342,15 @@ function printedSolutionRetry(card) {
   )
 }
 
+/** One free fallback for a flagged card whose earlier Compare attempt did not fix it. */
+function fallbackRetry(card) {
+  if (!card || card.adminApproved || officialPyqCardHumanEdited(card)) return false
+  if (!card.autoFix) return false
+  const signature = officialPyqAutoFixSignature(card)
+  if (card.autoFix.fallbackTried === signature) return false
+  return solutionCanFallBackToPrintedPage(card) || originalCropIsPageFooter(card)
+}
+
 /** A person's wording is never rewritten, but the answer printed on the page may still be filled in. */
 function answerOnlyGoTo(paper) {
   try {
@@ -372,6 +391,61 @@ function markAttempt(paperId, index, signatures, info) {
   }
   updateOfficialPyqPendingPaper(paperId, { questions })
 }
+/**
+ * Last free attempt for questions still flagged after the normal repairs.
+ * Changes only the damaged solution or pictures, and never calls AI.
+ */
+async function runFreeFallbackRepairs(paperId, out, opts) {
+  let paper = getOfficialPyqPendingPaper(paperId)
+  if (!paper || String(paper.status) !== 'pending_review') return
+  for (const goTo of officialPyqAlertGoTo(paper)) {
+    if (opts.signal?.aborted) return
+    paper = getOfficialPyqPendingPaper(paperId)
+    if (!paper || String(paper.status) !== 'pending_review') return
+    const index = goTo - 1
+    const card = paper.questions?.[index]
+    if (!card || isOfficialPyqPlaceholder(card) || card.adminApproved || officialPyqCardHumanEdited(card)) continue
+    const signature = officialPyqAutoFixSignature(card)
+    if (card.autoFix?.fallbackTried === signature) continue
+    const printed = solutionCanFallBackToPrintedPage(card)
+    const footer = originalCropIsPageFooter(card)
+    if (!printed && !footer) continue
+    try {
+      if (footer) {
+        const { expandCutOriginalOptionCrops } = await import('./officialPyqCutOptionCrops.js')
+        await expandCutOriginalOptionCrops(paperId)
+      }
+      let current = getOfficialPyqPendingPaper(paperId)
+      if (!current || String(current.status) !== 'pending_review') return
+      let now = current.questions?.[index]
+      if (!now || officialPyqCardHumanEdited(now) || now.adminApproved) continue
+      if (solutionCanFallBackToPrintedPage(now)) {
+        opts.onProgress?.(0, 1, `Auto-fix · Cutting the solution of Q ${goTo} from the original PDF…`)
+        await repairSolutionFromPrintedPage(paperId, index, { fallback: true })
+      }
+      current = getOfficialPyqPendingPaper(paperId)
+      if (!current || String(current.status) !== 'pending_review') return
+      now = current.questions?.[index]
+      if (!now) continue
+      const afterSignature = officialPyqAutoFixSignature(now)
+      const qs = current.questions.slice()
+      qs[index] = { ...now, autoFix: { ...(now.autoFix || {}), fallbackTried: afterSignature } }
+      updateOfficialPyqPendingPaper(paperId, { questions: qs })
+      if (afterSignature !== signature || (footer && !originalCropIsPageFooter(now))) {
+        recheckOfficialPyqCardQuality(paperId, index)
+        const checked = getOfficialPyqPendingPaper(paperId)
+        if (checked && !officialPyqAlertGoTo(checked).includes(goTo)) {
+          if (Array.isArray(out.fixed) && !out.fixed.includes(goTo)) out.fixed.push(goTo)
+          if (Array.isArray(out.stillFlagged)) out.stillFlagged = out.stillFlagged.filter((n) => n !== goTo)
+          if (Array.isArray(out.needsAdmin)) out.needsAdmin = out.needsAdmin.filter((n) => n.goTo !== goTo)
+        }
+      }
+    } catch {
+      /* the question remains flagged for review */
+    }
+  }
+}
+
 /** @type {Map<string, Promise<any>>} */
 const activeAutoFixes = new Map()
 
@@ -389,9 +463,16 @@ export async function autoFixFlaggedOfficialPyqCards(paperId, opts = {}) {
   // One Auto-fix at a time per paper: the upload, the preview and Confirm facts may all start it.
   const running = activeAutoFixes.get(paperId)
   if (running) return running
-  const job = runAutoFixFlaggedOfficialPyqCards(paperId, opts).finally(() => {
-    activeAutoFixes.delete(paperId)
-  })
+  const job = runAutoFixFlaggedOfficialPyqCards(paperId, opts)
+    .then(async (out) => {
+      if (!opts.storedOnly && !opts.signal?.aborted && out && !out.aborted) {
+        await runFreeFallbackRepairs(paperId, out, opts)
+      }
+      return out
+    })
+    .finally(() => {
+      activeAutoFixes.delete(paperId)
+    })
   activeAutoFixes.set(paperId, job)
   return job
 }
@@ -550,7 +631,7 @@ async function runAutoFixFlaggedOfficialPyqCards(paperId, opts = {}) {
   const keyOnly = answerOnlyGoTo(paper)
   for (const goTo of officialPyqAlertGoTo(paper)) {
     const card = paper.questions[goTo - 1]
-    if (!card || isOfficialPyqPlaceholder(card)) continue
+    if (!card || isOfficialPyqPlaceholder(card) || card.adminApproved === true) continue
     // SMILES / scan structure codes: retry Compare a few times until a page crop replaces them.
     // Skipping "already tried" left figure flags forever after one miss.
     const structureRetry =
@@ -577,7 +658,7 @@ async function runAutoFixFlaggedOfficialPyqCards(paperId, opts = {}) {
       !pageRetry &&
       !printedSolutionRetry(card)
     ) {
-      out.skippedTried.push(goTo)
+      if (!fallbackRetry(card)) out.skippedTried.push(goTo)
     }
     else todo.push(goTo)
   }
@@ -620,7 +701,9 @@ async function runAutoFixFlaggedOfficialPyqCards(paperId, opts = {}) {
             source: cheap.sources.join('+'),
           })
           const rechecked = recheckOfficialPyqCardQuality(paperId, index)
-          const still = (rechecked?.localQuality?.failedGoTo || []).map(Number).includes(goTo)
+          const still =
+            (rechecked?.localQuality?.failedGoTo || []).map(Number).includes(goTo) ||
+            officialPyqAlertGoTo(getOfficialPyqPendingPaper(paperId)).includes(goTo)
           if (!still) {
             out.fixed.push(goTo)
             continue
@@ -836,6 +919,21 @@ async function runAutoFixFlaggedOfficialPyqCards(paperId, opts = {}) {
     } else {
       const shown = officialPyqCardForAdmin(paperId, liveCard)
       draft = officialPyqDraftFromSuggestion(shown, compared)
+      const proposed = applyOfficialPyqCardDraft(liveCard, draft)
+      const tidy = cleanOfficialPyqKnownLeftovers(
+        { ...proposed, adminApproved: false, adminEdited: false },
+        ocr,
+      )
+      if (tidy.text !== proposed.text || tidy.passageText !== proposed.passageText ||
+          tidy.solution !== proposed.solution || JSON.stringify(tidy.options) !== JSON.stringify(proposed.options)) {
+        draft = {
+          ...draft,
+          text: String(tidy.text ?? ''),
+          passageText: String(tidy.passageText ?? ''),
+          solution: String(tidy.solution ?? ''),
+          options: Array.isArray(tidy.options) ? tidy.options : [],
+        }
+      }
       const reject = officialPyqAutoFixRejectReason(shown, draft, { ocr, printedNumber: officialPyqPrintedNumber(liveCard, index) })
       if (reject) {
         note(`Correction not used: ${reject}`)

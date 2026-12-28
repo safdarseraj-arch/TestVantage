@@ -810,6 +810,11 @@ def locate_question_local(
     }
 
 
+_PAGE_RENDER_LOCK = threading.RLock()
+_PAGE_RENDER_CACHE: dict[tuple, tuple[bytes, str]] = {}
+_PAGE_RENDER_CACHE_BYTES = 32 * 1024 * 1024
+
+
 def render_original_page(paper_id: str, page: int) -> tuple[bytes, str]:
     """One original page as a picture, drawn locally with PyMuPDF (or the stored image)."""
     path = _original_file(paper_id)
@@ -821,11 +826,26 @@ def render_original_page(paper_id: str, page: int) -> tuple[bytes, str]:
             return _picture_png(raw), "image/png"
         except Exception:
             return raw, _IMAGE_SUFFIXES[path.suffix]
-    with fitz.open(str(path)) as doc:
-        if not 1 <= page <= doc.page_count:
-            raise ValueError(f"Page {page} is not in the original paper (1-{doc.page_count}).")
-    images = _render_pages(path, [page])
-    return images[0]
+    # Draw one requested page at a time and reuse recent pages; drawing is memory-heavy.
+    with _PAGE_RENDER_LOCK:
+        stat = path.stat()
+        key = (str(path), stat.st_mtime_ns, stat.st_size, page)
+        cached = _PAGE_RENDER_CACHE.pop(key, None)
+        if cached is not None:
+            _PAGE_RENDER_CACHE[key] = cached
+            return cached
+        with fitz.open(str(path)) as doc:
+            if not 1 <= page <= doc.page_count:
+                raise ValueError(f"Page {page} is not in the original paper (1-{doc.page_count}).")
+        result = _render_pages(path, [page])[0]
+        if len(result[0]) <= _PAGE_RENDER_CACHE_BYTES:
+            while _PAGE_RENDER_CACHE and (
+                sum(len(item[0]) for item in _PAGE_RENDER_CACHE.values()) + len(result[0])
+                > _PAGE_RENDER_CACHE_BYTES
+            ):
+                _PAGE_RENDER_CACHE.pop(next(iter(_PAGE_RENDER_CACHE)))
+            _PAGE_RENDER_CACHE[key] = result
+        return result
 
 
 def _reading_order_words(doc: fitz.Document) -> list[tuple[int, float, float, str]]:
@@ -1361,6 +1381,53 @@ def _look_page(look: fitz.Document | None, page: int, pdf_page: fitz.Page) -> fi
     return candidate
 
 
+def _visual_footer_limit(page: fitz.Page) -> float | None:
+    """Safe bottom edge above a wide footer rule, including scanned pages without text."""
+    import numpy as np
+
+    try:
+        rect = page.rect
+        if rect.width <= 0 or rect.height <= 0:
+            return None
+        scale = 1000.0 / rect.width
+        clip = fitz.Rect(rect.x0, rect.y0 + rect.height * 0.84, rect.x1, rect.y1)
+        pix = page.get_pixmap(matrix=fitz.Matrix(scale, scale), clip=clip, colorspace=fitz.csGRAY, alpha=False)
+        gray = np.frombuffer(pix.samples, dtype=np.uint8).reshape(pix.height, pix.stride)[:, : pix.width]
+        ink = gray < 180
+        h, w = ink.shape
+        full_h = rect.height * scale
+        counts = ink.sum(axis=1)
+        y = 0
+        while y < h:
+            fraction = (pix.y + y) / full_h
+            if fraction < 0.85 or fraction > 0.97 or counts[y] < w * 0.6:
+                y += 1
+                continue
+            xs = np.flatnonzero(ink[y])
+            longest = 0
+            if xs.size:
+                breaks = np.flatnonzero(np.diff(xs) > 3)
+                starts = np.concatenate(([0], breaks + 1))
+                ends = np.concatenate((breaks, [xs.size - 1]))
+                longest = int(np.max(xs[ends] - xs[starts] + 1))
+            end = y
+            while end + 1 < h and counts[end + 1] >= w * 0.6:
+                end += 1
+            above = max(0, y - max(2, int(round(full_h * 0.002))))
+            below = ink[end + 1 : min(h, end + 1 + int(round(full_h * 0.035)))]
+            if (
+                longest >= w * 0.65
+                and end - y + 1 <= max(4, full_h * 0.012)
+                and counts[above] <= w * 0.03
+                and int(below.sum()) >= w * 0.1
+            ):
+                return max(0.0, fraction - max(2, round(full_h * 0.003)) / full_h)
+            y = end + 1
+    except Exception:
+        logger.debug("Footer detection skipped", exc_info=True)
+    return None
+
+
 def crop_original_page(
     paper_id: str, page: int, box: dict[str, Any], *, refine: bool = True, grow: str = "lrtb"
 ) -> dict[str, Any]:
@@ -1388,7 +1455,18 @@ def crop_original_page(
         if refine:
             look = _look_doc(_original_file(paper_id), path)
             try:
-                clip, (x0, y0, x1, y1) = _refined_clip(pdf_page, _look_page(look, page, pdf_page), (x0, y0, x1, y1), grow)
+                look_page = _look_page(look, page, pdf_page)
+                clip, (x0, y0, x1, y1) = _refined_clip(pdf_page, look_page, (x0, y0, x1, y1), grow)
+                if y1 >= 0.85:
+                    footer = _visual_footer_limit(look_page or pdf_page)
+                    if footer is not None and y0 < footer - 0.005 and y1 > footer:
+                        y1 = footer
+                        clip = fitz.Rect(
+                            rect.x0 + x0 * rect.width,
+                            rect.y0 + y0 * rect.height,
+                            rect.x0 + x1 * rect.width,
+                            rect.y0 + y1 * rect.height,
+                        ) & rect
             finally:
                 if look is not None:
                     look.close()
@@ -3810,6 +3888,9 @@ def _page_footer_y(page: fitz.Page) -> float:
             continue
         if "FIITJEE" in token.upper() or token.lower().startswith("www."):
             footer = min(footer, float(word[1]) / height - 0.012)
+    visual = _visual_footer_limit(page)
+    if visual is not None:
+        footer = min(footer, visual)
     return max(0.80, footer)
 
 

@@ -5,6 +5,7 @@
  */
 
 import { fillMissingPyqMcqOptions } from './pyqGeminiExtract.js'
+import { cleanOfficialPyqKnownLeftovers } from './officialPyqFinalCleanup.js'
 import { healInstituteSolutionMath } from './instituteSolutionsParse.js'
 import { mathDrawFailure } from './mathDrawCheck.js'
 import { visibleLatexSourceHits } from './visibleLatexSource.js'
@@ -115,12 +116,20 @@ export function repairEmptyMcqOptionsFromOcr(q, ocr = '') {
  * @returns {{ card: any, sources: string[] }}
  */
 export function applyCheapOfficialPyqCardRepairs(card, ocr = '') {
-  if (!card || typeof card !== 'object' || isOfficialPyqPlaceholder(card) || card.adminEdited === true) {
+  const machineEdited = card?.adminEdited === true && String(card?.editSource ?? '').startsWith('auto_')
+  if (
+    !card ||
+    typeof card !== 'object' ||
+    isOfficialPyqPlaceholder(card) ||
+    card.adminApproved === true ||
+    (card.adminEdited === true && !machineEdited)
+  ) {
     return { card, sources: [] }
   }
   /** @type {string[]} */
   const sources = []
-  let next = card
+  let next = cleanOfficialPyqKnownLeftovers(card, ocr)
+  if (next !== card) sources.push('auto_leftover_cleanup')
 
   const withOpts = repairEmptyMcqOptionsFromOcr(next, ocr)
   const optsBefore = (Array.isArray(next.options) ? next.options : [])

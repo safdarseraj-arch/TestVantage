@@ -107,6 +107,46 @@ async function defaultDeps() {
     heal: heal.maybeAutoHealOfficialPyqGapsFromSavedPdf,
     needsPrinted: printed.solutionNeedsPrintedPageCrop,
     printed: printed.repairSolutionFromPrintedPage,
+    fallbackPrinted: (paperId, index) => printed.repairSolutionFromPrintedPage(paperId, index, { fallback: true }),
+    canFallbackPrinted: printed.solutionCanFallBackToPrintedPage,
+    crops: async (paperId) => {
+      const crops = await import('./officialPyqCutOptionCrops.js')
+      return crops.expandCutOriginalOptionCrops(paperId)
+    },
+    cleanup: async (paperId) => {
+      const { cleanOfficialPyqQuestionList } = await import('./officialPyqFinalCleanup.js')
+      const current = pending(paperId)
+      if (!current) return false
+      const ocr = getOfficialPyqPendingOcrText(paperId) || String(current.preparedText ?? '')
+      const questions = cleanOfficialPyqQuestionList(current.questions || [], ocr)
+      if (questions === current.questions) return false
+      const changed = questions.map((q, i) => (q !== current.questions[i] ? i : -1)).filter((i) => i >= 0)
+      return Boolean(updateOfficialPyqPendingPaper(paperId, { questions, releaseAdminEditIndexes: changed }))
+    },
+  }
+}
+
+async function checkPicturesAndText(paperId, deps) {
+  if (!pending(paperId)) return
+  if (deps.crops) {
+    setState(paperId, { state: 'running', label: 'Checking the size and edges of every picture…' })
+    await pause()
+    try {
+      if (pending(paperId)) await deps.crops(paperId)
+    } catch {
+      /* the quality check still reports remaining problems */
+    }
+  }
+  if (deps.cleanup && pending(paperId)) {
+    try {
+      await deps.cleanup(paperId)
+    } catch {
+      /* keep the saved questions */
+    }
+  }
+  const current = pending(paperId)
+  if (current && (deps.crops || deps.cleanup)) {
+    updateOfficialPyqPendingPaper(paperId, { localQuality: deps.check(current) })
   }
 }
 
@@ -169,6 +209,9 @@ async function run(paperId, opts) {
     if (paper) deps.persist(paper)
   }
 
+  // Every picture is checked, including those on cards with no warning.
+  await checkPicturesAndText(paperId, deps)
+
   let error = ''
   let note = ''
   let comparedWithOriginal = false
@@ -221,10 +264,13 @@ async function run(paperId, opts) {
             paper = pending(paperId)
             if (!paper) break
             const card = paper.questions?.[n - 1]
-            if (!card || card.adminApproved || deps.humanEdited(card) || !deps.needsPrinted(card)) continue
+            if (!card || card.adminApproved || deps.humanEdited(card)) continue
+            const direct = deps.needsPrinted(card)
+            const fallback = !direct && deps.canFallbackPrinted?.(card) && deps.fallbackPrinted
+            if (!direct && !fallback) continue
             setState(paperId, { state: 'running', label: `Cutting the solution of Q ${n} from the original PDF…` })
             try {
-              const got = await deps.printed(paperId, n - 1)
+              const got = direct ? await deps.printed(paperId, n - 1) : await deps.fallbackPrinted(paperId, n - 1)
               if (got?.ok) fixed.add(n)
             } catch {
               /* leave the question flagged */
@@ -237,6 +283,9 @@ async function run(paperId, opts) {
       }
     }
   }
+
+  // AI repairs can add new pictures; check the final set before reporting the result.
+  if (comparedWithOriginal || fixed.size) await checkPicturesAndText(paperId, deps)
 
   paper = pending(paperId)
   if (!paper) {

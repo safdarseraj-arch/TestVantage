@@ -7,6 +7,8 @@
 import { officialPyqPrintedNumberPlace } from './officialPyqOriginalCompare.js'
 import { officialPyqDraftFromCard, saveOfficialPyqCardEdit } from './officialPyqCardEdit.js'
 import { getOfficialPyqPendingPaper } from './officialPyqPendingStore.js'
+import { mathDrawFailure } from './mathDrawCheck.js'
+import { visibleLatexSourceHits } from './visibleLatexSource.js'
 
 export const PRINTED_SOLUTION_CROP_SOURCE = 'auto_printed_solution_crop'
 
@@ -24,14 +26,28 @@ export function solutionNeedsPrintedPageCrop(card) {
 }
 
 /**
+ * Fallback when local repair and Compare could not fix a solution: use the printed Sol. block.
+ * A readable solution is never replaced.
+ */
+export function solutionCanFallBackToPrintedPage(card) {
+  if (!card || card.adminApproved) return false
+  if (solutionNeedsPrintedPageCrop(card)) return true
+  const sol = String(card.solution ?? '').trim()
+  if (!sol) return false
+  if (/<smiles\b/i.test(sol)) return true
+  return Boolean(mathDrawFailure(sol) || visibleLatexSourceHits(sol).length)
+}
+
+/**
  * @param {string} paperId
  * @param {number} index 0-based
- * @param {{ crop?: (paperId: string, body: object) => Promise<{ ok?: boolean, urls?: string[] }> }} [opts]
+ * @param {{ fallback?: boolean, crop?: (paperId: string, body: object) => Promise<{ ok?: boolean, urls?: string[] }> }} [opts]
  */
 export async function repairSolutionFromPrintedPage(paperId, index, opts = {}) {
   const paper = getOfficialPyqPendingPaper(paperId)
   const card = paper?.questions?.[index]
-  if (!card || !solutionNeedsPrintedPageCrop(card)) return { ok: false, saved: false }
+  const needed = opts.fallback ? solutionCanFallBackToPrintedPage(card) : solutionNeedsPrintedPageCrop(card)
+  if (!card || !needed) return { ok: false, saved: false }
   const place = officialPyqPrintedNumberPlace(paperId, index, card)
   const crop = opts.crop || requestPrintedSolutionCrop
   const got = await crop(paperId, {
@@ -54,7 +70,7 @@ export async function repairSolutionFromPrintedPage(paperId, index, opts = {}) {
   ) {
     return { ok: false, saved: false, error: 'The question changed while its solution was being cut.' }
   }
-  const draft = officialPyqDraftFromCard(card)
+  const draft = officialPyqDraftFromCard(latest)
   draft.solution = urls
     .map((url) => {
       const marked =

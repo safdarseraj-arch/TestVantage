@@ -10,6 +10,8 @@
  */
 
 import { answerSourceBadgeLabel } from './answerProvenance.js'
+import { cleanOfficialPyqQuestionList } from './officialPyqFinalCleanup.js'
+import { getOfficialPyqUploadRepair, isOfficialPyqUploadRepairActive } from './officialPyqUploadRepair.js'
 import {
   LOCAL_QUALITY_REVISION,
   localOfficialPyqQualityCheck,
@@ -406,6 +408,7 @@ function officialPyqApproveCheck(paper, preHealed) {
       healed = trimOverCountPyqQuestions(healed, expectedCap)
     }
     healed = alignQuestionsToAdminFactSlots(assignUniqueOfficialPyqNumbers(healed), paper.adminFacts, ocr)
+    healed = cleanOfficialPyqQuestionList(healed, ocr)
     healedOut = healed
     if (!healed.length) {
       errors.push(
@@ -523,8 +526,16 @@ export function officialPyqHealProgressPercent(done, total) {
  *
  * @param {string} paperId
  */
+function uploadRepairBlocksApproval(paperId) {
+  const state = getOfficialPyqUploadRepair(paperId)?.state
+  return isOfficialPyqUploadRepairActive(paperId) || state === 'queued' || state === 'running'
+}
+
 function* officialPyqApproveStages(paperId) {
   const paper = getOfficialPyqPendingPaper(paperId)
+  if (uploadRepairBlocksApproval(paperId)) {
+    return { ok: false, errors: ['Automatic repair is still running for this paper. Wait for it to finish before approving.'], questionCount: 0 }
+  }
   yield { pct: 2, label: 'Checking and healing the paper…' }
   const ocr = paper ? getOfficialPyqPendingOcrText(paper.id) : ''
   const ready =
@@ -554,6 +565,9 @@ function* officialPyqApproveStages(paperId) {
   const check = officialPyqApproveCheck(ready, preHealed)
   if (!check.ok || !paper) {
     return { ok: false, errors: check.errors, questionCount: 0 }
+  }
+  if (uploadRepairBlocksApproval(paperId)) {
+    return { ok: false, errors: ['Automatic repair is still running for this paper. Wait for it to finish before approving.'], questionCount: 0 }
   }
 
   yield { pct: 95, label: 'Saving the approved paper…' }

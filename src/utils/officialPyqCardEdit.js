@@ -1005,7 +1005,7 @@ export function approveOfficialPyqCard(paperId, index) {
 
 /** Save an undo, then re-run the paper's quality check so the red banner updates. */
 function saveUndoneCard(paper, questions, index) {
-  const saved = updateOfficialPyqPendingPaper(paper.id, { questions, releaseAdminEditIndexes: [index] })
+  const saved = updateOfficialPyqPendingPaper(paper.id, { questions, releaseAdminEditIndexes: [index], preserveUndo: true })
   if (!saved) return { ok: false, error: 'Could not save — browser storage may be full.' }
   let checked = saved
   try {

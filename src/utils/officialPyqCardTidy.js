@@ -37,6 +37,10 @@ export function stemWithoutPrintedNumber(q, ocr) {
   if (marker && Number(marker[1]) === printed && text.slice(marker[0].length).trim()) {
     return text.slice(marker[0].length).trimStart()
   }
+  // Booklet reprints mark the question "*Q. 2" even when the card's slot number is continuous
+  // (2019 P2 Phys Q10). The star marker is never part of the stem.
+  const starred = text.match(/^\s*\*\s*Q\s*\.?\s*\d{1,3}\s*[.):]?\s+(?=[A-Za-z(\\])/)
+  if (starred && text.slice(starred[0].length).trim()) return text.slice(starred[0].length).trimStart()
   const lead = text.match(NUMBER_LEAD_RE)
   if (!lead || Number(lead[1]) !== printed) return ''
   const rest = text.slice(lead[0].length)
@@ -48,7 +52,8 @@ export function stemWithoutPrintedNumber(q, ocr) {
   return inScan.test(String(ocr ?? '')) ? rest.trimStart() : ''
 }
 
-const OWN_OPTION_LINE_RE = /^\s*(?:\[\s*([A-D])\s*\]|\(\s*([A-D])\s*\)|([A-D])\s*[.)])\s*(\S.*)$/
+const OWN_OPTION_LINE_RE =
+  /^\s*(?:\\item\s*\[\s*([A-D])\s*\.?\s*\]|\[\s*([A-D])\s*\]|\(\s*([A-D])\s*\)|([A-D])\s*[.)])\s*(\S.*)$/
 
 /**
  * The stem without its own options repeated as "[A] … [D]" / "(A) …" lines (2017 P2 Q48).
@@ -63,8 +68,8 @@ export function stemWithoutOwnOptionLines(q) {
   lines.forEach((line, i) => {
     const m = line.match(OWN_OPTION_LINE_RE)
     if (!m) return
-    const at = (m[1] || m[2] || m[3]).charCodeAt(0) - 65
-    const body = compact(m[4])
+    const at = (m[1] || m[2] || m[3] || m[4]).charCodeAt(0) - 65
+    const body = compact(m[5])
     if (body && options[at] && body === options[at]) drop.add(i)
   })
   if (drop.size < 3) return ''
@@ -90,12 +95,13 @@ export function choicesLeftInStem(q) {
   const choices = new Map()
   lines.forEach((line, i) => {
     const m = line.match(OWN_OPTION_LINE_RE)
-    if (m) choices.set(i, m[4].trim())
+    const body = m?.[5]
+    if (body) choices.set(i, body.trim())
   })
   if (choices.size < 3 || choices.size > 4) return null
   const letters = [...choices.keys()].map((i) => {
     const m = lines[i].match(OWN_OPTION_LINE_RE)
-    return m?.[1] || m?.[2] || m?.[3]
+    return m?.[1] || m?.[2] || m?.[3] || m?.[4]
   })
   if (letters.join('') !== 'ABCD'.slice(0, letters.length)) return null
   const labels = ROMAN.slice(0, options.length)

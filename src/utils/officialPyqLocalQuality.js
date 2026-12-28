@@ -327,7 +327,7 @@ function hasScrapOption(q) {
   return scrapOpt || leftovers || blank || repeats || cut
 }
 
-export const LOCAL_QUALITY_REVISION = 82
+export const LOCAL_QUALITY_REVISION = 91
 
 /**
  * Layout slips that draw without errors but look wrong (2024 P1 Math Q14/Q15/Q17, Chem Q4):
@@ -1095,6 +1095,9 @@ export function printedSolutionWasChanged(q, fresh) {
   // onto an honest empty card (2023 P2 Chem Q1 / continuous Q35).
   if (!normalizeSolutionCompareText(printed)) return false
   if (!saved.trim()) return !printedSolutionMissesNumericKey(q, printed)
+  // A page correction that already cleared the blank boxes must not be swapped
+  // back for the scan solution that still has them (2019 P2 Q38).
+  if (savedTextIsCleanerThan(saved, printed)) return false
   if (normalizeSolutionCompareText(saved) === normalizeSolutionCompareText(printed)) return false
   // Same Mathpix crops after heal (stem-span vs end-section layout) — keep as printed.
   if (sameSolutionCropSet(saved, printed)) return false
@@ -1476,7 +1479,36 @@ function drawnReason(q) {
   if (overlappingOriginalCropUrls(q)) {
     return 'Two cropped pictures on this card overlap on the original page (one crop includes another diagram); re-crop them separately'
   }
+  if (originalCropIsPageFooter(q)) {
+    return 'A cropped picture is the page footer, not the printed drawing; it is cut again from the original page'
+  }
+  if (solutionIsOnlyScanPicture(q)) {
+    return 'The solution picture is still the scan crop; it is put back from the original page'
+  }
   return listLayoutDropsPicture(q) ? 'On screen, a picture on the card is not drawn by the List-I / List-II layout' : ''
+}
+
+/** A crop whose top is already in the footer band is the publisher line, not the drawing (2019 P2 Chem Q8). */
+export function originalCropIsPageFooter(q) {
+  const blob = [String(q?.text ?? ''), String(q?.passageText ?? ''), String(q?.solution ?? ''), ...(Array.isArray(q?.options) ? q.options.map((o) => String(o ?? '')) : [])].join('\n')
+  const re = /\/api\/official-pyq\/original\/crops\/[^?\s})"]+\?([^}\s)"]+)/g
+  for (const m of blob.matchAll(re)) {
+    const y0 = Number(new URLSearchParams(m[1]).get('y0'))
+    if (Number.isFinite(y0) && y0 >= 0.85) return true
+  }
+  return false
+}
+
+/** Solution pictures are Mathpix scan crops with no working beside them. */
+export function solutionIsOnlyScanPicture(q) {
+  const sol = String(q?.solution ?? '')
+  if (!/cdn\.mathpix\.com/i.test(sol) || /\/original\/crops\//i.test(sol)) return false
+  const rest = sol
+    .replace(/\\includegraphics(?:\[[^\]]*\])?\{[^}]+\}/g, '')
+    .replace(/!\[[^\]]*\]\([^)]+\)/g, '')
+    .replace(/\bSol\.?\b/gi, '')
+    .trim()
+  return rest.length < 8
 }
 
 /** Two /original/crops/ URLs on the same page whose boxes overlap by >= 35% of the smaller box (2025 P1 Q30). */
@@ -1665,9 +1697,167 @@ export function unlabelledMatchRowsReason(text) {
   return 'Column-I is one picture with no P, Q, R, S labels; each row needs its own label and picture'
 }
 
+/** Mathpix writes an unread symbol as \\square. A box before a reaction arrow is not printed. */
+function withoutSquareBeforeArrow(text) {
+  return String(text ?? '')
+    .replace(/\\square\s*(?=\\(?:long)?mapsto\b|\\longrightarrow\b|\\rightarrow\b|\\leftrightarrow\b|\\Longrightarrow\b)/g, '')
+    .replace(/□\s*(?=⟼|→|⟶|↔)/g, '')
+}
+
+function cardFieldBlob(q) {
+  return [q?.text, q?.passageText, q?.solution, ...(Array.isArray(q?.options) ? q.options : [])]
+    .map((part) => String(part ?? ''))
+    .join('\n')
+}
+
+function cardHasUnreadSquare(q) {
+  return /\\square|□/.test(cardFieldBlob(q))
+}
+
+function cardMatrixReadAsFractionOverZero(q) {
+  const text = `${q?.text ?? ''}\n${q?.passageText ?? ''}`
+  return /\\end\{(?:array|bmatrix|pmatrix)\}[\s\S]{0,48}\\frac\{[^}]+\}\{0\}/.test(text)
+}
+
+function cardHasBrokenExponent(q) {
+  return /\^\{\s*\/\s*\d/.test(cardFieldBlob(q))
+}
+
+function cardDeterminantCollapsed(q) {
+  const text = String(q?.text ?? '')
+  if (/\\right\|\s*=\s*0\}\^/.test(text)) return true
+  return (
+    /Suppose\s+det\b/i.test(text) &&
+    !/\\begin\{(?:vmatrix|array|bmatrix|pmatrix)\}|\\left\s*\|/.test(text)
+  )
+}
+
+function cardHasArrowInsideFraction(q) {
+  return /\\frac\{\s*\\(?:long)?(?:rightarrow|longrightarrow)\s*\}/.test(cardFieldBlob(q))
+}
+
+/** Put the determinant printed in the solution back into a stem that lost its rows. */
+function withCollapsedDeterminantRestored(q) {
+  if (!cardDeterminantCollapsed(q)) return q
+  const sol = String(q?.solution ?? '')
+  const det = sol.match(/\\begin\{array\}\{cc\}[\s\S]*?\\end\{array\}/)
+  if (!det) return q
+  const text = String(q.text ?? '')
+  const body = det[0].replace(/^\\begin\{array\}\{cc\}/, '').replace(/\\end\{array\}$/, '')
+  const printed = `Suppose $$\\det\\left|\\begin{array}{cc}${body}\\end{array}\\right|=0$$ holds`
+  const next = /\\right\|\s*=\s*0\}\^/.test(text)
+    ? text.replace(/Suppose\s+\$\\det[\s\S]*?holds/i, printed)
+    : text.replace(/Suppose\s+det\b[\s\S]*?holds/i, printed)
+  if (next === text || /\\right\|\s*=\s*0\}\^/.test(next)) return q
+  return { ...q, text: next.replace(/\n\$\$[\s\S]*$/, '').trim() }
+}
+
+/** A restored determinant drawn inside one line-broken $...$ is shown as display math. */
+function withDeterminantDisplayMath(q) {
+  const text = String(q?.text ?? '')
+  const next = text
+    .replace(/\${3,}(\\det\\left\|\\begin\{array\}[\s\S]*?\\end\{array\}\\right\|=0)\${3,}/g, (_m, inner) => `$$${inner}$$`)
+    .replace(
+      /(?<!\$)\$(\\det\\left\|\\begin\{array\}[\s\S]*?\\end\{array\}\\right\|=0)\$(?!\$)/g,
+      (_m, inner) => `$$${inner}$$`,
+    )
+  return next === text ? q : { ...q, text: next }
+}
+
+/** How many unread boxes or collapsed matrices a field still shows. */
+function scanSymbolDamage(text) {
+  const s = String(text ?? '')
+  return (s.match(/\\square|□/g) || []).length + (/\\frac\{[^}]+\}\{0\}/.test(s) ? 1 : 0)
+}
+
+/** A saved solution or page crop is cleaner than the scan copy repair wants to put back. */
+function savedTextIsCleanerThan(saved, incoming) {
+  const have = String(saved ?? '')
+  const next = String(incoming ?? '')
+  if (/\/original\/crops\//i.test(have) && !/\/original\/crops\//i.test(next)) return true
+  return scanSymbolDamage(have) < scanSymbolDamage(next)
+}
+
+/**
+ * Put back symbols Mathpix left as a blank box, when the printed mark is unambiguous.
+ * A square on a matrix row stays, so the page crop can replace that working.
+ */
+function repairUnreadScanSymbols(text) {
+  let s = withoutSquareBeforeArrow(text)
+  s = s.replace(/\\square\s*(?=\\times\b)/g, ')').replace(/□\s*(?=×)/g, ')')
+  s = s.replace(/\\square\s*([A-Za-z])\s*(?=\\mid\b)/g, '\\{$1 ').replace(/□\s*([A-Za-z])\s*(?=\|)/g, '{$1 ')
+  s = s.replace(
+    /(\\frac\{(?:[^{}]|\{[^{}]*\})+\}\{(?:[^{}]|\{[^{}]*\})+\})\s*(?:\\mathrm\{t\}|t)\s*\^\{\s*\/\s*(\d+)\s*\}/g,
+    '\\left[$1\\right]^{1/$2}',
+  )
+  s = s
+    .split('\n')
+    .map((line) => {
+      const matrixRow = (line.match(/&/g) || []).length >= 2
+      if (matrixRow || /\\begin\{(?:array|bmatrix|pmatrix|vmatrix)\}/.test(line)) return line
+      const hasArrow = /\\(?:long)?mapsto\b|\\longrightarrow\b|\\rightarrow\b|\\leftrightarrow\b|→|⟼/.test(line)
+      const mathLine = /\\(?:frac|sum|int|sec|cos|sin|lim|sqrt)\b/.test(line)
+      // A missing reaction arrow only. A blank box in a maths line stays for the page crop.
+      if (hasArrow || mathLine || !/\+/.test(line) || !/\\mathrm\{/.test(line)) return line
+      return line.replace(/\\square/g, '\\longrightarrow').replace(/□/g, '→')
+    })
+    .join('\n')
+  // A set the scan opened with a box still needs its closing brace.
+  s = s.replace(/\\\{([A-Za-z])\s*\\mid\b([^\n]*?)(?=\\\\|\n|$)/g, (full, letter, rest) => {
+    if (/\\\}/.test(rest)) return full
+    const dollars = rest.match(/\$\$\s*$/)
+    if (dollars && dollars.index != null) {
+      return `\\{${letter} \\mid${rest.slice(0, dollars.index)}\\}${dollars[0]}`
+    }
+    return `\\{${letter} \\mid${rest}\\}`
+  })
+  return s
+}
+
+function withSquareBeforeArrowRemoved(q) {
+  if (!q || typeof q !== 'object') return q
+  let next = q
+  for (const key of ['text', 'passageText', 'solution']) {
+    if (typeof next[key] !== 'string') continue
+    const cleaned = repairUnreadScanSymbols(next[key])
+    if (cleaned !== next[key]) next = { ...next, [key]: cleaned }
+  }
+  if (Array.isArray(next.options)) {
+    const options = next.options.map((opt) => repairUnreadScanSymbols(opt))
+    if (options.some((opt, i) => opt !== String(next.options[i] ?? ''))) next = { ...next, options }
+  }
+  return withDeterminantDisplayMath(withCollapsedDeterminantRestored(next))
+}
+
+/** Cards whose printed formula has to be read again from the original page. */
+export function officialPyqCardNeedsOriginalPage(q) {
+  return (
+    cardHasUnreadSquare(q) ||
+    cardMatrixReadAsFractionOverZero(q) ||
+    cardHasBrokenExponent(q) ||
+    cardDeterminantCollapsed(q) ||
+    cardHasArrowInsideFraction(q)
+  )
+}
+
 function cardDamageReason(q, fresh, passageLostFigure, solutionRules = true, items = [], ocr = '') {
   if (/(?:^|\n)\s*\}\s*(?:\n|$)/.test(String(q?.text ?? ''))) {
     return 'A leftover brace from the page is still in the question'
+  }
+  if (cardHasUnreadSquare(q)) {
+    return 'A symbol the scan could not read is still a blank box; it is put back from the original page'
+  }
+  if (cardMatrixReadAsFractionOverZero(q)) {
+    return 'A printed matrix was read as a fraction over zero; the matrix is put back from the original page'
+  }
+  if (cardHasBrokenExponent(q)) {
+    return 'An exponent was read without its leading digit; it is put back from the original page'
+  }
+  if (cardDeterminantCollapsed(q)) {
+    return 'A printed determinant lost its rows; the determinant is put back from the original page'
+  }
+  if (cardHasArrowInsideFraction(q)) {
+    return 'A fraction was read as a reaction arrow; the printed symbol is put back from the original page'
   }
   const passageSubject = officialPyqPassageSubjectMismatch(q, ocr)
   if (passageSubject) {
@@ -1948,6 +2138,8 @@ function withBookletSolutionRestored(q, ocr) {
   // Boxes of the original page are the printed Sol. itself, drawn instead of the scan's
   // structure codes / text (2024 P2 Chem Q41); never swap them back for the booklet's copy.
   const pageCropsOnly = !right.length && /\/original\/crops\//i.test(have)
+  // Keep a solution that already lost the scan's blank boxes. The booklet OCR often still has them.
+  if (have.trim() && savedTextIsCleanerThan(have, book)) return dropCutPrintedKeyLine(q)
   const sameWorking =
     pageCropsOnly ||
     (!left.size && !right.length && stripPrintedKeyHead(book) === stripPrintedKeyHead(have)) ||
@@ -2033,7 +2225,10 @@ function withDamageRepaired(q, fresh, siblingPassage, items = [], ocr = '') {
             ? { solution: fresh.solution, answer: null }
             : null)
         const better = String(entry?.solution ?? '').trim()
-        if (better.length > 40 || /\\includegraphics|!\[[^\]]*\]\(|cdn\.mathpix/i.test(better)) {
+        if (
+          (better.length > 40 || /\\includegraphics|!\[[^\]]*\]\(|cdn\.mathpix/i.test(better)) &&
+          !savedTextIsCleanerThan(sol, better)
+        ) {
           next = { ...next, solution: better, solutionSource: 'from_paper' }
         }
       } catch {
@@ -2042,6 +2237,7 @@ function withDamageRepaired(q, fresh, siblingPassage, items = [], ocr = '') {
     }
   }
   next = withInstituteSolutionRepaired(next)
+  next = withMissingBookletAnswer(next, ocr)
   if (isMatrixGridCard(next)) return next
   // Cards rebuilt from an institute solutions OCR already have Ans./Sol./options from that
   // booklet. Re-splitting the same OCR as a "paper scan" wipes good options (JEE Main FIITJEE).
@@ -2051,7 +2247,22 @@ function withDamageRepaired(q, fresh, siblingPassage, items = [], ocr = '') {
     // The card's own printed marker ("*Q. 6 …", "7 …") is never part of the stem (2020 P1 Q6).
     const bookletUnnumbered = stemWithoutPrintedNumber(next, ocr)
     if (bookletUnnumbered) next = { ...next, text: bookletUnnumbered }
+    const withoutOptions = stemWithoutOwnOptionLines(next)
+    if (withoutOptions) next = { ...next, text: withoutOptions }
+    const repeatedPics = stemRepeatsOptionPictures(next)
+    if (repeatedPics) next = { ...next, text: repeatedPics }
+    next = dropOptionFigureRepeatingStem(next)
+    for (const key of ['text', 'passageText']) {
+      const whole = stemWithJoinedFigurePieces(next[key])
+      if (whole) next = { ...next, [key]: whole }
+    }
+    next = withParagraphSplitFromStem(next)
+    next = withBookletParagraphRestored(next, ocr)
     next = withBookletFigureCard(next, ocr)
+    const picsAfterFigure = stemRepeatsOptionPictures(next)
+    if (picsAfterFigure) next = { ...next, text: picsAfterFigure }
+    const optsAfterFigure = stemWithoutOwnOptionLines(next)
+    if (optsAfterFigure) next = { ...next, text: optsAfterFigure }
     next = withMathDrawRepaired(next)
     next = withInstituteSolutionRepaired(next)
     if (siblingPassage && !FIGURE_IN_TEXT_RE.test(String(next.passageText ?? ''))) {
@@ -2119,6 +2330,9 @@ function withDamageRepaired(q, fresh, siblingPassage, items = [], ocr = '') {
   // fresh stem cannot leave the card as one smashed paragraph.
   next = withStructuredListLinesRestored(next)
   if (siblingPassage && !FIGURE_IN_TEXT_RE.test(String(next.passageText ?? ''))) next = { ...next, passageText: siblingPassage }
+  next = withParagraphSplitFromStem(next)
+  next = withBookletParagraphRestored(next, ocr)
+  next = withMissingBookletAnswer(next, ocr)
   return withBookletSolutionRestored(next, ocr)
 }
 
@@ -2559,10 +2773,11 @@ function cardSignature(q) {
 }
 
 function isInstituteOcrCard(q) {
-  return (
-    String(q?.typeSource ?? '') === 'institute_ocr' ||
-    (String(q?.solutionSource ?? '') === 'institute' && String(q?.answerSource ?? '') === 'institute')
-  )
+  if (String(q?.typeSource ?? '') === 'institute_ocr') return true
+  if (String(q?.solutionSource ?? '') !== 'institute') return false
+  if (String(q?.answerSource ?? '') === 'institute') return true
+  // A booklet card whose key was never saved still belongs to the booklet repair, not a scan re-split.
+  return !answerKeyOf(q).has
 }
 
 function letterAnswerCount(q) {
@@ -2646,6 +2861,8 @@ function withBookletFigureCard(q, ocr) {
         })
   let text = String(next.text ?? '')
   if (missing.length) text = `${text.trim()}\n${missing.join('\n')}`.trim()
+  const repeated = stemRepeatsOptionPictures({ ...next, text })
+  if (repeated) text = repeated
   // A stem that stopped before the last printed compound gets the booklet's own tail
   // (2020 P1 Chem Q8 lost compound V). Options already on the card stay.
   const havePlain = stemWords(text)
@@ -2790,9 +3007,102 @@ function withoutTrailingOptionLabel(text, options) {
   return filled ? String(text ?? '').replace(/\n[ \t]*\(\s*[A-D]\s*\)[ \t]*$/, '').trim() : String(text ?? '')
 }
 
+/**
+ * A paragraph question whose stem still holds the shared paragraph and the "\item[A.]" choices
+ * (2019 P2 Chem Q15). The paragraph moves to passageText and the repeated choices leave the stem.
+ */
+function withParagraphSplitFromStem(q) {
+  if (!q || String(q.passageText ?? '').trim()) return q
+  const text = String(q.text ?? '')
+  const at = text.search(/Which of the following (?:options has the correct combination|is the only (?:CORRECT|INCORRECT) combination)/i)
+  if (at < 40 || !/List\s*-?\s*I|paragraph/i.test(text.slice(0, at))) return q
+  let stem = text.slice(at).trim()
+  const options = (Array.isArray(q.options) ? q.options : []).map((o) => String(o ?? '').trim())
+  stem = stem
+    .split('\n')
+    .filter((line) => {
+      const m = line.match(/^\s*\\item\s*\[([A-D])\.?\]\s*(.*)$/)
+      if (!m) return true
+      const body = String(m[2] || '').trim()
+      const opt = options[m[1].charCodeAt(0) - 65] || ''
+      return !(body && opt && body === opt)
+    })
+    .join('\n')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim()
+  return { ...q, passageText: text.slice(0, at).trim(), text: stem || text.slice(at).trim() }
+}
+
+/** Put back the booklet key when the card has no answer yet (2019 P2 maths Q16 / Q18). */
+function withMissingBookletAnswer(q, ocr) {
+  if (!q || q.adminApproved === true || answerKeyOf(q).has) return q
+  const printed = String(bookletEntryFor(q, ocr)?.answer ?? '').trim()
+  if (!printed) return q
+  const fields = endKeyAnswerFields(printed, q)
+  if (!fields) return q
+  return { ...q, ...fields, answerSource: 'institute', answerInstitute: printed }
+}
+
+/**
+ * A list-match child whose stem is only the question line still needs the paragraph printed
+ * above it (2019 P2 maths Q15–Q18). The paragraph is the OCR between the previous solution
+ * and this question, starting at "Answer the following" / the paragraph sentence.
+ */
+function withBookletParagraphRestored(q, ocr) {
+  if (!q || String(q.passageText ?? '').trim()) return q
+  const split = withParagraphSplitFromStem(q)
+  if (String(split.passageText ?? '').trim()) return split
+  const src = String(ocr ?? '')
+  const stem = String(q.text ?? '')
+    .replace(/\s+/g, ' ')
+    .trim()
+  if (src.length < 80 || stem.length < 24) return q
+  const wants =
+    Boolean(String(q.passageId ?? '').trim()) ||
+    /only (?:CORRECT|INCORRECT) combination|correct combination considering List/i.test(stem)
+  if (!wants) return q
+  const needle = stem.slice(0, 48)
+  const opt = String((Array.isArray(q.options) ? q.options[0] : '') ?? '')
+    .replace(/\s+/g, ' ')
+    .trim()
+  let at = -1
+  let from = 0
+  while (from < src.length) {
+    const hit = src.indexOf(needle, from)
+    if (hit < 0) break
+    const window = src.slice(hit, hit + 700)
+    if (!opt || window.includes(opt.slice(0, 24))) {
+      at = hit
+      break
+    }
+    from = hit + needle.length
+  }
+  if (at < 40) return q
+  const before = src.slice(0, at)
+  const solAt = Math.max(before.lastIndexOf('\nSol.'), before.lastIndexOf('\nSol '))
+  const head = before.slice(solAt >= 0 ? solAt : 0)
+  let start = -1
+  for (const marker of ['Answer the following', 'Consider the Bohr', 'Paragraph for', 'PARAGRAPH']) {
+    const i = head.lastIndexOf(marker)
+    if (i > start) start = i
+  }
+  if (start < 0) return q
+  const passage = head
+    .slice(start)
+    .replace(/\\(?:begin|end)\{itemize\}/g, '')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim()
+  if (passage.length < 40 || passage.length > 6000) return q
+  return {
+    ...q,
+    passageText: passage,
+    passageRole: q.passageRole || 'comprehension_child',
+  }
+}
+
 function withInstituteBookletStemTidy(q) {
   if (!q || typeof q !== 'object') return q
-  let next = q
+  let next = withSquareBeforeArrowRemoved(q)
   let text = stripTrailingPyqSectionHeader(String(next.text ?? ''))
   const unbraced = text.replace(/\n[ \t]*\}[ \t]*\n/g, ' ').replace(/(?:^|\n)[ \t]*\}[ \t]*(?=\n|$)/g, '\n')
   if (unbraced !== text) text = unbraced.replace(/[ \t]+\n/g, '\n').replace(/\n{3,}/g, '\n\n').trim()
@@ -2918,8 +3228,19 @@ function repairFailingCard(q, ocr) {
   if (cardLockedAsHandEdit(q) && String(q?.solutionSource ?? '') === 'admin_edit') return q
   // Institute OCR cards: never re-split the booklet as a scan, but still heal math and empty drawings.
   if (isInstituteOcrCard(q) || (q?.adminEdited === true && String(q?.solutionSource ?? '') === 'institute')) {
-    let next = withPrintedNumericalKey(withBookletAnswerKey(q, ocr))
-    next = withMathDrawRepaired(withEmptySmilesRepaired(withBookletFigureCard(withInstituteBookletStemTidy(next), ocr), ocr))
+    let next = withPrintedNumericalKey(withMissingBookletAnswer(withBookletAnswerKey(q, ocr), ocr))
+    next = withInstituteBookletStemTidy(next)
+    const withoutOptions = stemWithoutOwnOptionLines(next)
+    if (withoutOptions) next = { ...next, text: withoutOptions }
+    const repeatedPics = stemRepeatsOptionPictures(next)
+    if (repeatedPics) next = { ...next, text: repeatedPics }
+    next = dropOptionFigureRepeatingStem(next)
+    for (const key of ['text', 'passageText']) {
+      const whole = stemWithJoinedFigurePieces(next[key])
+      if (whole) next = { ...next, [key]: whole }
+    }
+    next = withBookletParagraphRestored(withParagraphSplitFromStem(next), ocr)
+    next = withMathDrawRepaired(withEmptySmilesRepaired(withBookletFigureCard(next, ocr), ocr))
     if (
       String(next?.questionType ?? '') === 'single_correct' &&
       Array.isArray(next?.correctIndices) &&
@@ -2945,11 +3266,19 @@ function repairFailingCard(q, ocr) {
     } catch {
       /* keep the wrapped card */
     }
+    // A later booklet restore can put the option lines or pictures back into the stem.
+    const strippedAgain = stemWithoutOwnOptionLines(next)
+    if (strippedAgain) next = { ...next, text: strippedAgain }
+    const picturesAgain = stemRepeatsOptionPictures(next)
+    if (picturesAgain) next = { ...next, text: picturesAgain }
+    next = withBookletParagraphRestored(withParagraphSplitFromStem(next), ocr)
     // Booklet heal can drop the dollars around `$\_\_\_\_$` (2021 P2 Q17, Q19).
-    return dropCutPrintedKeyLine(withScanAnswerBlankRestored(withBookletSolutionRestored(next, ocr), freshPrintedCard(next, ocr)))
+    return withSquareBeforeArrowRemoved(
+      dropCutPrintedKeyLine(withScanAnswerBlankRestored(withBookletSolutionRestored(next, ocr), freshPrintedCard(next, ocr))),
+    )
   }
   if (cardLockedAsHandEdit(q)) return q
-  let next = withPrintedNumericalKey({ ...applyStoredOcrCardFixes(q, ocr) })
+  let next = withSquareBeforeArrowRemoved(withPrintedNumericalKey({ ...applyStoredOcrCardFixes(q, ocr) }))
   next = fillMissingPyqMcqOptions(next, ocr)
   // fillMissing already peels wide stacked plates; keep a second pass after OCR fixes
   // when options are still "," / "and" debris (2023 P1 Chem Q3).
@@ -3080,9 +3409,19 @@ function repairFailingCard(q, ocr) {
   }
   const storedStem = String(next.text ?? q?.text ?? '')
   const body = ocrQuestionBodyForCard(storedStem, ocr)
+  const mathMarks = (text) => (String(text ?? '').match(/\\(?:frac|dfrac|sqrt|sum|int|prod|left|begin)\b/g) || []).length
+  const savedKeepsPageCrop = /\/original\/crops\//i.test(storedStem) && !/\/original\/crops\//i.test(String(body ?? ''))
+  const savedKeepsRicherMath = mathMarks(storedStem) >= mathMarks(body) + 2
   // Never paste another question's OCR window into this slot (2022 P1 Q10←Q9 when
   // FIITJEE used "\item[] *Q.10." and a generic "which of the following" needle).
-  if (body && body !== storedStem && ocrBodyMatchesStoredStem(body, storedStem)) {
+  // A page crop or a formula the scan smashed stays; the OCR window is the worse copy.
+  if (
+    body &&
+    body !== storedStem &&
+    ocrBodyMatchesStoredStem(body, storedStem) &&
+    !savedKeepsPageCrop &&
+    !savedKeepsRicherMath
+  ) {
     const storedOpts = Array.isArray(q?.options) ? q.options.map((opt) => String(opt ?? '')) : []
     const optionsBroken =
       storedMatchOptionsAreCutOff(storedOpts) ||
@@ -3233,6 +3572,18 @@ function orderQuestionsByExistingSlots(questions) {
   )
 }
 
+/** Drop a later paragraph that was glued under this card's solution. */
+function solutionWithoutLaterParagraph(q) {
+  const sol = String(q?.solution ?? '')
+  const at = sol.search(/Answer the following by appropriately matching/i)
+  if (at < 40) return sol
+  const probe = sol.slice(at + 70, at + 120).replace(/\s+/g, ' ').trim()
+  const own = String(q?.passageText ?? '').replace(/\s+/g, ' ')
+  if (probe.length >= 16 && own.includes(probe.slice(0, 24))) return sol
+  const cut = sol.slice(0, at).trimEnd()
+  return cut.length >= 8 ? cut : sol
+}
+
 export function repairOfficialPyqUntilQuality(paper) {
   const ocr = stripHindiOcr(
     getOfficialPyqPendingOcrText(paper?.id) || paper?.preparedText || '',
@@ -3300,6 +3651,16 @@ export function repairOfficialPyqUntilQuality(paper) {
       solution: peeled,
       ...(peeledInst && peeledInst !== rawInst ? { solutionInstitute: peeledInst } : {}),
     }
+    questionsChanged = true
+  }
+  // The next list-match set starts with the same instruction line, so the sibling
+  // passage probe misses it (2019 P2 Q51 kept the circle paragraph under its Sol.).
+  for (let i = 0; i < questions.length; i += 1) {
+    const q = questions[i]
+    if (!q || q.adminApproved === true) continue
+    const peeled = solutionWithoutLaterParagraph(q)
+    if (peeled === String(q.solution ?? '')) continue
+    questions[i] = { ...q, solution: peeled }
     questionsChanged = true
   }
 
@@ -3798,6 +4159,9 @@ export function persistOfficialPyqQualityRun(paper) {
           const items = freshCardsFromOcr(source)
           if (stemLeakReason(stored[i], fresh, items, source) && !stemLeakReason(q, fresh, items, source)) return i
           if (scanTidyReason(stored[i], source) && !scanTidyReason(q, source)) return i
+          if (stemRepeatsOptionPictures(stored[i]) && !stemRepeatsOptionPictures(q)) return i
+          if (!String(stored[i]?.passageText ?? '').trim() && String(q?.passageText ?? '').trim()) return i
+          if (!answerKeyOf(stored[i]).has && answerKeyOf(q).has) return i
           if (drawnReason(stored[i]) && !drawnReason(q)) return i
           if (chapterReason(stored[i]) && !chapterReason(q)) return i
           if (

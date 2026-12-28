@@ -692,7 +692,7 @@ export function officialPyqCardAllowsPassage(q, source = '', map) {
   if (q.passageSource === 'ocr-header' && String(q.passageText || '').trim()) return true
   const n = officialPyqPrintedNumber(q)
   if (!n) return false
-  if (!printedNumberInPassageRange(n, source, map)) return false
+  if (!printedNumberInPassageRange(n, source, map)) return bookletListMatchChildFits(q, source)
   // A parsed child range already names this printed number. A long paragraph
   // MCQ keeps its shared text only when the stem is the question printed there.
   // A different MCQ that reused the slot number must not keep that paragraph.
@@ -704,6 +704,29 @@ export function officialPyqCardAllowsPassage(q, source = '', map) {
     return false
   }
   return true
+}
+
+/**
+ * FIITJEE list-match sets reprint the pair as Q.1 / Q.2 under the paragraph, while the card
+ * keeps the subject number (2019 P2 maths Q15). The paragraph sits just above that question.
+ */
+function bookletListMatchChildFits(q, source) {
+  const src = String(source ?? '')
+  const stem = String(q?.text ?? q?.stem ?? '')
+    .replace(/\s+/g, ' ')
+    .trim()
+  if (src.length < 40 || stem.length < 24) return false
+  if (!/only (?:CORRECT|INCORRECT) combination|correct combination considering List/i.test(stem)) return false
+  const needle = stem.slice(0, 40)
+  let from = 0
+  while (from < src.length) {
+    const hit = src.indexOf(needle, from)
+    if (hit < 0) return false
+    const before = src.slice(Math.max(0, hit - 2200), hit)
+    if (/List\s*-?\s*I\b|Answer the following|paragraph/i.test(before)) return true
+    from = hit + needle.length
+  }
+  return false
 }
 
 function clearMistakenPassage(q) {

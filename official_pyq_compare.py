@@ -2771,7 +2771,11 @@ def crop_suggested_figures(paper_id: str, pages: list[int], figures: list[Any]) 
                 snapped = seed
         # Stem/passage: tighten Gemini's box first so a loose snap cannot merge the ask
         # line + diagram + option scraps into one crop (2021 P1 Phys Q12).
-        elif place in ("text", "passage", "solution"):
+        elif place == "solution":
+            # A solution is several printed lines. Keeping only the tallest band
+            # cuts the last reaction (2019 P2 Chem Q6). Snap the whole Sol. block.
+            snapped = snap_box_to_ink(ink, box, labels, place=place)
+        elif place in ("text", "passage"):
             tightened = tighten_stem_figure_box(ink, box)
             if tightened is not None:
                 # Allow horizontal snap to recover clipped diagram edges without pulling back
@@ -3435,6 +3439,20 @@ def _screen_problems(body: dict[str, Any]) -> list[str]:
     )
     if _SMILES_RE.search(str(body.get("card_solution") or body.get("drawn_solution") or "")):
         found.append("the solution still draws structures from scan codes (SMILES)")
+    page_blob = "\n".join(
+        [
+            str(body.get("card_text") or ""),
+            str(body.get("passage_text") or ""),
+            str(body.get("card_solution") or ""),
+            *[str(o or "") for o in body.get("options") or []],
+        ]
+    )
+    if re.search(r"\\square|□", page_blob):
+        found.append("a symbol the scan could not read is still a blank box")
+    if re.search(r"\\end\{(?:array|bmatrix|pmatrix)\}[\s\S]{0,48}\\frac\{[^}]+\}\{0\}", page_blob):
+        found.append("a printed matrix was read as a fraction over zero")
+    if re.search(r"\^\{\s*/\s*\d", page_blob):
+        found.append("an exponent was read without its leading digit")
     drawn = _SMILES_RE.sub(" ", drawn)
     if not found and _RAW_PICTURE_RE.search(drawn):
         found.append("a picture line is broken, so the card shows \\includegraphics code instead of the picture")
@@ -3555,6 +3573,13 @@ def _compare_prompt(body: dict[str, Any], pages: list[int]) -> str:
         "Drawings side by side in one option (Fischer projections with 'and') are ONE wide box for "
         "that option letter — never one box for A+B+C+D stacked. Order boxes as read. Leave figures "
         "empty if the card already draws every picture right.\n"
+        "- If the card shows a blank box (\\square or □), a matrix read as \\frac{...}{0}, an exponent "
+        "written ^{/3}, or a determinant whose rows were lost, verdict 'differs'. Copy the printed "
+        "question and every option from the page into suggested_text and suggested_options. "
+        "If the printed solution is unreadable on the card, box that question's own Sol. only "
+        "(place 'solution', kind missing_figure): from the Sol. line through the last line of that "
+        "solution, with a small margin, and do not include the next question.\n"
+        "Copy every subscript and superscript exactly as printed. [Au(CN)2]- is not [Au(CN)4]-.\n"
         "- If the problems above say a structure is drawn from the scan's structure code (SMILES), "
         "verdict 'differs' (kind missing_figure) and give figure boxes for EVERY printed structure "
         "drawing of each part that has <smiles> on the card (each option on its own, place 'A'-'D'; "
@@ -3759,3 +3784,169 @@ async def compare_count(paper_id: str, card_numbers: list[int]) -> dict[str, Any
         "extra": sorted(set(cards) - original_set),
         "model": COMPARE_MODEL,
     }
+
+
+def _printed_question_number(token: str, x: float | None = None, page_width: float = 0.0) -> int:
+    """Printed question number. A bare '6.' counts only at the left margin; '2' inside a formula does not."""
+    text = str(token or "").strip()
+    named = re.fullmatch(r"\*?Q\.?\s*(\d{1,2})\.?", text, re.I)
+    if named:
+        return int(named.group(1))
+    dotted = re.fullmatch(r"(\d{1,2})\.", text)
+    if not dotted:
+        return 0
+    if x is not None and page_width > 0 and x >= page_width * 0.22:
+        return 0
+    return int(dotted.group(1))
+
+
+def _page_footer_y(page: fitz.Page) -> float:
+    """Top of the booklet footer, as a page fraction. Content stops above it."""
+    height = float(page.rect.height) or 1.0
+    footer = 0.90
+    for word in page.get_text("words"):
+        token = str(word[4] or "")
+        if float(word[1]) < height * 0.82:
+            continue
+        if "FIITJEE" in token.upper() or token.lower().startswith("www."):
+            footer = min(footer, float(word[1]) / height - 0.012)
+    return max(0.80, footer)
+
+
+def _page_header_bottom(page: fitz.Page) -> float:
+    height = float(page.rect.height) or 1.0
+    bottom = 0.055
+    for word in page.get_text("words"):
+        if float(word[1]) > height * 0.08:
+            continue
+        token = str(word[4] or "")
+        if "JEE" in token.upper() or "ADVANCED" in token.upper():
+            bottom = max(bottom, float(word[3]) / height + 0.008)
+    return min(0.09, bottom)
+
+
+def printed_solution_boxes(
+    path: Path, printed_number: int, pages: list[int]
+) -> list[dict[str, float | int]]:
+    """Boxes of one printed Sol. block, including a continuation onto the next page.
+
+    Uses the PDF text layer only. Returns [] when that Sol. line is not on these pages.
+    """
+    if printed_number <= 0 or not pages:
+        return []
+    with fitz.open(str(path)) as doc:
+        wanted = [p for p in pages if 1 <= p <= doc.page_count]
+        if not wanted:
+            return []
+        # A solution that starts near the foot of the last located page continues below.
+        last = wanted[-1]
+        if last < doc.page_count and last + 1 not in wanted:
+            wanted = wanted + [last + 1]
+        start_page = 0
+        start_y = 0.0
+        current = 0
+        # The Sol. line can open the next page, so keep the question number from the page before.
+        first = wanted[0]
+        if first > 1:
+            prev = doc[first - 2]
+            prev_w = float(prev.rect.width) or 1.0
+            for word in sorted(prev.get_text("words"), key=lambda w: (float(w[1]), float(w[0]))):
+                number = _printed_question_number(str(word[4] or ""), float(word[0]), prev_w)
+                if number:
+                    current = number
+        for page_no in wanted:
+            page = doc[page_no - 1]
+            height = float(page.rect.height) or 1.0
+            width = float(page.rect.width) or 1.0
+            words = sorted(page.get_text("words"), key=lambda w: (float(w[1]), float(w[0])))
+            for word in words:
+                token = str(word[4] or "").strip()
+                number = _printed_question_number(token, float(word[0]), width)
+                if number:
+                    current = number
+                    continue
+                if re.fullmatch(r"Sol\.?", token, re.I) and current == printed_number:
+                    start_page = page_no
+                    start_y = max(0.0, float(word[1]) / height)
+                    break
+            if start_page:
+                break
+        if not start_page:
+            return []
+        boxes: list[dict[str, float | int]] = []
+        for page_no in range(start_page, doc.page_count + 1):
+            page = doc[page_no - 1]
+            height = float(page.rect.height) or 1.0
+            y0 = start_y if page_no == start_page else _page_header_bottom(page)
+            stop = _page_footer_y(page)
+            words = sorted(page.get_text("words"), key=lambda w: (float(w[1]), float(w[0])))
+            ended = False
+            for word in words:
+                y = float(word[1]) / height
+                if y <= y0 + 0.004:
+                    continue
+                token = str(word[4] or "").strip()
+                if token.upper().startswith("SECTION") or _printed_question_number(
+                    token, float(word[0]), float(page.rect.width) or 1.0
+                ):
+                    stop = min(stop, y - 0.006)
+                    ended = True
+                    break
+            if stop - y0 >= 0.02:
+                boxes.append({"page": page_no, "x0": 0.08, "y0": round(y0, 4), "x1": 0.94, "y1": round(stop, 4)})
+            if ended or page_no >= wanted[-1]:
+                break
+            # Continue only when this page ran to the footer and the next page opens with the rest of the solution.
+            if stop < _page_footer_y(page) - 0.01:
+                break
+            if page_no >= doc.page_count or _page_starts_new_question(doc[page_no]):
+                break
+        return boxes
+
+
+def _page_starts_new_question(page: fitz.Page) -> bool:
+    """True when the next page opens a new question or section instead of continuing the Sol."""
+    height = float(page.rect.height) or 1.0
+    width = float(page.rect.width) or 1.0
+    header = _page_header_bottom(page)
+    for word in sorted(page.get_text("words"), key=lambda w: (float(w[1]), float(w[0]))):
+        y = float(word[1]) / height
+        if y <= header:
+            continue
+        if y > 0.20:
+            return False
+        token = str(word[4] or "").strip()
+        if token.upper().startswith("SECTION"):
+            return True
+        if _printed_question_number(token, float(word[0]), width):
+            return True
+    return False
+
+
+def crop_printed_solution(
+    paper_id: str,
+    printed_number: int,
+    pages: list[int] | None = None,
+    card_text: str = "",
+    occurrence: int = 0,
+    same_number_count: int = 1,
+) -> dict[str, Any]:
+    """Crop the printed Sol. block from the original PDF. Pixels only; nothing is redrawn."""
+    path = _raw_original_file(paper_id) or _original_file(paper_id)
+    if path is None:
+        raise OriginalMissingError(ORIGINAL_MISSING_MESSAGE)
+    if path.suffix != ".pdf":
+        return {"ok": False, "urls": [], "boxes": []}
+    located = [int(p) for p in (pages or []) if int(p) > 0]
+    if not located:
+        located = locate_question_local(
+            paper_id, printed_number, card_text, occurrence, same_number_count
+        ).get("pages") or []
+    boxes = printed_solution_boxes(path, int(printed_number), [int(p) for p in located])
+    urls: list[str] = []
+    for box in boxes:
+        saved = crop_original_page(paper_id, int(box["page"]), box, refine=False)
+        url = str(saved.get("url") or "")
+        if url:
+            urls.append(url)
+    return {"ok": bool(urls), "urls": urls, "boxes": boxes}

@@ -554,6 +554,18 @@ test('Compare pictures: only crop addresses are kept, and [figure] marks decide 
   )
   assert.match(solCrop.solution, /original\/crops/)
   assert.doesNotMatch(solCrop.solution, /<smiles>/)
+  const rowCrop = officialPyqDraftFromSuggestion(
+    {
+      text: 'Total number of isomers of cyclic ethers is',
+      options: [],
+      questionType: 'numerical',
+      solution:
+        '<smiles>C1CCOC1</smiles>\n(1)\n<smiles>C[C]1CCO1</smiles>\n(2)\n<smiles>CC1COC1</smiles>\n(1)',
+    },
+    { suggestedFigures: { solution: [A] } },
+  )
+  assert.equal(rowCrop.solution, `\\includegraphics{${A}}`, 'a drawings-only solution becomes the page crop')
+  assert.doesNotMatch(rowCrop.solution, /<smiles>|\(1\)/)
 
   const card = { text: 'See <smiles>CC</smiles> here and ![](https://cdn.mathpix.com/cropped/y-1.jpg) too.', options: ['<smiles>C</smiles>', 'water', '$3$', '$4$'] }
   const noWords = officialPyqDraftFromSuggestion(card, { suggestedFigures: { text: [A, B], options: [[A, B]] } })

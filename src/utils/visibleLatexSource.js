@@ -34,6 +34,9 @@ export function visibleLatexSourceHits(text) {
   const visible = scan
     .replace(/\$\$[\s\S]*?\$\$/g, ' ')
     .replace(/\$[^$\n]*\$/g, ' ')
+    // A matrix or determinant is often written as one $...$ that spans lines.
+    // Those commands are still math, not source text left on the card.
+    .replace(/\$[^$]*\\[^$]*\$/g, ' ')
     .replace(/\\begin\{(?:tabular|array)\}[\s\S]*?\\end\{(?:tabular|array)\}/gi, ' ')
   if (!chem && /\\(?:xrightarrow|mathbf|mathrm|mathbb|frac|epsilon|begin|end|in)\b/.test(visible)) hits.push('raw-command')
   if (!chem && commandLeftOutsideMathSegments(scan) && !hits.includes('raw-command')) hits.push('raw-command')

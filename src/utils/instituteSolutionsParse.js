@@ -598,8 +598,9 @@ export function instituteSolutionLooksLikeRawPdf(text) {
   if (pua >= 3 && pua / s.length > 0.03) return true
   // Stacked fraction lines with almost no words and no LaTeX — FIITJEE text layer.
   const lines = s.split(/\n/).filter((l) => l.trim())
-  const short = lines.filter((l) => /^\s*[\d.+\-/=()]+\s*$/.test(l)).length
-  if (lines.length >= 6 && short / lines.length >= 0.45 && !/\$|\\frac|\\begin\{/.test(s)) return true
+  // "(1)" / "(2)" under a structure are isomer counts, not stacked PDF digits (2019 P2 Chem Q9).
+  const short = lines.filter((l) => /^\s*[\d.+\-/=()]+\s*$/.test(l) && !/^\s*\(\d+\)\s*$/.test(l)).length
+  if (lines.length >= 6 && short / lines.length >= 0.45 && !/\$|\\frac|\\begin\{|<smiles>|\\includegraphics|!\[/.test(s)) return true
   return false
 }
 
@@ -1268,6 +1269,28 @@ export function pickInstituteSolutionsText(mathpixText, pdfText, opts = {}) {
  * @param {{ institute?: string }} [opts]
  * @returns {{ entries: Map<string, { answer: string, solution: string, question: string }>, subjects: string[], layout: 'repeated_questions' | 'answers_only', sectionText: string } | null}
  */
+/**
+ * A paragraph pair prints no Ans./Sol. under the first question. The key arrives only
+ * after the next question ("Sol. 1. C"). A question whose own "Ans." Mathpix lost has
+ * no such printed pair key, so it must not be kept as an entry.
+ */
+function answerlessParagraphPairLead(blocks, index) {
+  const block = blocks[index]
+  const next = blocks[index + 1]
+  if (!block || !next) return false
+  if ((next.subject || '') !== (block.subject || '') || next.segment !== block.segment) return false
+  if (Number(next.n) !== Number(block.n) + 1) return false
+  const local = Number(block.local || block.n)
+  if (!Number.isFinite(local) || local < 1) return false
+  const nextRead = readBlock(next.lines)
+  const head = [String(nextRead.solution || ''), ...next.lines.map((line) => String(line.raw || ''))].join('\n')
+  const key = new RegExp(
+    `(?:^|\\n)\\s*(?:Sol(?:ution)?\\.?\\s*)?${local}\\.\\s*[A-Da-d](?:\\s*,\\s*[A-Da-d])*\\s*(?=\\n|$)`,
+    'i',
+  )
+  return key.test(head)
+}
+
 export function readInstituteSolutions(raw, opts = {}) {
   const lines = cleanLines(breakInstituteMarkers(raw), opts.institute)
   const starts = lines.map((l) => questionNumberOf(l.probe))
@@ -1281,6 +1304,8 @@ export function readInstituteSolutions(raw, opts = {}) {
     for (let j = i + 1; j < lines.length; j += 1) {
       if (stops[j]) return false
       const m = starts[j]
+      // A paragraph pair prints one solution after the second question (2019 P2 maths "Sol. 1. C").
+      if (m === n + 1) continue
       if (m && (m === n || (m > n && m <= n + 3))) return false
       if (marks[j]) return true
     }
@@ -1334,7 +1359,7 @@ export function readInstituteSolutions(raw, opts = {}) {
     if (n) {
       if (laterSection && !cur && n <= 2 && n <= last && answeredAhead(i, n)) {
         offset += last
-        cur = { n: offset + n, subject, segment, lines: [], marked: false }
+        cur = { n: offset + n, local: n, subject, segment, lines: [], marked: false }
         last = n
         fresh = false
         laterSection = false
@@ -1371,7 +1396,7 @@ export function readInstituteSolutions(raw, opts = {}) {
       if ((inSequence || printedJump) && nextQuestion) {
         close()
         if (!subject && last > 0 && n <= last) segment += 1
-        cur = { n: offset + n, subject, segment, lines: [], marked: false }
+        cur = { n: offset + n, local: n, subject, segment, lines: [], marked: false }
         last = n
         fresh = false
         const own = ownQuestionText(l.raw)
@@ -1393,15 +1418,19 @@ export function readInstituteSolutions(raw, opts = {}) {
   const entries = new Map()
   /** @type {string[]} */
   const subjects = []
-  for (const b of blocks) {
+  for (let i = 0; i < blocks.length; i += 1) {
+    const b = blocks[i]
     const read = readBlock(b.lines)
-    if (!read.answer && !read.solution) continue
+    // Keep the first question of a paragraph pair. Drop a question whose "Ans." was lost.
+    if (!read.answer && !read.solution && !answerlessParagraphPairLead(blocks, i)) continue
     if (b.subject && !subjects.includes(b.subject)) subjects.push(b.subject)
     const key = `${b.subject || `#${b.segment}`}:${b.n}`
-    if (!entries.has(key)) entries.set(key, read)
+    if (!entries.has(key)) entries.set(key, { ...read, local: b.local || b.n })
   }
   restoreInstituteSolutionKeyHeads(entries)
   sharePairedInstituteSolutions(entries)
+  shareParagraphPairKeys(entries)
+  fillParagraphPairAnswersFromMatching(entries)
   // One Sol. block is enough; do not replace it with an answer-key read of the marking scheme.
   if (entries.size >= 1) return { entries, subjects, layout: 'repeated_questions', sectionText: '' }
   const plain = readAnswerFileSection(raw)
@@ -1451,6 +1480,116 @@ function pairRangeFromInstituteSolution(sol) {
  * FIITJEE prints one working for a passage pair after both keys ("15-16. …",
  * "Solution (7 and 8)"). Copy that printed working onto the sibling whose Sol. was only the key.
  */
+/**
+ * A paragraph pair prints both keys after the second question ("Sol. 1. C" then the working,
+ * or "3. B" / "4. A"). Copy each printed letter onto the matching question of the pair.
+ */
+function shareParagraphPairKeys(entries) {
+  const rows = [...entries.entries()]
+  for (const [key, entry] of rows) {
+    const lines = String(entry?.solution ?? '').split('\n')
+    const keys = []
+    for (const line of lines) {
+      const m = line.trim().match(/^(\d{1,2})\.\s*([A-Da-d](?:\s*,\s*[A-Da-d])*)\s*$/)
+      if (!m) break
+      const answer = normalizeInstituteAnswer(m[2])
+      if (!answer) break
+      keys.push({ local: Number(m[1]), answer })
+    }
+    if (!keys.length) continue
+    const at = String(key).lastIndexOf(':')
+    const prefix = at >= 0 ? String(key).slice(0, at + 1) : ''
+    const self = Number(String(key).slice(at + 1))
+    if (!Number.isFinite(self)) continue
+    let placed = 0
+    for (const row of keys) {
+      const hit = rows.find(([otherKey, other]) => {
+        if (!otherKey.startsWith(prefix)) return false
+        const n = Number(otherKey.slice(prefix.length))
+        return Number(other?.local) === row.local && Math.abs(n - self) <= 2
+      })
+      if (!hit) continue
+      const target = hit[1]
+      if (!String(target.answer || '').trim()) target.answer = row.answer
+      placed += 1
+    }
+    if (!placed) continue
+    const working = lines.slice(keys.length).join('\n').trim()
+    entry.solution = working
+    for (const row of keys) {
+      const hit = rows.find(([otherKey, other]) => {
+        if (!otherKey.startsWith(prefix)) return false
+        const n = Number(otherKey.slice(prefix.length))
+        return Number(other?.local) === row.local && Math.abs(n - self) <= 2
+      })
+      if (!hit || hit[1] === entry) continue
+      const body = String(hit[1].solution || '').trim()
+      if (!body || /^(\d{1,2}\.\s*[A-Da-d]\s*\n?)+$/.test(body)) hit[1].solution = working
+    }
+  }
+}
+
+/** "I I" / "I V" from Mathpix is the printed II / IV. */
+function romanListLabel(raw) {
+  const s = String(raw ?? '')
+    .replace(/\s+/g, '')
+    .toUpperCase()
+  return /^(?:I|II|III|IV)$/.test(s) ? s : ''
+}
+
+function listMatchingFromSolution(solution) {
+  /** @type {Map<string, string>} */
+  const map = new Map()
+  const re = /(?:^|\n)[ \t]*(?:&[ \t]*)?((?:I[ \t]*){1,3}|I[ \t]*V)[ \t]*[-–][ \t]*((?:\([P-U]\)[ \t]*,?[ \t]*)+)/gi
+  let hit
+  while ((hit = re.exec(String(solution ?? '')))) {
+    const roman = romanListLabel(hit[1])
+    const letters = [...hit[2].matchAll(/\(\s*([P-U])\s*\)/gi)].map((m) => m[1].toUpperCase()).sort().join(',')
+    if (roman && letters) map.set(roman, letters)
+  }
+  return map.size >= 3 ? map : null
+}
+
+function combinationLetter(option, map) {
+  const text = String(option ?? '')
+  const roman = romanListLabel((text.match(/\(\s*((?:I\s*){1,3}|I\s*V)\s*\)/i) || [])[1])
+  const letters = [...text.matchAll(/\(\s*([P-U])\s*\)/gi)].map((m) => m[1].toUpperCase()).sort().join(',')
+  if (!roman || !letters || !map.has(roman)) return ''
+  return map.get(roman) === letters ? 'yes' : 'no'
+}
+
+/**
+ * A paragraph pair sometimes prints only one key ("Sol. 1. C"). The other answer is the
+ * option that matches the List-I mapping printed in that same working (2019 P2 maths Q16).
+ */
+function fillParagraphPairAnswersFromMatching(entries) {
+  const rows = [...entries.entries()]
+  for (const [key, entry] of rows) {
+    if (String(entry?.answer || '').trim()) continue
+    const question = String(entry?.question || '')
+    if (!/only\s+(?:CORRECT|INCORRECT)\s+combination/i.test(question)) continue
+    const at = String(key).lastIndexOf(':')
+    const prefix = at >= 0 ? String(key).slice(0, at + 1) : ''
+    const self = Number(String(key).slice(at + 1))
+    const sibling = rows.find(([otherKey]) => otherKey === `${prefix}${self - 1}` || otherKey === `${prefix}${self + 1}`)
+    const map = listMatchingFromSolution(entry.solution) || listMatchingFromSolution(sibling?.[1]?.solution)
+    if (!map) continue
+    const options = ['', '', '', '']
+    for (const line of question.split('\n')) {
+      const m = line.match(/^\s*([A-D])\s*[.)]\s*(.+)$/)
+      if (m) options[m[1].charCodeAt(0) - 65] = m[2]
+    }
+    if (options.filter(Boolean).length < 4) continue
+    const marks = options.map((opt) => combinationLetter(opt, map))
+    if (marks.some((mark) => !mark)) continue
+    const want = /INCORRECT/i.test(question) ? 'no' : 'yes'
+    const hits = marks.map((mark, i) => (mark === want ? i : -1)).filter((i) => i >= 0)
+    if (hits.length !== 1) continue
+    entry.answer = String.fromCharCode(65 + hits[0])
+    if (!String(entry.solution || '').trim() && sibling) entry.solution = String(sibling[1].solution || '')
+  }
+}
+
 function sharePairedInstituteSolutions(entries) {
   for (const [key, entry] of entries.entries()) {
     const range = pairRangeFromInstituteSolution(entry?.solution)

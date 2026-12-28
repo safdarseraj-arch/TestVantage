@@ -209,12 +209,52 @@ export function officialPyqPrintedNumberPlace(paperId, index, q) {
  * subject get their place inside the subject (Chemistry Q.3).
  * @param {any} paper @param {any[]} questions
  */
+/** True when this subject's scan starts again at Q.1 in Section 2. */
+function subjectScanRestartsSections(ocr, subject) {
+  const name = String(subject ?? '').trim().toUpperCase()
+  if (!/^(?:PHYSICS|CHEMISTRY|MATHEMATICS)$/.test(name)) return false
+  const src = String(ocr ?? '')
+  const heads = [...src.matchAll(/\b(?:PHYSICS|CHEMISTRY|MATHEMATICS)\b/g)]
+  const start = heads.find((hit) => hit[0] === name)?.index
+  if (start == null) return false
+  const next = heads.find((hit) => (hit.index ?? 0) > start && hit[0] !== name)
+  const slice = src.slice(start, next ? next.index : src.length)
+  return /Section\s*2/i.test(slice)
+}
+
+/**
+ * Booklets that print Q.1 again in Section 2 and Section 3. The card may store
+ * the place inside the subject (Mathematics Q14) while the page prints Q.6.
+ */
+function sectionRestartPrintedNumbers(questions, ocr) {
+  if (!/Section\s*2/i.test(String(ocr ?? ''))) return null
+  let prevSubject = ''
+  let prevType = ''
+  let n = 0
+  let changed = false
+  const out = questions.map((card, i) => {
+    const subject = String(card?.subject ?? '')
+    const type = String(card?.questionType ?? '')
+    const restarts = subjectScanRestartsSections(ocr, subject)
+    if (subject !== prevSubject || (restarts && type && prevType && type !== prevType)) n = 0
+    n += 1
+    prevSubject = subject
+    prevType = type || prevType
+    const printed = restarts ? n : officialPyqPrintedNumber(card, i)
+    if (printed !== officialPyqPrintedNumber(card, i)) changed = true
+    return printed
+  })
+  return changed ? out : null
+}
+
 function numbersPrintedOnPage(paper, questions) {
+  const ocr = getOfficialPyqPendingOcrText(paper?.id) || String(paper?.preparedText ?? '')
+  const restarted = sectionRestartPrintedNumbers(questions, ocr)
+  if (restarted) return restarted
   const stored = questions.map((card, i) => officialPyqPrintedNumber(card, i))
   const local = subjectLocalNumbers(questions)
   const perSubject = Math.max(0, ...local)
   if (Math.max(0, ...stored) <= perSubject + 2) return stored
-  const ocr = getOfficialPyqPendingOcrText(paper?.id) || String(paper?.preparedText ?? '')
   return numberingPrintedInOcr(ocr, perSubject) === 'restart' ? local : stored
 }
 
@@ -393,6 +433,19 @@ export function saveOfficialPyqCompareResult(paperId, index, result, comparedCar
     ? String(result.verdict)
     : 'error'
   const figures = officialPyqSuggestedFigures(result?.suggested_figures)
+  // A timeout must not erase a page reading that still matches this card (2019 P2 Q27).
+  if (verdict === 'error') {
+    const prev = card.originalCompare
+    const key = officialPyqCompareCardKey(comparedCard ?? card)
+    if (
+      prev &&
+      String(prev.cardKey || '') === key &&
+      (prev.verdict === 'differs' || prev.verdict === 'matches') &&
+      !prev.error
+    ) {
+      return paper
+    }
+  }
   questions[index] = {
     ...card,
     originalCompare: {

@@ -1057,6 +1057,8 @@ function instituteStemOnlyText(questionText, options) {
     text.search(/\\begin\{(?:itemize|enumerate)\}/i),
     text.search(/(?:^|\n)[ \t]*\\item\s*\[\s*\(\s*[1-4A-D]\s*\)\s*\]/i),
     text.search(/\n[ \t]*Options\.?[ \t]*(?=\n|$)/i),
+    // Booklet choices printed as "A. …" under the stem (2019 P2 maths Q16).
+    options?.length >= 3 ? text.search(/(?:^|\n)[ \t]*[A-D]\s*[.)]\s+\S/) : -1,
   ]
   if (options?.length) {
     // Cut at line-start MCQ "(1)" / "(A) …" — never at mid-line "Assertion (A):".

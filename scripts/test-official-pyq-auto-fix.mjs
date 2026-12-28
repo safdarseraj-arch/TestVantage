@@ -255,6 +255,25 @@ await test('reject reason: Compare correction that moves a Physics stem into a C
   )
 })
 
+await test('reject reason: a matrix correction may drop glued solution words and the array name', () => {
+  const card = {
+    text: 'Let $x \\in \\mathbb{R}$ and let\n$$P=\\begin{array}{lll}\n1 & 1 & 1 \\\\\n0 & 2 & 2 \\\\\n0 & 0 & 3\n\\end{array}, Q=\\frac{x}{0}$$\nThen which of the following options is/are correct?\n\\includegraphics{/api/official-pyq/original/crops/x-p27-a.png}\nIf we equate $\\mathrm{a}_{12}$ from both\n$$\\begin{aligned}\n& x+4+x=2+2 x\n\\end{aligned}$$',
+    questionType: 'multiple_correct',
+    options: ['For $x=0$, if R', 'option b', 'det R', 'There exists a real number x such that PQ = QP'],
+  }
+  const draft = {
+    text: 'Let $x \\in \\mathbb{R}$ and let\n$$P=\\begin{bmatrix} 1 & 1 & 1 \\\\ 0 & 2 & 2 \\\\ 0 & 0 & 3 \\end{bmatrix}, Q=\\begin{bmatrix} 2 & x & x \\\\ 0 & 4 & 0 \\\\ x & x & 6 \\end{bmatrix}$$\nThen which of the following options is/are correct?',
+    passageText: '',
+    options: [
+      'For $x = 0$, if $R$ equals 6 times the vector, then $a + b = 5$',
+      'For $x = 1$, there exists a unit vector',
+      '$\\det R = \\det$ of the printed matrix $+ 8$, for all $x$',
+      'There exists a real number $x$ such that $PQ = QP$',
+    ],
+  }
+  assert.equal(officialPyqAutoFixRejectReason(card, draft), '')
+})
+
 await test('a card changed by an earlier auto-fix is tried again when flagged, not listed as edited by the admin', async () => {
   const paper = freshPaper(2089, {
     flagged: [3],
@@ -443,6 +462,63 @@ await test('SMILES structure cards stay on the Auto-fix to-do after one miss', a
   })
   const todo = officialPyqAutoFixTodo(getOfficialPyqPendingPaper(paper.id))
   assert.ok(todo.includes(2), `structure card must stay on to-do; todo=${JSON.stringify(todo)}`)
+})
+
+await test('a solution still drawn from SMILES is not saved, and a later timeout keeps the page crop', async () => {
+  const crop = '/api/official-pyq/original/crops/opyq-1-p20-aaaaaaaaaaaaaaaa.png?page=20&x0=0.1884&y0=0.2619&x1=0.7665&y1=0.3519'
+  const solution = '<smiles>C1CCOC1</smiles>\n(1)\n<smiles>CC1COC1</smiles>\n(2)'
+  const paper = freshPaper(2097, {
+    flagged: [3],
+    edit: {
+      2: {
+        text: 'Total number of isomers of cyclic ethers is',
+        options: [],
+        questionType: 'numerical',
+        correctNumerical: 10,
+        solution,
+        autoFix: { tried: [], at: Date.now() - 5000, outcome: 'fixed', structureTries: 2 },
+      },
+    },
+  })
+  const live = getOfficialPyqPendingPaper(paper.id).questions[2]
+  const reject = officialPyqAutoFixRejectReason(live, {
+    text: live.text,
+    passageText: '',
+    options: [],
+    solution,
+  })
+  assert.match(reject, /structure code/)
+
+  const { saveOfficialPyqCompareResult } = await import('../src/utils/officialPyqOriginalCompare.js')
+  const { officialPyqDraftFromSuggestion, saveOfficialPyqCardEdit } = await import('../src/utils/officialPyqCardEdit.js')
+  saveOfficialPyqCompareResult(
+    paper.id,
+    2,
+    {
+      verdict: 'differs',
+      differences: [{ kind: 'other', detail: 'The solution uses SMILES strings instead of the printed chemical structures.' }],
+      suggested_figures: { solution: [crop] },
+      pages: [20],
+    },
+    live,
+  )
+  const kept = saveOfficialPyqCompareResult(
+    paper.id,
+    2,
+    { verdict: 'error', error: 'Gemini did not answer in time.' },
+    getOfficialPyqPendingPaper(paper.id).questions[2],
+  )
+  assert.equal(kept.questions[2].originalCompare.verdict, 'differs')
+  assert.deepEqual(kept.questions[2].originalCompare.suggestedFigures.solution, [crop])
+  assert.ok(officialPyqAutoFixTodo(getOfficialPyqPendingPaper(paper.id)).includes(3), 'the saved crop stays on the to-do after two misses')
+
+  const draft = officialPyqDraftFromSuggestion(kept.questions[2], kept.questions[2].originalCompare)
+  assert.equal(officialPyqAutoFixRejectReason(kept.questions[2], draft), '')
+  const saved = saveOfficialPyqCardEdit(paper.id, 2, { ...draft, source: 'auto_compare' })
+  assert.equal(saved.ok, true, saved.error)
+  const after = getOfficialPyqPendingPaper(paper.id).questions[2]
+  assert.match(String(after.solution || ''), /original\/crops/)
+  assert.doesNotMatch(String(after.solution || ''), /<smiles>/)
 })
 
 if (failed) {

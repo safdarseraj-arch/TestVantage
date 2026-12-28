@@ -1459,6 +1459,39 @@ async def official_pyq_auto_scheme_crop(
     return result
 
 
+class OfficialPyqPrintedSolutionCropRequest(BaseModel):
+    """Crop the printed Sol. block, including a continuation on the next page."""
+
+    pages: list[int] = Field(default_factory=list)
+    printed_number: int = Field(0, ge=0)
+    card_text: str = ""
+    occurrence: int = Field(0, ge=0)
+    same_number_count: int = Field(1, ge=1)
+
+
+@app.post("/api/official-pyq/original/{paper_id}/printed-solution-crop", tags=["Official PYQ"])
+async def official_pyq_printed_solution_crop(
+    paper_id: str, body: OfficialPyqPrintedSolutionCropRequest
+) -> dict[str, Any]:
+    """Cut the printed solution from the attached PDF. Pixels only; no Gemini."""
+    import asyncio
+
+    import official_pyq_compare as opc
+
+    try:
+        return await asyncio.to_thread(
+            opc.crop_printed_solution,
+            paper_id,
+            body.printed_number,
+            list(body.pages or []),
+            body.card_text,
+            body.occurrence,
+            body.same_number_count,
+        )
+    except (opc.OriginalMissingError, ValueError) as exc:
+        raise _compare_http_error(exc) from exc
+
+
 class OfficialPyqSiblingFigureCropRequest(BaseModel):
     sibling_url: str = Field(..., min_length=8, max_length=600)
     side: str = Field(default="auto", pattern="^(auto|left|right)$")

@@ -819,7 +819,7 @@ function extractListIIBlockFromWindow(window) {
  * Also cut at a new full paper stem glued without a Q. N marker.
  */
 const OCR_STEM_BOUNDARY_RE =
-  /(?:\\item\s*\[\s*Q\s*\.?\s*(?:\d{1,3}\s*\]|\]\s*\$?\s*\d)|\\item\s*\[\s*\]\s*\*?\s*Q\s*\.?\s*\d{1,3}\b|(?:\\section\*?\{\s*)?Question\s+Stem\s+for\s+Question\s+Nos?\.?|(?:^|\n)\s*\*?\s*Q\s*\.?\s*\d{1,2}\b|(?:^|\n)\s*\*\s*\d{1,2}\s*\.?\s+(?=[A-Z$\\])|\\item\s*\[\s*\]\s*\*\s*\d{1,2}\b|\b(?:Four identical|A light ray is incident|A thin uniform rod|A source\s*\(\s*S\s*\)|One mole of a|The circuit shown in the figure|A parallel plate|Two identical thin|Based on VSEPR|List-I contains various|Among the following phenolic|In a conductometric|The option\(s\) with correct sequence|A particle of charge|PARAGRAPH|Question\s+Stem\s+for\s+Question\s+Nos?)\b)/gi
+  /(?:\\item\s*\[\s*Q\s*\.?\s*(?:\d{1,3}\s*\]|\]\s*\$?\s*\d)|\\item\s*\[\s*\]\s*\*?\s*Q\s*\.?\s*\d{1,3}\b|\\item\s*\[\s*\d{1,3}\s*\.?\s*\]\s*(?=[A-Za-z])|(?:\\section\*?\{\s*)?Question\s+Stem\s+for\s+Question\s+Nos?\.?|(?:^|\n)\s*\*?\s*Q\s*\.?\s*\d{1,2}\b|(?:^|\n)\s*\*\s*\d{1,2}\s*\.?\s+(?=[A-Z$\\])|\\item\s*\[\s*\]\s*\*\s*\d{1,2}\b|\b(?:Four identical|A light ray is incident|A thin uniform rod|A source\s*\(\s*S\s*\)|One mole of a|The circuit shown in the figure|A parallel plate|Two identical thin|Based on VSEPR|List-I contains various|Among the following phenolic|In a conductometric|The option\(s\) with correct sequence|A particle of charge|PARAGRAPH|Question\s+Stem\s+for\s+Question\s+Nos?)\b)/gi
 /** Generic MCQ closers match many cards — never use them alone to pick an OCR window. */
 const OCR_GENERIC_NEEDLE_RE =
   /^(?:then[, ]+)?(?:which|what)\s+of\s+the\s+following\b|^select\s+the\s+correct\b|^the\s+correct\s+(?:option|statement|answer)s?\b/i
@@ -870,10 +870,13 @@ function stemOpeningWords(text) {
 export function ocrBodyMatchesStoredStem(body, stem) {
   const open = stemOpeningWords(stem).slice(0, 4)
   if (open.length < 3) return true
-  const run = ` ${stemOpeningWords(body).join(' ')} `
-  if (run.includes(` ${open.join(' ')} `)) return true
+  const words = stemOpeningWords(body)
+  // Only the start of the slice counts. A later "Choose the correct option" belongs
+  // to the next question (2019 P2 Chem Q8 was replaced by the gold question above it).
+  const head = ` ${words.slice(0, 8).join(' ')} `
+  if (head.includes(` ${open.join(' ')} `)) return true
   // Math-heavy openers may drop the first word after stripping commands.
-  if (open.length >= 4 && run.includes(` ${open.slice(1, 4).join(' ')} `)) return true
+  if (open.length >= 4 && head.includes(` ${open.slice(1, 4).join(' ')} `)) return true
   return false
 }
 

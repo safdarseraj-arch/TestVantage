@@ -33,12 +33,18 @@ import {
   officialPyqCountRepairNeeded,
   officialPyqPrintedKeyMissingGoTo,
   persistOfficialPyqQualityRun,
+  officialPyqCardNeedsOriginalPage,
 } from './officialPyqLocalQuality.js'
 import {
   applyAutoSchemeCropToCard,
   cardNeedsReactionSchemeCrop,
 } from './officialPyqAutoSchemeCrop.js'
 import { repairSolutionDrawingAsText, SOLUTION_DRAWING_CROP_SOURCE } from './officialPyqSolutionDrawingCrop.js'
+import {
+  PRINTED_SOLUTION_CROP_SOURCE,
+  repairSolutionFromPrintedPage,
+  solutionNeedsPrintedPageCrop,
+} from './officialPyqPrintedSolutionCrop.js'
 import { solutionDrawingAsText } from './solutionDrawingAsText.js'
 import { enrichMatchListsFromOcr, matchListPaperAlignmentBroken } from './restoreMatchListsOcr.js'
 import {
@@ -67,6 +73,8 @@ export const OFFICIAL_PYQ_AUTO_FIX_MAX = 30
 export const OFFICIAL_PYQ_AUTO_FIX_KEY_TRIES = 2
 /** Compare retries for cards that still draw from SMILES / scan structure codes. */
 export const OFFICIAL_PYQ_AUTO_FIX_STRUCTURE_TRIES = 2
+/** Compare retries for a blank box, a collapsed matrix, or a lost determinant. */
+export const OFFICIAL_PYQ_AUTO_FIX_PAGE_TRIES = 2
 
 const MCQ_TYPES = /single_correct|multiple_correct|matrix_match/
 
@@ -151,18 +159,31 @@ function strongContentSubject(text) {
  * below.", 2024 P1 Chem Q3). Empty when only a few words go.
  * @param {any} card @param {any} next
  */
+/** Solution working glued under the question is not part of the printed question. */
+function withoutGluedSolutionTail(text) {
+  const s = String(text ?? '')
+  const end = s.search(/\b(?:correct|equals)\s*\??/i)
+  if (end < 0) return s
+  const head = s.slice(0, end + s.slice(end).match(/^(?:correct|equals)\s*\??/i)[0].length)
+  const tail = s.slice(head.length)
+  if (tail.trim().length < 20) return s
+  if (!/\\begin\{aligned\}|\bIf we equate\b|\bSol\./i.test(tail)) return s
+  return head
+}
+
 function droppedPrintedWords(card, next) {
   const words = (s) =>
     new Set(
       String(s ?? '')
         .replace(/<smiles>[\s\S]*?<\/smiles>/gi, ' ')
         .replace(/\\includegraphics(?:\[[^\]]*\])?\{[^}]*\}|!\[[^\]]*\]\([^)]*\)|https?:\/\/\S+|\/api\/\S+/g, ' ')
+        .replace(/\\(?:begin|end)\{[^}]*\}/g, ' ')
         .replace(/\$[^$]*\$/g, ' ')
         .replace(/\\[A-Za-z]+/g, ' ')
         .toLowerCase()
         .match(/[a-z]{4,}/g) || [],
     )
-  const before = words(`${card?.text ?? ''}\n${card?.passageText ?? ''}`)
+  const before = words(`${withoutGluedSolutionTail(card?.text)}\n${card?.passageText ?? ''}`)
   if (before.size < 6) return []
   const after = words(
     [next?.text, next?.passageText, ...(Array.isArray(next?.options) ? next.options : [])].join('\n'),
@@ -179,7 +200,7 @@ export function officialPyqAutoFixRejectReason(card, draft, ctx = {}) {
   const lost = droppedPrintedWords(card, next)
   if (lost.length) return `the correction drops words printed in the question (${lost.slice(0, 4).join(', ')})`
   // Never save a "fix" that still draws structures from scan codes (Q81 / 2012 P2).
-  const draftBlob = [draft?.text, draft?.passageText, ...(Array.isArray(draft?.options) ? draft.options : [])].join('\n')
+  const draftBlob = [draft?.text, draft?.passageText, draft?.solution, ...(Array.isArray(draft?.options) ? draft.options : [])].join('\n')
   if (/<smiles\b/i.test(draftBlob)) {
     return 'the correction still uses a structure code (SMILES) instead of a page drawing'
   }
@@ -246,10 +267,14 @@ export function officialPyqAutoFixTodo(paper) {
     if (!card || isOfficialPyqPlaceholder(card)) return false
     if (keyOnly.has(goTo) && storedKeyPatch(card)) return true
     if (storedNewerCorrection(card)) return true
+    if (storedStructureCrop(card)) return true
     const structureRetry =
       Boolean(officialPyqScanStructureReason(card)) &&
       (Number(card?.autoFix?.structureTries) || 0) < OFFICIAL_PYQ_AUTO_FIX_STRUCTURE_TRIES
-    if (structureRetry) return !officialPyqCardHumanEdited(card) || keyOnly.has(goTo)
+    const pageRetry =
+      officialPyqCardNeedsOriginalPage(card) &&
+      (Number(card?.autoFix?.pageTries) || 0) < OFFICIAL_PYQ_AUTO_FIX_PAGE_TRIES
+    if (structureRetry || pageRetry) return !officialPyqCardHumanEdited(card) || keyOnly.has(goTo)
     if (alreadyTried(card, keyOnly.has(goTo))) return false
     return !officialPyqCardHumanEdited(card) || keyOnly.has(goTo)
   })
@@ -272,6 +297,24 @@ function storedNewerCorrection(card) {
   if (!compared || String(compared.verdict) !== 'differs') return null
   if (!(Number(compared.checkedAt) > (Number(card?.autoFix?.at) || 0))) return null
   return officialPyqCompareHasSuggestion(compared) ? compared : null
+}
+
+/**
+ * A page crop already compared for a card that still draws from a scan code.
+ * A later timeout must not throw that crop away, and two earlier misses must
+ * not block putting the crop on the card (2019 P2 Q27).
+ * @param {any} card
+ */
+function storedStructureCrop(card) {
+  if (officialPyqCardHumanEdited(card)) return null
+  if (!officialPyqScanStructureReason(card)) return null
+  const compared = officialPyqCurrentCompare(card)
+  if (!compared || String(compared.verdict) === 'error') return null
+  if (!officialPyqCompareHasSuggestion(compared)) return null
+  const triedAt = Number(card?.autoFix?.at) || 0
+  const checkedAt = Number(compared.checkedAt) || 0
+  if (String(card?.autoFix?.outcome ?? '') === 'needs_admin' && triedAt >= checkedAt) return null
+  return compared
 }
 
 /** A person's wording is never rewritten, but the answer printed on the page may still be filled in. */
@@ -480,15 +523,25 @@ export async function autoFixFlaggedOfficialPyqCards(paperId, opts = {}) {
     const structureRetry =
       Boolean(officialPyqScanStructureReason(card)) &&
       (Number(card?.autoFix?.structureTries) || 0) < OFFICIAL_PYQ_AUTO_FIX_STRUCTURE_TRIES
-    if (storedOnly && !storedNewerCorrection(card) && !(keyOnly.has(goTo) && storedKeyPatch(card))) {
+    const pageRetry =
+      officialPyqCardNeedsOriginalPage(card) &&
+      (Number(card?.autoFix?.pageTries) || 0) < OFFICIAL_PYQ_AUTO_FIX_PAGE_TRIES
+    if (
+      storedOnly &&
+      !storedNewerCorrection(card) &&
+      !storedStructureCrop(card) &&
+      !(keyOnly.has(goTo) && storedKeyPatch(card))
+    ) {
       out.notTried.push(goTo)
-    } else if (officialPyqCardHumanEdited(card) && !keyOnly.has(goTo) && !structureRetry) {
+    } else if (officialPyqCardHumanEdited(card) && !keyOnly.has(goTo) && !structureRetry && !pageRetry) {
       out.skippedAdminEdited.push(goTo)
     } else if (
       alreadyTried(card, keyOnly.has(goTo)) &&
       !(keyOnly.has(goTo) && storedKeyPatch(card)) &&
       !storedNewerCorrection(card) &&
-      !structureRetry
+      !storedStructureCrop(card) &&
+      !structureRetry &&
+      !pageRetry
     ) {
       out.skippedTried.push(goTo)
     }
@@ -601,6 +654,28 @@ export async function autoFixFlaggedOfficialPyqCards(paperId, opts = {}) {
         /* scheme crop is best-effort; Compare may still help */
       }
     }
+    // A blank-box solution, or a solution that is only a scan picture, is the printed Sol. block.
+    if (!officialPyqCardHumanEdited(workingCard) && solutionNeedsPrintedPageCrop(workingCard)) {
+      try {
+        const printed = await repairSolutionFromPrintedPage(paperId, index)
+        if (printed.ok) {
+          const freshPrinted = getOfficialPyqPendingPaper(paperId)?.questions?.[index]
+          workingCard = freshPrinted || workingCard
+          markAttempt(paperId, index, [officialPyqAutoFixSignature(freshPrinted), signature], {
+            outcome: 'fixed',
+            source: PRINTED_SOLUTION_CROP_SOURCE,
+          })
+          const rechecked = recheckOfficialPyqCardQuality(paperId, index)
+          const still = (rechecked?.localQuality?.failedGoTo || []).map(Number).includes(goTo)
+          if (!still) {
+            out.fixed.push(goTo)
+            continue
+          }
+        }
+      } catch {
+        /* printed solution crop is best-effort; Compare may still help */
+      }
+    }
     // Gemini Compare reads words, so a solution drawing read as maths is cropped from the page pixels.
     if (!officialPyqCardHumanEdited(workingCard) && solutionDrawingAsText(workingCard?.solution)?.siblingUrl) {
       try {
@@ -625,7 +700,7 @@ export async function autoFixFlaggedOfficialPyqCards(paperId, opts = {}) {
     }
     const liveCard = getOfficialPyqPendingPaper(paperId)?.questions?.[index] || workingCard
     const keyOnStore = keyOnly.has(goTo) && storedKeyPatch(liveCard)
-    const stored = keyOnStore ? null : storedNewerCorrection(liveCard)
+    const stored = keyOnStore ? null : storedNewerCorrection(liveCard) || storedStructureCrop(liveCard)
     let result
     let compared
     if (keyOnStore || stored) {
@@ -646,6 +721,7 @@ export async function autoFixFlaggedOfficialPyqCards(paperId, opts = {}) {
     }
     const verdict = String(result?.verdict ?? 'error')
     const hadStructure = Boolean(officialPyqScanStructureReason(liveCard))
+    const hadPageDamage = officialPyqCardNeedsOriginalPage(liveCard)
     const keyInfo = {
       ...(keyOnly.has(goTo)
         ? {
@@ -656,6 +732,7 @@ export async function autoFixFlaggedOfficialPyqCards(paperId, opts = {}) {
       ...(hadStructure
         ? { structureTries: (Number(liveCard.autoFix?.structureTries) || 0) + 1 }
         : {}),
+      ...(hadPageDamage ? { pageTries: (Number(liveCard.autoFix?.pageTries) || 0) + 1 } : {}),
     }
     const note = (reason) => {
       out.needsAdmin.push({ goTo, reason })
@@ -709,9 +786,15 @@ export async function autoFixFlaggedOfficialPyqCards(paperId, opts = {}) {
       continue
     }
     const fresh = getOfficialPyqPendingPaper(paperId)?.questions?.[index]
-    markAttempt(paperId, index, [officialPyqAutoFixSignature(fresh), signature], { outcome: 'fixed', source: OFFICIAL_PYQ_AUTO_FIX_SOURCE, ...keyInfo })
     const passed = !(res.paper?.localQuality?.failedGoTo || []).map(Number).includes(goTo)
-    if (passed) out.fixed.push(goTo)
+    const stillStructure = Boolean(officialPyqScanStructureReason(fresh))
+    const stillPageDamage = officialPyqCardNeedsOriginalPage(fresh)
+    markAttempt(paperId, index, [officialPyqAutoFixSignature(fresh), signature], {
+      outcome: passed && !stillStructure && !stillPageDamage ? 'fixed' : 'still_flagged',
+      source: OFFICIAL_PYQ_AUTO_FIX_SOURCE,
+      ...keyInfo,
+    })
+    if (passed && !stillStructure && !stillPageDamage) out.fixed.push(goTo)
     else out.stillFlagged.push(goTo)
   }
   const attachedAt = Number(getOfficialPyqPendingPaper(paperId)?.originalAttachedAt) || 0

@@ -400,6 +400,11 @@ function gridKeyText(q, key) {
 /** A text-only correction must not lose a picture the card already shows. */
 function keepCardFigures(before, after) {
   const next = withoutFigurePlaceholders(after)
+  // The scan drew a lost matrix as a picture and a fraction over zero. Once the
+  // printed matrix is written out, those scan pictures are not part of the question.
+  if (/\\frac\{[^}]+\}\{0\}/.test(String(before ?? '')) && /\\begin\{(?:bmatrix|array|pmatrix|vmatrix)\}/.test(next)) {
+    return next
+  }
   const lost = (String(before ?? '').match(FIGURE_MARKUP) || []).filter((fig) => {
     const url = fig.match(/https?:\/\/[^\s)}]+/)?.[0]
     return !next.includes(url || fig)
@@ -449,6 +454,19 @@ function suggestionDropsTheLists(before, suggested) {
   const addsTable = /\\begin\{tabular\}/i.test(suggested) && !/\\begin\{tabular\}/i.test(before)
   const addsCodes = /(?:^|\n)[ \t]*Codes?[ \t]*:/i.test(suggested) && !/(?:^|\n)[ \t]*Codes?[ \t]*:/i.test(before)
   return cardHasLists && (addsTable || addsCodes)
+}
+
+/** Solution text that is only structure codes and the counts printed under those drawings. */
+function solutionOnlyScanStructures(text) {
+  const raw = String(text ?? '')
+  if (!/<smiles\b/i.test(raw)) return false
+  const rest = raw
+    .replace(/<smiles>[\s\S]*?<\/smiles>/gi, ' ')
+    .replace(/(^|\n)\s*\(\s*\d{1,2}\s*\)\s*(?=\n|$)/g, ' ')
+    .replace(/\\includegraphics(?:\[[^\]]*\])?\{[^}]*\}/g, ' ')
+    .replace(/!\[[^\]]*\]\([^)]*\)/g, ' ')
+    .trim()
+  return rest === ''
 }
 
 /** Drop leftover structure codes so students never see SMILES when a crop path was available. */
@@ -530,7 +548,13 @@ export function officialPyqDraftFromSuggestion(card, compare) {
   let nextText = fix(base.text, text, figures.text)
   let nextSolution = base.solution
   if (figures.solution.length) {
-    nextSolution = fix(base.solution, '', figures.solution)
+    // A solution that is only scan drawings (2019 P2 Q27) is the printed row.
+    // One page crop of that row replaces the codes and the count lines under them.
+    // A solution the scan left as blank boxes is the printed working, not extra text.
+    const solutionUnread = /\\square|□|\\frac\{[^}]+\}\{0\}/.test(String(base.solution ?? ''))
+    nextSolution = solutionOnlyScanStructures(base.solution) || solutionUnread
+      ? figures.solution.map((u) => `\\includegraphics{${u}}`).join('\n')
+      : fix(base.solution, '', figures.solution)
     if (/<smiles>/i.test(nextSolution) && /\\includegraphics\{[^}]*original\/crops/i.test(nextSolution)) {
       const stripped = withoutLeftoverSmiles(nextSolution)
       if (stripped && !/<smiles>/i.test(stripped)) nextSolution = stripped

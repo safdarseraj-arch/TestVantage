@@ -5,6 +5,7 @@
  */
 
 import { solutionDrawingAsTextReason } from './solutionDrawingAsText.js'
+import { jeeMainFollowsPrintedNumbering } from './officialPyqMainPattern.js'
 import { cardHasConfirmedFooterCrop, isPrintedSolutionCrop } from './officialPyqCropIdentity.js'
 import { cleanOfficialPyqKnownLeftovers, officialPyqKnownLeftoverReason } from './officialPyqFinalCleanup.js'
 import {
@@ -1251,7 +1252,7 @@ function withBookletPlacementNotes(result, paper, ocr, questions) {
       have.size === 3 &&
       first &&
       !heads.includes(first)
-    if (missing.length || (first && first !== heads[0] && !omittedFirstHeading)) {
+    if (missing.length || (first && first !== heads[0] && !omittedFirstHeading && !jeeMainFollowsPrintedNumbering(paper, filled))) {
       const label = { physics: 'Physics', chemistry: 'Chemistry', mathematics: 'Mathematics' }
       lines.push(
         `Booklet order is ${heads.map((s) => label[s] || s).join(', ')}. This paper starts with ${label[first] || first || 'no subject'}${missing.length ? ` and is missing ${missing.map((s) => label[s] || s).join(', ')}` : ''}. Do not approve.`,

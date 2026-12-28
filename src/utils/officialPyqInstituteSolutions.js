@@ -10,6 +10,7 @@
  * Students see these answers and solutions like any other.
  */
 import { endKeyAnswerFields } from './printedEndSolutions.js'
+import { isJeeMain75, jeeMainFollowsPrintedNumbering, jeeMainQuestionTotal } from './officialPyqMainPattern.js'
 import {
   INSTITUTE_NOTE_FIELDS,
   cleanInstituteSolutionBody,
@@ -177,6 +178,7 @@ export function instituteBookletRebuildNeeded(paper, ocr) {
   const have = new Set(filled.map((q) => String(q?.subject ?? '').trim().toLowerCase()).filter(Boolean))
   if (heads.some((s) => !have.has(s))) return true
   const first = String(filled[0]?.subject ?? '').trim().toLowerCase()
+  if (jeeMainFollowsPrintedNumbering(paper, filled)) return false
   return Boolean(first && first !== heads[0])
 }
 
@@ -948,16 +950,30 @@ export async function readInstituteSolutionsFileText(file, institute, onProgress
  * JEE Main subject from printed number (1–30 Math, 31–60 Physics, 61–90 Chemistry).
  * @param {number} n
  */
-function jeeMainSubjectForNumber(n) {
+function jeeMainSubjectForNumber(n, paper) {
+  if (isJeeMain75(paper)) {
+    if (n >= 1 && n <= 25) return 'mathematics'
+    if (n >= 26 && n <= 50) return 'physics'
+    if (n >= 51 && n <= 75) return 'chemistry'
+    return ''
+  }
   if (n >= 1 && n <= 30) return 'mathematics'
   if (n >= 31 && n <= 60) return 'physics'
   if (n >= 61 && n <= 90) return 'chemistry'
   return ''
 }
 
-/** JEE Main Section-B numerical slots. @param {number} n */
-function jeeMainIsNumerical(n) {
+/** JEE Main Section-B numerical slots. @param {number} n @param {any} [paper] */
+function jeeMainIsNumerical(n, paper) {
+  if (isJeeMain75(paper)) {
+    return n >= 1 && n <= 75 && (n - 1) % 25 >= 20
+  }
   return (n >= 21 && n <= 30) || (n >= 51 && n <= 60) || (n >= 81 && n <= 90)
+}
+
+function jeeMainExpectedCount(paper) {
+  if (isJeeMain75(paper)) return jeeMainQuestionTotal(paper)
+  return Math.max(Number(paper.expectedQuestionCount) || 0, Number(paper.adminFacts?.totalQuestions) || 0, 90)
 }
 
 /**
@@ -1223,7 +1239,7 @@ export function maybeRebuildPendingFromSolutionsOcr(paperId, opts = {}) {
  */
 function cardFromInstituteEntry(rawEntry, n, paper, key = '', slot = 0) {
   const entry = { ...rawEntry, question: relabelLetteredListIRows(rawEntry?.question) }
-  const numerical = paper.exam === 'jee-main' ? jeeMainIsNumerical(n) : false
+  const numerical = paper.exam === 'jee-main' ? jeeMainIsNumerical(n, paper) : false
   let rawOptions = numerical ? [] : instituteOptionsOf(entry.question) || []
   let text = ''
   if (!numerical) {
@@ -1262,7 +1278,7 @@ function cardFromInstituteEntry(rawEntry, n, paper, key = '', slot = 0) {
   if (!String(text).trim()) return null
   const subject =
     (String(key).includes(':') && !key.startsWith('#') ? key.slice(0, key.lastIndexOf(':')) : '') ||
-    (paper.exam === 'jee-main' ? jeeMainSubjectForNumber(n) : '')
+    (paper.exam === 'jee-main' ? jeeMainSubjectForNumber(n, paper) : '')
   const pyqSlot = Number(slot) > 0 ? Number(slot) : n
   const ans = String(entry.answer || '').trim()
   /** @type {any} */
@@ -1317,7 +1333,7 @@ export function healMissingOfficialPyqSlotsFromSolutionsOcr(paperId, opts = {}) 
   }
   const expected =
     paper.exam === 'jee-main'
-      ? Math.max(Number(paper.expectedQuestionCount) || 0, Number(paper.adminFacts?.totalQuestions) || 0, 90)
+      ? jeeMainExpectedCount(paper)
       : Number(paper.expectedQuestionCount) || Number(paper.adminFacts?.totalQuestions) || 0
   if (expected < 8) return { ok: true, added: 0, missing: [], paper }
   const questions = Array.isArray(paper.questions) ? paper.questions : []
@@ -1373,7 +1389,7 @@ export function healMissingOfficialPyqSlotsFromSolutionsOcr(paperId, opts = {}) 
     if (!Number.isFinite(n) || n < 1) continue
     const subject =
       subjectForInstituteKey(key, inferredSubject) ||
-      (paper.exam === 'jee-main' ? jeeMainSubjectForNumber(n) : '')
+      (paper.exam === 'jee-main' ? jeeMainSubjectForNumber(n, paper) : '')
     const slot = continuousSlotForInstituteEntry(subject, n, slotCtx)
     // Missing list is continuous slots (1..57). Also accept printed-only matches for Main.
     if (!missing.includes(slot) && !(paper.exam === 'jee-main' && missing.includes(n))) continue
@@ -1568,7 +1584,7 @@ export function realignOfficialPyqCardsFromInstituteOcr(paperId, opts = {}) {
   if (!read?.entries?.size) return { ok: true, changed: 0, paper }
   const expected =
     paper.exam === 'jee-main'
-      ? Math.max(Number(paper.expectedQuestionCount) || 0, Number(paper.adminFacts?.totalQuestions) || 0, 90)
+      ? jeeMainExpectedCount(paper)
       : Number(paper.expectedQuestionCount) || Number(paper.adminFacts?.totalQuestions) || 0
   let questions = Array.isArray(paper.questions) ? paper.questions.map((q) => (q && typeof q === 'object' ? { ...q } : q)) : []
   if (expected >= 8) questions = reserveOfficialPyqMissingSlots(questions, expected, paper.id)
@@ -1597,7 +1613,7 @@ export function realignOfficialPyqCardsFromInstituteOcr(paperId, opts = {}) {
     if (!Number.isFinite(n) || n < 1) continue
     const subject =
       subjectForInstituteKey(key, inferredSubject) ||
-      (paper.exam === 'jee-main' ? jeeMainSubjectForNumber(n) : '')
+      (paper.exam === 'jee-main' ? jeeMainSubjectForNumber(n, paper) : '')
     const slot = continuousSlotForInstituteEntry(subject, n, slotCtx)
     if (!(slot >= 1) || slot > questions.length) continue
     const cur = questions[slot - 1]
@@ -1920,7 +1936,7 @@ export function rebuildOfficialPyqFromInstituteSolutionsOcr(paperId, opts = {}) 
     if (!Number.isFinite(n) || n < 1) continue
     const subject =
       subjectForInstituteKey(key, inferredSubject) ||
-      (paper.exam === 'jee-main' ? jeeMainSubjectForNumber(n) : '')
+      (paper.exam === 'jee-main' ? jeeMainSubjectForNumber(n, paper) : '')
     const slot = continuousSlotForInstituteEntry(subject, n, slotCtx)
     const cardKey = subject && String(key).startsWith('#') ? `${subject}:${n}` : key
     const card = cardFromInstituteEntry(entry, n, paper, cardKey, slot)
@@ -1931,7 +1947,7 @@ export function rebuildOfficialPyqFromInstituteSolutionsOcr(paperId, opts = {}) 
   }
   const expected =
     paper.exam === 'jee-main'
-      ? Math.max(Number(paper.expectedQuestionCount) || 0, Number(paper.adminFacts?.totalQuestions) || 0, 90)
+      ? jeeMainExpectedCount(paper)
       : Math.max(
           Number(paper.expectedQuestionCount) || 0,
           Number(paper.adminFacts?.totalQuestions) || 0,

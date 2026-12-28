@@ -492,14 +492,16 @@ export function pyqExamCatalogQuestionTarget(exam) {
  * @param {string} exam
  * @param {string} [session]
  */
-export function defaultUploadExpectedQuestionCount(exam, session) {
+export function defaultUploadExpectedQuestionCount(exam, session, year) {
   void session
+  if (exam === 'jee-main' && Number(year) >= 2025) return 75
   return pyqExamCatalogQuestionTarget(exam) || 0
 }
 
 /** Short hint under the upload confirm field. */
-export function uploadExpectedCountHint(exam) {
+export function uploadExpectedCountHint(exam, year) {
   if (exam === 'jee-advanced') return 'Usual for JEE Advanced Paper 1 or Paper 2: 51 questions.'
+  if (exam === 'jee-main' && Number(year) >= 2025) return 'Usual for one JEE Main sitting from 2025: 75 questions.'
   if (exam === 'jee-main') return 'Usual for one JEE Main sitting: 90 questions.'
   if (exam === 'neet') return 'Usual for NEET: 180 questions.'
   return 'Enter how many questions the printed paper has.'

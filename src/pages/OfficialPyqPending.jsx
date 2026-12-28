@@ -1121,7 +1121,7 @@ export default function OfficialPyqPending({ kind = 'official', embedded = false
     }
     if (otherMode && named !== otherPaperName) setOtherPaperName(named)
     // Confirm paper size before the long OCR / Gemini step so landing count matches facts.
-    const def = defaultUploadExpectedQuestionCount(exam, session)
+    const def = defaultUploadExpectedQuestionCount(exam, session, year)
     setError('')
     setMessage('')
     const token = Date.now()
@@ -1170,6 +1170,14 @@ export default function OfficialPyqPending({ kind = 'official', embedded = false
     const confirmed = Math.floor(Number(pending.expectedCount) || 0)
     if (!(confirmed >= 1)) {
       setError('Enter how many questions this paper has (for example 51 for Advanced).')
+      return
+    }
+    if (
+      !otherMode &&
+      exam === 'jee-main' &&
+      (!/^\d{4}-\d{2}-\d{2}$/.test(String(pyqDate || '')) || Number(String(pyqDate).slice(0, 4)) !== Number(year))
+    ) {
+      setError(`The exam date (${pyqDate || 'not set'}) does not match the year ${year}. Correct the date or the year before uploading.`)
       return
     }
     const picked = pending.files
@@ -1998,7 +2006,9 @@ export default function OfficialPyqPending({ kind = 'official', embedded = false
     setMessage('')
     try {
       const { dismissOfficialPyqSitting } = await loadOfficialPyqApproval()
-      const result = dismissOfficialPyqSitting(paper)
+      // List summaries can omit the JEE Main date and shift used to identify the sitting.
+      const full = (paper.id && getOfficialPyqPendingPaper(paper.id)) || paper
+      const result = dismissOfficialPyqSitting(full)
       if (!result.ok) {
         setError(result.error || 'Could not delete.')
         return
@@ -2172,7 +2182,24 @@ export default function OfficialPyqPending({ kind = 'official', embedded = false
               min={2000}
               max={2100}
               value={year}
-              onChange={(e) => setYear(Number(e.target.value) || year)}
+              onChange={(e) => {
+                const nextYear = Number(e.target.value) || year
+                setYear(nextYear)
+                if (
+                  !otherMode &&
+                  exam === 'jee-main' &&
+                  Number.isInteger(nextYear) &&
+                  nextYear >= 2000 &&
+                  nextYear <= 2100 &&
+                  /^\d{4}-\d{2}-\d{2}$/.test(pyqDate)
+                ) {
+                  const nextDate = `${nextYear}${pyqDate.slice(4)}`
+                  const parsed = new Date(`${nextDate}T00:00:00Z`)
+                  if (!Number.isNaN(parsed.getTime()) && parsed.toISOString().slice(0, 10) === nextDate) {
+                    setPyqDate(nextDate)
+                  }
+                }
+              }}
             />
           </label>
           {!otherMode && exam === 'jee-main' ? (
@@ -2322,7 +2349,12 @@ export default function OfficialPyqPending({ kind = 'official', embedded = false
                 data-testid="official-pyq-upload-expected-count"
               />
             </label>
-            <p className="form-hint">{uploadExpectedCountHint(exam)}</p>
+            <p className="form-hint">{uploadExpectedCountHint(exam, year)}</p>
+            {!otherMode && exam === 'jee-main' && Number(String(pyqDate || '').slice(0, 4)) !== Number(year) ? (
+              <p className="form-hint" role="alert">
+                The exam date ({pyqDate || 'not set'}) does not match the year {year}. Correct the date or the year before uploading.
+              </p>
+            ) : null}
             <div className="official-pyq-actions">
               <button type="button" className="btn btn-primary btn-sm" onClick={confirmPendingUpload}>
                 Confirm and upload

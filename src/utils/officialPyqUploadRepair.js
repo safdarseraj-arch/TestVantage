@@ -86,14 +86,17 @@ const pending = (paperId) => {
 const pause = () => new Promise((resolve) => setTimeout(resolve, 0))
 
 async function defaultDeps() {
-  const [quality, auto, original, heal, printed] = await Promise.all([
+  const [quality, auto, original, heal, printed, log] = await Promise.all([
     import('./officialPyqLocalQuality.js'),
     import('./officialPyqAutoFix.js'),
     import('./officialPyqOriginalCompare.js'),
     import('./officialPyqHealFromSavedPdf.js'),
     import('./officialPyqPrintedSolutionCrop.js'),
+    import('./officialPyqPipelineErrors.js'),
   ])
   return {
+    logCheck: log.recordPipelineCheck,
+    logFinish: log.finishPipelineRepairLog,
     check: (paper) =>
       quality.localOfficialPyqQualityCheck({
         ...paper,
@@ -126,6 +129,16 @@ async function defaultDeps() {
   }
 }
 
+function rememberStepError(deps, step, err) {
+  try {
+    if (!Array.isArray(deps.stepErrors)) return
+    const error = String(err instanceof Error ? err.message : err || 'Unknown error').slice(0, 240)
+    if (!deps.stepErrors.some((e) => e.step === step && e.error === error)) deps.stepErrors.push({ step, error })
+  } catch {
+    /* logging must never stop repair */
+  }
+}
+
 async function checkPicturesAndText(paperId, deps) {
   if (!pending(paperId)) return
   if (deps.crops) {
@@ -133,14 +146,16 @@ async function checkPicturesAndText(paperId, deps) {
     await pause()
     try {
       if (pending(paperId)) await deps.crops(paperId)
-    } catch {
+    } catch (err) {
+      rememberStepError(deps, 'Checking pictures', err)
       /* the quality check still reports remaining problems */
     }
   }
   if (deps.cleanup && pending(paperId)) {
     try {
       await deps.cleanup(paperId)
-    } catch {
+    } catch (err) {
+      rememberStepError(deps, 'Cleaning question text', err)
       /* keep the saved questions */
     }
   }
@@ -155,7 +170,7 @@ async function checkPicturesAndText(paperId, deps) {
  * @param {{ reason?: string, deps?: any, onHeal?: (heal: any) => void }} opts
  */
 async function run(paperId, opts) {
-  const deps = opts.deps || (await defaultDeps())
+  const deps = { ...(opts.deps || (await defaultDeps())), stepErrors: [] }
   let paper = pending(paperId)
   if (!paper) {
     setState(paperId, { state: 'stopped', label: '' }, true)
@@ -170,6 +185,11 @@ async function run(paperId, opts) {
     return { ok: false, skipped: true }
   }
   let check = deps.check(paper)
+  try {
+    deps.logCheck?.(paper, check, 'repair')
+  } catch {
+    /* continue repairing */
+  }
   if (!check.passed || !paper.localQuality) {
     deps.persist(paper)
   }
@@ -192,7 +212,8 @@ async function run(paperId, opts) {
       },
     })
     opts.onHeal?.(heal)
-  } catch {
+  } catch (err) {
+    rememberStepError(deps, 'Filling missing questions and pictures', err)
     /* the remaining repair steps still run */
   }
 
@@ -300,6 +321,16 @@ async function run(paperId, opts) {
   }
   const finalCheck = deps.check(paper)
   updateOfficialPyqPendingPaper(paperId, { localQuality: finalCheck })
+  try {
+    deps.logFinish?.(pending(paperId) || paper, finalCheck, {
+      final: true,
+      error,
+      note,
+      steps: deps.stepErrors,
+    })
+  } catch {
+    /* keep the repair result */
+  }
   const failed = Array.isArray(finalCheck.failedGoTo) ? finalCheck.failedGoTo : []
   let label
   if (finalCheck.passed) {
@@ -352,6 +383,19 @@ export function startOfficialPyqUploadRepair(paperId, opts = {}) {
     .catch((err) => {
       const message = err instanceof Error ? err.message : String(err)
       setState(id, { state: 'failed', label: `Automatic repair stopped: ${message}` }, true)
+      if (!opts.deps) {
+        void import('./officialPyqPipelineErrors.js')
+          .then((m) => {
+            const paper = pending(id)
+            if (!paper) return
+            m.finishPipelineRepairLog(
+              paper,
+              paper.localQuality || { passed: false, failedGoTo: [], lines: [] },
+              { final: true, error: message },
+            )
+          })
+          .catch(() => {})
+      }
       return { ok: false, error: message }
     })
     .finally(() => {

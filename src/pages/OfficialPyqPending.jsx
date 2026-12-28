@@ -1257,6 +1257,16 @@ export default function OfficialPyqPending({ kind = 'official', embedded = false
         }
         if (storeError) {
           originalNote = ` The original paper (${file.name}) could not be stored for Compare, so Auto-fix cannot read missing answers or figures from it. Open this paper and press “Attach original PDF”.`
+          const storedFileName = file.name
+          const storageError = storeError instanceof Error ? storeError.message : String(storeError)
+          void import('../utils/officialPyqPipelineErrors.js')
+            .then((m) => m.recordPipelineUploadFailure({
+              paperId: paper.id,
+              fileName: storedFileName,
+              error: storageError,
+              step: 'Storing the original paper',
+            }))
+            .catch(() => {})
         }
       }
       // Every upload repairs flagged questions in the background, after the original PDF is stored.
@@ -1321,6 +1331,16 @@ export default function OfficialPyqPending({ kind = 'official', embedded = false
       setProgressPct(0)
       setProgressLabel('')
     } catch (e) {
+      const cancelled = uploadCtl.signal.aborted && !uploadStalledRef.current
+      if (!cancelled) {
+        const uploadError = uploadStalledRef.current
+          ? uploadStalledMessageRef.current || UPLOAD_STALLED_MESSAGE
+          : e instanceof Error ? e.message : String(e)
+        const failedFile = file?.name || ''
+        void import('../utils/officialPyqPipelineErrors.js')
+          .then((m) => m.recordPipelineUploadFailure({ fileName: failedFile, error: uploadError }))
+          .catch(() => {})
+      }
       if (uploadStalledRef.current) {
         setError(uploadStalledMessageRef.current || UPLOAD_STALLED_MESSAGE)
       } else {

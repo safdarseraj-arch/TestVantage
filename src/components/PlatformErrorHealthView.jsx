@@ -13,6 +13,8 @@ import {
   updateAppErrorStatus,
 } from '../utils/appErrorLog.js'
 import { LOCAL_AI_LEARNING_EVENT } from '../utils/localAiErrorLearning.js'
+import PipelineErrorImprovementView from './PipelineErrorImprovementView.jsx'
+import { classifyPipelineError, pipelineCategory } from '../utils/officialPyqPipelineErrors.js'
 
 /**
  * Platform cause health body (page or modal). Perfect the pipeline, not one Q.
@@ -24,10 +26,10 @@ import { LOCAL_AI_LEARNING_EVENT } from '../utils/localAiErrorLearning.js'
  */
 export default function PlatformErrorHealthView({
   onRequestSamples,
-  initialView = 'platform',
+  initialView = 'pipeline',
   initialCauseFilter = '',
 } = {}) {
-  const [view, setView] = useState(/** @type {'platform'|'samples'} */ (initialView))
+  const [view, setView] = useState(/** @type {'pipeline'|'platform'|'samples'} */ (initialView))
   const [statusFilter, setStatusFilter] = useState('open')
   const [causeFilter, setCauseFilter] = useState(initialCauseFilter)
   const [causeQuery, setCauseQuery] = useState('')
@@ -44,15 +46,15 @@ export default function PlatformErrorHealthView({
     setHealth(buildPlatformErrorHealth(all))
     if (view !== 'samples') return
     const filter = statusFilter === 'all' ? {} : { status: statusFilter }
-    const list = await listAppErrors({ ...filter, limit: 120 })
-    const filtered = causeFilter
+    const list = (await listAppErrors({ ...filter, limit: 500 })).filter((e) => !e.pipeline?.record)
+    const filtered = (causeFilter
       ? list.filter(
           (e) =>
             e.knownErrorId === causeFilter ||
             normalizeLoose(e.cause).includes(normalizeLoose(causeFilter)) ||
             normalizeLoose(e.message).includes(normalizeLoose(causeFilter)),
         )
-      : list
+      : list).slice(0, 120)
     setEntries(filtered)
   }, [view, statusFilter, causeFilter])
 
@@ -194,6 +196,14 @@ export default function PlatformErrorHealthView({
       <div className="app-error-log-filters" role="tablist" aria-label="Error log view">
         <button
           type="button"
+          className={`btn btn-sm ${view === 'pipeline' ? 'btn-primary' : 'btn-ghost'}`}
+          data-testid="app-error-view-pipeline"
+          onClick={() => setView('pipeline')}
+        >
+          Improve uploads
+        </button>
+        <button
+          type="button"
           className={`btn btn-sm ${view === 'platform' ? 'btn-primary' : 'btn-ghost'}`}
           data-testid="app-error-view-platform"
           onClick={() => setView('platform')}
@@ -239,7 +249,9 @@ export default function PlatformErrorHealthView({
         </p>
       ) : null}
 
-      {view === 'platform' ? (
+      {view === 'pipeline' ? (
+        <PipelineErrorImprovementView />
+      ) : view === 'platform' ? (
         <>
           <div className="app-error-health-stats" data-testid="app-error-health-stats">
             <span>
@@ -559,20 +571,33 @@ export default function PlatformErrorHealthView({
                     {entry.goTo || entry.paperId || entry.knownErrorId ? (
                       <div className="upload-history-meta">
                         {entry.goTo ? <span>Q {entry.goTo} (sample)</span> : null}
-                        {entry.paperId ? <span>Paper {entry.paperId}</span> : null}
-                        {entry.knownErrorId ? <span>{entry.knownErrorId}</span> : null}
+                        {entry.paperId ? <span>{entry.pipeline?.paperLabel || `Paper ${entry.paperId}`}</span> : null}
+                        {entry.knownErrorId && !entry.paperId && !entry.pipeline ? <span>{entry.knownErrorId}</span> : null}
                       </div>
                     ) : null}
-                    {entry.cause ? (
-                      <p className="upload-history-preview" data-testid="app-error-cause">
-                        Cause: {entry.cause}
-                      </p>
-                    ) : null}
-                    {entry.prevention ? (
-                      <p className="form-hint" data-testid="app-error-prevention">
-                        Prevention: {entry.prevention}
-                      </p>
-                    ) : null}
+                    {entry.paperId || entry.pipeline ? (
+                      <>
+                        <p className="upload-history-preview" data-testid="app-error-cause">
+                          Problem: {classifyPipelineError(entry).map((id) => pipelineCategory(id).title).join('; ')}
+                        </p>
+                        <p className="form-hint" data-testid="app-error-prevention">
+                          Prevention: {pipelineCategory(classifyPipelineError(entry)[0]).action}
+                        </p>
+                      </>
+                    ) : (
+                      <>
+                        {entry.cause ? (
+                          <p className="upload-history-preview" data-testid="app-error-cause">
+                            Cause: {entry.cause}
+                          </p>
+                        ) : null}
+                        {entry.prevention ? (
+                          <p className="form-hint" data-testid="app-error-prevention">
+                            Prevention: {entry.prevention}
+                          </p>
+                        ) : null}
+                      </>
+                    )}
                     <p className="form-hint" data-testid="app-error-repair-status">
                       Repair status: {labelAppErrorStatus(entry)}
                       {entry.fixNote ? ` — ${entry.fixNote}` : ''}
@@ -597,7 +622,7 @@ export default function PlatformErrorHealthView({
                         >
                           Mark sample fixed
                         </button>
-                        {entry.knownErrorId ? (
+                        {entry.knownErrorId && !entry.paperId && !entry.pipeline ? (
                           <button
                             type="button"
                             className="btn btn-ghost btn-sm"

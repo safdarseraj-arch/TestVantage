@@ -57,6 +57,7 @@ const STORE = 'entries'
  *   knownErrorId?: string
  *   suggestedFix?: string
  *   autoRepairable?: boolean
+ *   pipeline?: Record<string, any>
  * }} AppErrorEntry
  */
 
@@ -282,16 +283,28 @@ function normalizeEntry(row) {
     const fingerprint =
       String(row.fingerprint ?? '').trim() ||
       buildAppErrorFingerprint({ kind, message, paperId, questionId, goTo })
-    const tip = suggestFixForError(fingerprint) || suggestFixForError(message)
-    const diagnosis = diagnoseAppError({
-      message,
-      cause: row.cause,
-      prevention: row.prevention,
-      suggestedFix: row.suggestedFix ?? tip?.suggestedFix,
-      knownErrorId: row.knownErrorId || tip?.knownErrorId,
-      autoRepairable: row.autoRepairable,
-    })
+    const pipeline = row.pipeline && typeof row.pipeline === 'object' && !Array.isArray(row.pipeline)
+      ? { ...row.pipeline }
+      : undefined
+    const tip = pipeline ? null : suggestFixForError(fingerprint) || suggestFixForError(message)
+    const diagnosis = pipeline
+      ? {
+          cause: String(row.cause || '').slice(0, 400) || undefined,
+          prevention: String(row.prevention || '').slice(0, 400) || undefined,
+          knownErrorId: row.knownErrorId,
+          suggestedFix: String(row.suggestedFix || '').slice(0, 400) || undefined,
+          autoRepairable: false,
+        }
+      : diagnoseAppError({
+          message,
+          cause: row.cause,
+          prevention: row.prevention,
+          suggestedFix: row.suggestedFix ?? tip?.suggestedFix,
+          knownErrorId: row.knownErrorId || tip?.knownErrorId,
+          autoRepairable: row.autoRepairable,
+        })
     return {
+      ...(pipeline ? { pipeline } : {}),
       id: String(row.id ?? '').trim() || newId(),
       at: String(row.at ?? new Date().toISOString()),
       lastSeenAt: row.lastSeenAt ? String(row.lastSeenAt) : undefined,
@@ -331,6 +344,39 @@ function readLsSummary() {
   }
 }
 
+function leanPipeline(p) {
+  const { examples, summary, ...rest } = p
+  return {
+    ...rest,
+    ...(Array.isArray(rest.questions) ? { questions: rest.questions.slice(0, 60) } : {}),
+  }
+}
+
+/** Keep upload evidence and unresolved errors when repeated checks fill the log. */
+function retainEntries(list) {
+  const sorted = sortNewest(list)
+  if (sorted.length <= MAX_ENTRIES) return sorted
+  const remove = new Set()
+  let excess = sorted.length - MAX_ENTRIES
+  const rank = (e) => {
+    if (e.pipeline) {
+      if (e.pipeline.record) return 4
+      return e.status === 'open' ? 5 : 3
+    }
+    if (e.source === 'upload' || e.source === 'user_report') return e.status === 'open' ? 5 : 3
+    return e.status === 'open' ? 2 : 0
+  }
+  const candidates = sorted
+    .map((e, i) => ({ e, i, rank: rank(e) }))
+    .sort((a, b) => a.rank - b.rank || b.i - a.i)
+  for (const c of candidates) {
+    if (excess <= 0) break
+    remove.add(c.i)
+    excess -= 1
+  }
+  return sorted.filter((_, i) => !remove.has(i))
+}
+
 /** @param {AppErrorEntry[]} list */
 function writeLsSummary(list) {
   if (typeof localStorage === 'undefined') return
@@ -354,6 +400,7 @@ function writeLsSummary(list) {
       knownErrorId: e.knownErrorId,
       suggestedFix: e.suggestedFix ? String(e.suggestedFix).slice(0, 160) : undefined,
       autoRepairable: e.autoRepairable === true ? true : undefined,
+      ...(e.pipeline ? { pipeline: leanPipeline(e.pipeline) } : {}),
     }))
     localStorage.setItem(
       APP_ERROR_LOG_LS_KEY,
@@ -398,9 +445,12 @@ function openDb() {
 
 /** @param {AppErrorEntry[]} list */
 function enqueueIdbReplace(list) {
+  const waiting = hydration
   writeQueue = (writeQueue || Promise.resolve())
     .then(async () => {
       try {
+        if (waiting) await waiting
+        const data = waiting && memoryCache ? memoryCache : list
         const db = await openDb()
         await new Promise((resolve, reject) => {
           const tx = db.transaction(STORE, 'readwrite')
@@ -408,7 +458,7 @@ function enqueueIdbReplace(list) {
           tx.onerror = () => reject(tx.error ?? new Error('IndexedDB write failed'))
           const store = tx.objectStore(STORE)
           store.clear()
-          for (const row of list.slice(0, MAX_ENTRIES)) store.put(row)
+          for (const row of data.slice(0, MAX_ENTRIES)) store.put(row)
         })
         db.close()
       } catch {
@@ -444,40 +494,74 @@ function sortNewest(list) {
   })
 }
 
+/** @type {Promise<void> | null} */
+let hydration = null
+let hydrating = false
+const changedDuringHydration = new Set()
+
 function ensureMemory() {
   if (memoryCache) return memoryCache
   memoryCache = sortNewest(readLsSummary())
   // Hydrate from IDB in the background when available
   if (typeof indexedDB !== 'undefined') {
-    void readAllFromIdb()
+    hydrating = true
+    hydration = readAllFromIdb()
       .then((idbRows) => {
         if (!idbRows.length) return
         const byId = new Map((memoryCache || []).map((e) => [e.id, e]))
         for (const row of idbRows) {
           const prev = byId.get(row.id)
           if (!prev) byId.set(row.id, row)
-          else {
+          else if (!changedDuringHydration.has(row.id)) {
             const prevTouch = Date.parse(prev.lastSeenAt || prev.at) || 0
             const nextTouch = Date.parse(row.lastSeenAt || row.at) || 0
             if (nextTouch >= prevTouch) byId.set(row.id, row)
           }
         }
-        memoryCache = sortNewest([...byId.values()]).slice(0, MAX_ENTRIES)
+        memoryCache = retainEntries([...byId.values()])
         writeLsSummary(memoryCache)
         emitChange()
       })
       .catch(() => {})
+      .finally(() => {
+        hydrating = false
+        changedDuringHydration.clear()
+      })
   }
   return memoryCache
 }
 
 /** @param {AppErrorEntry[]} list */
 function persistAll(list) {
-  memoryCache = sortNewest(list).slice(0, MAX_ENTRIES)
+  const next = retainEntries(list)
+  if (hydrating) {
+    const before = new Map((memoryCache || []).map((e) => [e.id, e]))
+    for (const row of next) {
+      if (before.get(row.id) !== row) changedDuringHydration.add(row.id)
+    }
+  }
+  memoryCache = next
   writeLsSummary(memoryCache)
   enqueueIdbReplace(memoryCache)
   emitChange()
   return memoryCache
+}
+
+/**
+ * Save several pipeline records together. Never throws.
+ * @param {(list: AppErrorEntry[]) => AppErrorEntry[] | null} updater
+ */
+export function changeAppErrorLog(updater) {
+  try {
+    const current = ensureMemory()
+    const next = updater(current.slice())
+    if (!Array.isArray(next)) return false
+    const existing = new Set(current)
+    persistAll(next.map((e) => (existing.has(e) ? e : normalizeEntry(e))).filter(Boolean))
+    return true
+  } catch {
+    return false
+  }
 }
 
 /**
@@ -504,7 +588,14 @@ export function recordAppError(entry = {}) {
     const dedupeIdx = list.findIndex((row) => {
       if (row.fingerprint !== draft.fingerprint) return false
       const last = Date.parse(row.lastSeenAt || row.at) || 0
-      return now - last <= DEDUPE_WINDOW_MS
+      if (now - last <= DEDUPE_WINDOW_MS) return true
+      // Repeated checks of the same unresolved problem are one case.
+      return (
+        row.status === 'open' &&
+        draft.status === 'open' &&
+        row.source === draft.source &&
+        ['quality_check', 'compare_question', 'compare_solution'].includes(String(row.source))
+      )
     })
     if (dedupeIdx >= 0) {
       const prev = list[dedupeIdx]
@@ -593,7 +684,15 @@ export async function listAppErrors(opts = {}) {
     let list = ensureMemory()
     if (typeof indexedDB !== 'undefined') {
       try {
+        if (hydration) await hydration
+        if (writeQueue) await writeQueue
+        const beforeRead = memoryCache
         const idb = await readAllFromIdb()
+        list = memoryCache || list
+        if (memoryCache !== beforeRead) {
+          // A newer write happened while reading; memory already contains it.
+          idb.length = 0
+        }
         if (idb.length) {
           const byId = new Map(list.map((e) => [e.id, e]))
           for (const row of idb) {
@@ -605,7 +704,7 @@ export async function listAppErrors(opts = {}) {
               if (nextTouch >= prevTouch) byId.set(row.id, row)
             }
           }
-          list = sortNewest([...byId.values()]).slice(0, MAX_ENTRIES)
+          list = retainEntries([...byId.values()])
           memoryCache = list
         }
       } catch {
@@ -775,7 +874,7 @@ export async function exportAppErrorLogJson() {
 
 export function countOpenAppErrors() {
   try {
-    return ensureMemory().filter((e) => e.status === 'open').length
+    return ensureMemory().filter((e) => e.status === 'open' && !e.pipeline?.record).length
   } catch {
     return 0
   }
@@ -1064,6 +1163,7 @@ export function formatAppErrorWhen(iso) {
 
 /** @param {AppErrorEntry} entry */
 export function labelAppErrorSource(entry) {
+  if (entry?.pipeline?.stage === 'repair') return 'Automatic repair'
   const map = {
     quality_check: 'Quality check',
     compare_question: 'Compare question',
@@ -1164,8 +1264,10 @@ export function summarizeAppErrorCauses(entries) {
     }
 
     for (const entry of list) {
-      if (!entry) continue
-      const tip = entry.knownErrorId
+      if (!entry || entry.pipeline?.record) continue
+      const tip = entry.pipeline
+        ? { knownErrorId: entry.knownErrorId, title: entry.cause || entry.message, cause: entry.cause, prevention: entry.prevention, auto: false }
+        : entry.knownErrorId
         ? byId.get(entry.knownErrorId) || suggestFixForError(entry.knownErrorId.replace(/-/g, ' '))
         : suggestFixForError(entry.message) || suggestFixForError(entry.cause || '')
       const id =
@@ -1437,6 +1539,9 @@ export function buildPlatformErrorHealth(entries) {
 export function __resetAppErrorLogForTests() {
   memoryCache = []
   writeQueue = null
+  hydration = null
+  hydrating = false
+  changedDuringHydration.clear()
   if (typeof localStorage !== 'undefined') {
     try {
       localStorage.removeItem(APP_ERROR_LOG_LS_KEY)

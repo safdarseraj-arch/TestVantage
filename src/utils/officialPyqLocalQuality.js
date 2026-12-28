@@ -4023,6 +4023,23 @@ export function repairOfficialPyqUntilQuality(paper) {
   }
 }
 
+/** Read the damage present in a new upload before the first repair changes it. */
+export function officialPyqInitialUploadCheck(paper) {
+  const questions = Array.isArray(paper?.questions) ? paper.questions : []
+  const ocr = stripHindiOcr(String(paper?.preparedText || getOfficialPyqPendingOcrText(paper?.id) || ''))
+  const damage = cardDamageReasons(questions, ocr, true, structureCodeRules(paper))
+  const groups = new Map()
+  for (const [index, reason] of damage) {
+    if (!reason) continue
+    const key = String(reason).trim()
+    if (!groups.has(key)) groups.set(key, [])
+    groups.get(key).push(index + 1)
+  }
+  const lines = [...groups].map(([reason, nums]) => `Go to Q ${nums.join(', ')}. ${reason}`)
+  const failedGoTo = [...damage.keys()].map((i) => i + 1).sort((a, b) => a - b)
+  return { passed: lines.length === 0, failedGoTo, lines }
+}
+
 /**
  * Run the same local check the red banner uses, then save the list mark.
  * Stored OCR only. Does not publish or change status.
@@ -4412,6 +4429,19 @@ export function persistOfficialPyqQualityRun(paper) {
       }
     } catch {
       /* keep the quality mark */
+    }
+  }
+  if (saved?.localQuality && saved.status === 'pending_review') {
+    try {
+      const id = saved.id
+      void import('./officialPyqPipelineErrors.js')
+        .then((m) => {
+          const current = getOfficialPyqPendingPaper(id)
+          if (current?.localQuality) m.finishPipelineRepairLog(current, current.localQuality, { final: false })
+        })
+        .catch(() => {})
+    } catch {
+      /* logging must never stop a quality check */
     }
   }
   if (saved?.localQuality) {

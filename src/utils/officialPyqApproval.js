@@ -15,8 +15,10 @@ import { getOfficialPyqUploadRepair, isOfficialPyqUploadRepairActive } from './o
 import {
   LOCAL_QUALITY_REVISION,
   localOfficialPyqQualityCheck,
+  officialPyqInitialUploadCheck,
   persistOfficialPyqQualityRun,
 } from './officialPyqLocalQuality.js'
+import { recordPipelineUpload } from './officialPyqPipelineErrors.js'
 import { alignQuestionsToAdminFactSlots, factsForPaper } from './officialPyqAdminFacts.js'
 import { letterAlternativesOf, numericalAlternativesOf } from './answerAlternatives.js'
 import {
@@ -1336,6 +1338,25 @@ export function importQuestionsToOfficialPyqPending(input) {
     })),
     status: 'pending_review',
   })
+  try {
+    let initialCheck = null
+    try {
+      initialCheck = officialPyqInitialUploadCheck({
+        ...saved,
+        questions: input.questions.filter((q) => String(q?.text ?? '').trim()),
+        preparedText: input.preparedText || saved.preparedText,
+      })
+    } catch {
+      /* the count and later checks are still recorded */
+    }
+    recordPipelineUpload(saved, {
+      questions: input.questions,
+      notes: input.notes ?? saved.notes,
+      check: initialCheck,
+    })
+  } catch {
+    /* logging must never stop an upload */
+  }
   try {
     return persistOfficialPyqQualityRun(saved) || saved
   } catch {

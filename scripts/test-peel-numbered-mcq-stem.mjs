@@ -34,4 +34,23 @@ assert.equal(
 const listTwo = 'List-II\n(1) $3C_0$\n(2) $C_0/2$\n(3) $C_0/3$\n(4) $2C_0$'
 assert.equal(findOptionsBlockStart(listTwo), -1, 'List-II (1)–(4) is not an SCQ block')
 
+// Derivative arguments (1)(2)(3) are not a glued choice block (21 Jan 2026 S2 Q3).
+const primeStem =
+  'Let $\\mathrm{f}(\\mathrm{x})=\\mathrm{x}^{3}+\\mathrm{x}^{2} f^{\\prime}(1)+2 \\mathrm{x} f^{\\prime \\prime}(2)+f^{\\prime \\prime \\prime}(3)$, $\\mathrm{x} \\in R$. Then the value of $f^{\\prime}(5)$ is :'
+const primeOpts = ['$\\frac{62}{5}$', '$\\frac{657}{5}$', '$\\frac{2}{5}$', '$\\frac{117}{5}$']
+assert.equal(findOptionsBlockStart(primeStem), -1, 'prime arguments are not options')
+assert.equal(peelGluedMcqOptions(primeStem, primeOpts).text, primeStem)
+assert.match(sanitizeStemForDisplay(primeStem, primeOpts), /f\^\{\\prime\}\(5\)/)
+
+// Statement rows stay when the stored choices are the order, not the statements (S2 Q51, Q65).
+const spectral =
+  'Consider the following spectral lines for atomic hydrogen:\n(A) First line of Paschen series\n(B) Second line of Balmer series\n(C) Third line of Paschen series\n(D) Fourth line of Bracket sereis\nThe correct arrangement of the above lines in ascending order of energy is:'
+const spectralOpts = ['D $<$ C $<$ A $<$ B', '$A<B<C<D$', '$C<$ D $<B<A$', 'D $<$ A $<$ C $<$ B']
+assert.match(sanitizeStemForDisplay(spectral, spectralOpts), /First line of Paschen series/)
+assert.match(peelGluedMcqOptions(spectral, spectralOpts).text, /Fourth line of Bracket/)
+
+const compounds =
+  'Given below are four compounds:\n(a) n-propyl choride\n(b) iso-propyl chloride\n(c) sec-butyl chloride\n(d) neo-pentyl chloride\nPercentage of carbon in the one which exhibits optical isomerism is:'
+assert.match(sanitizeStemForDisplay(compounds, ['52', '56', '46', '40']), /neo-pentyl chloride/)
+
 console.log('test-peel-numbered-mcq-stem: ok')

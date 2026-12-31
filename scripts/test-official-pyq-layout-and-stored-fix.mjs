@@ -735,6 +735,36 @@ await test('A confirmed full paper is not rebuilt down to a shorter OCR marker c
   assert.equal(ctx.cards.length, 12)
 })
 
+await test('Derivative arguments and statement rows stay on the card (21 Jan 2026 Shift 2 Q3, Q51, Q65)', async () => {
+  const primeStem =
+    'Let $\\mathrm{f}(\\mathrm{x})=\\mathrm{x}^{3}+\\mathrm{x}^{2} f^{\\prime}(1)+2 \\mathrm{x} f^{\\prime \\prime}(2)+f^{\\prime \\prime \\prime}(3)$, $\\mathrm{x} \\in R$. Then the value of $f^{\\prime}(5)$ is :'
+  const primeShown = sanitizeStemForDisplay(primeStem, [
+    '$\\frac{62}{5}$',
+    '$\\frac{657}{5}$',
+    '$\\frac{2}{5}$',
+    '$\\frac{117}{5}$',
+  ])
+  assert.match(primeShown, /f\^\{\\prime\}\(1\)/)
+  assert.match(primeShown, /f\^\{\\prime\}\(5\)/)
+
+  const spectral =
+    'Consider the following spectral lines for atomic hydrogen:\n(A) First line of Paschen series\n(B) Second line of Balmer series\n(C) Third line of Paschen series\n(D) Fourth line of Bracket sereis\nThe correct arrangement of the above lines in ascending order of energy is:'
+  const spectralShown = sanitizeStemForDisplay(spectral, [
+    'D $<$ C $<$ A $<$ B',
+    '$A<B<C<D$',
+    '$C<$ D $<B<A$',
+    'D $<$ A $<$ C $<$ B',
+  ])
+  assert.match(spectralShown, /First line of Paschen series/)
+  assert.match(spectralShown, /ascending order of energy/)
+
+  const compounds =
+    'Given below are four compounds:\n(a) n-propyl choride\n(b) iso-propyl chloride\n(c) sec-butyl chloride\n(d) neo-pentyl chloride\nPercentage of carbon in the one which exhibits optical isomerism is:'
+  const compoundsShown = sanitizeStemForDisplay(compounds, ['52', '56', '46', '40'])
+  assert.match(compoundsShown, /n-propyl choride/)
+  assert.match(compoundsShown, /optical isomerism/)
+})
+
 if (failed) {
   console.error(`\n${failed} layout / stored-fix test(s) failed`)
   process.exit(1)

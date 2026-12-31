@@ -5,6 +5,7 @@
  * present in the stem or this question's OCR window.
  */
 import { findOptionsBlockStart } from './mcqOptionMarkers.js'
+import { labelledBandRepeatsStoredOptions } from './labelledOptionBand.js'
 import { consumeIncludeGraphics } from './mathpixMedia.js'
 import { parseQuestionText } from './parseQuestionText.js'
 import { optionsLookLikeAssertionCombinations } from './assertionCombinationMcq.js'
@@ -273,7 +274,7 @@ export function peelGluedMcqOptions(text, options = [], source = '') {
         /^\(\s*1\s*\)/.test(after.trimStart()) &&
         /\(\s*2\s*\)/.test(after) &&
         /\(\s*[34]\s*\)/.test(after)
-      if (lettered || numbered) {
+      if ((lettered || numbered) && labelledBandRepeatsStoredOptions(after, existing)) {
         // Peel only the first A–D / 1–4 band; keep a glued following question for the splitter.
         let bandEnd = after.length
         const lastMark = lettered

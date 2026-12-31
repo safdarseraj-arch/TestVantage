@@ -160,8 +160,8 @@ export function isFunctionStyleParen(text, index) {
   const prev = text[index - 1]
   // Space / newline / punctuation before "(" → option label like "is (A)"
   if (/\s/.test(prev)) return false
-  // f(A), P(A), g(2), $(A), \left(
-  return /[A-Za-z0-9$\\]/.test(prev)
+  // f(A), P(A), g(2), $(A), \left(, f^{\prime}(1), f'(1), [x](0)
+  return /[A-Za-z0-9$\\}'\]\u2032\u2033]/.test(prev)
 }
 
 /** "Case (a) … Case (b)", "Fig. (a)": a named part of a passage or figure, not an option (2012 P2 Q13). */

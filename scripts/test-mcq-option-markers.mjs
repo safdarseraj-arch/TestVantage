@@ -69,4 +69,16 @@ const misreadA = normalizeOptionMarkersInText(
 )
 assert.match(misreadA, /\(A\)\s*first claim/)
 
+// f^{\prime}(1) is a derivative argument, not a JEE Main choice label (21 Jan 2026 S2 Q3).
+const primeCall = "Let $f(x)=x^{3}+x^{2} f^{\\prime}(1)+2 x f^{\\prime \\prime}(2)+f^{\\prime \\prime \\prime}(3)$"
+const primeAt = primeCall.indexOf('(1)')
+assert.equal(isFunctionStyleParen(primeCall, primeAt), true, "f^{\\prime}(1) is function-style")
+assert.equal(isFunctionStyleParen("f'(1)", 2), true, "f'(1) is function-style")
+assert.equal(findOptionsBlockStart(`${primeCall}. Then $f^{\\prime}(5)$ is :`), -1, 'derivative arguments are not an option block')
+assert.match(
+  normalizeOptionMarkersInText(`${primeCall}. Then the value is :`),
+  /\(1\)/,
+  'derivative (1) stays a number, not choice (A)',
+)
+
 console.log('test-mcq-option-markers: ok')

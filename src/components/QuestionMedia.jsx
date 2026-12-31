@@ -4,6 +4,7 @@ import { parseMatchingListForDisplay } from '../utils/parseMatchingListDisplay.j
 import { latexExtractionIncomplete } from '../utils/healTruncatedLatex.js'
 import { dedupeRepeatedStemPhrase } from '../utils/dedupeStemText.js'
 import { findOptionsBlockStart } from '../utils/mcqOptionMarkers.js'
+import { labelledBandRepeatsStoredOptions } from '../utils/labelledOptionBand.js'
 import { buildMcqPreviewContext } from '../utils/repairMcqOption'
 import { optionTextForDisplay, verbalGraphOptionAltText } from '../utils/graphOptionOcr.js'
 import { stripLeakedOptionsFromStem } from '../utils/stripLeakedOptionsFromStem.js'
@@ -21,7 +22,10 @@ function stemTextForPreview(text, options = []) {
     const mcqCount = countRealMcqOptions(t, options)
     if (mcqCount >= 2) {
       const optStart = findOptionsBlockStart(t)
-      if (optStart > 40) t = t.slice(0, optStart).trim()
+      // Statement rows use the same (A)–(D) labels. Cut them only when they repeat the stored choices.
+      if (optStart > 40 && labelledBandRepeatsStoredOptions(t.slice(optStart), options)) {
+        t = t.slice(0, optStart).trim()
+      }
     }
     t = stripTrailingOptionMarkerFromStem(stripLeakedOptionsFromStem(t, options), options)
   }

@@ -177,7 +177,16 @@ export async function importFilesToPending(files, meta, io = {}) {
     { ...meta, uploadManifest },
     io,
   )
-  return { ...finalized, manifest: uploadManifest }
+  const originalParts = list.map((f, i) => {
+    const ex = extracts[i] || {}
+    const text = [ex.visionText, ex.text, ex.pdfText, ex.localOcrText].map((v) => String(v ?? '')).join('\n')
+    const ids = new Set()
+    for (const m of text.matchAll(/cdn\.mathpix\.com\/cropped\/([A-Za-z0-9-]+?)-\d{1,3}\.jpg\?/g)) {
+      ids.add(m[1].toLowerCase())
+    }
+    return { index: i, fileName: String(f.name || ''), pictureIds: [...ids] }
+  })
+  return { ...finalized, manifest: { ...uploadManifest, originalParts } }
 }
 
 /**

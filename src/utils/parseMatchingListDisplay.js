@@ -1,3 +1,4 @@
+import { mainMatchListsDisplay } from './mainMatchLists.js'
 /**
  * Display-only split of JEE Advanced matching-list / match-the-column stems.
  * Does not write to the question bank or pending PYQ store.
@@ -15,7 +16,7 @@ import {
 } from './mathpixMedia.js'
 
 /** @typedef {{ label: string, text: string }} MatchListItem */
-/** @typedef {{ intro: string, listITitle: string, listIITitle: string, listI: MatchListItem[], listII: MatchListItem[], outro?: string }} MatchingListDisplay */
+/** @typedef {{ intro: string, listITitle: string, listIITitle: string, listISubtitle?: string, listIISubtitle?: string, listI: MatchListItem[], listII: MatchListItem[], outro?: string }} MatchingListDisplay */
 
 const LIST_I_RE = /(?:\*{0,2}\s*)?(?:List|Column)\s*[-–]?\s*I(?!I)\b\s*(?:\*{0,2})/gi
 const LIST_II_RE = /(?:\*{0,2}\s*)?(?:List|Column)\s*[-–]?\s*II\s*(?:\*{0,2})/gi
@@ -2187,6 +2188,18 @@ export function parseMatchingListForDisplay(text, options) {
     parsed = null
   }
   if (picturesReadAsOneRowLists(parsed, t)) parsed = null
+  const main = mainMatchListsDisplay(t)
+  if (main) {
+    if (!parsed || parsed.listI?.length !== 4 || parsed.listII?.length !== 4 || !parsed.outro && main.outro) parsed = main
+    else if (main.listISubtitle || main.listIISubtitle) {
+      parsed = {
+        ...parsed,
+        intro: main.intro,
+        ...(main.listISubtitle ? { listISubtitle: main.listISubtitle } : {}),
+        ...(main.listIISubtitle ? { listIISubtitle: main.listIISubtitle } : {}),
+      }
+    }
+  }
   if (matchParseCache.size >= MATCH_PARSE_CACHE_MAX) {
     matchParseCache.delete(matchParseCache.keys().next().value)
   }

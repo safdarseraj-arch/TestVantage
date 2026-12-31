@@ -571,6 +571,47 @@ assert.ok(
 assert.equal(new Set(fromThree.map((q) => q.pyqSlot)).size, fromThree.length, 'unique pyqSlot 1–51')
 assert.equal(fromThree.filter((q) => Number(q.printedNumber) === 1).length, 3, 'printed Q.1 kept thrice')
 
+// Allen booklets sometimes print Mathematics as "Q. 1" and the later subjects as "\item[26.]".
+const mixedBooklet = [
+  'PHYSICS',
+  'SECTION-A',
+  ...Array.from({ length: 8 }, (_, i) => `\\item[${i + 26}.] Physics question ${i + 26} asks for a value.\n(1) 1\n(2) 2\n(3) 3\n(4) 4`),
+  'MATHEMATICS',
+  'SECTION-A',
+  ...Array.from({ length: 8 }, (_, i) => `\\item[Q.] ${i + 1} Mathematics question ${i + 1} asks for a value.\n(1) 1\n(2) 2\n(3) 3\n(4) 4`),
+].join('\n\n')
+assert.equal(countMathpixQuestionMarkers(mixedBooklet), 16, 'mixed Q. and item numbers must both count')
+const mixedItems = paperItemsFromMathpixOcr(mixedBooklet)
+assert.equal(mixedItems.length, 16, `mixed booklet must split into 16, got ${mixedItems.length}`)
+assert.deepEqual(
+  mixedItems.map((q) => Number(q.printedNumber)).sort((a, b) => a - b),
+  [1, 2, 3, 4, 5, 6, 7, 8, 26, 27, 28, 29, 30, 31, 32, 33],
+)
+const shortItemList = 'Q. 1 Read the list.\n\\item[2.] first step\n\\item[4.] second step\nQ. 2 Next question asks for a value.'
+assert.equal(countMathpixQuestionMarkers(shortItemList), 2, 'a short item list is not extra questions')
+
+const { parsePaperSectionMap } = await import('../src/utils/parsePaperSectionMap.js')
+const adBooklet = [
+  'PHYSICS',
+  ...Array.from({ length: 8 }, (_, i) => `\\item[Q.] ${i + 26} Physics question ${i + 26} asks for a value.`),
+  'SCORE PAPERS PHYSICS EXPRESS | MAIN PYQ',
+  '\\begin{itemize}',
+  '\\item[13] full-syllabus tests',
+  '\\item[] 100+ additional mock tests',
+  'CHEMISTRY',
+  ...Array.from({ length: 8 }, (_, i) => `\\item[Q.] ${i + 51} Chemistry question ${i + 51} asks for a value.`),
+  'MATHEMATICS',
+  ...Array.from({ length: 8 }, (_, i) => `\\item[Q.] ${i + 1} Mathematics question ${i + 1} asks for a value.`),
+].join('\n')
+const adItems = paperItemsFromMathpixOcr(adBooklet)
+assert.equal(adItems.length, 24, `ad booklet must stay 24 questions, got ${adItems.length}`)
+assert.deepEqual(
+  ['physics', 'chemistry', 'mathematics'].map((subject) => adItems.filter((q) => q.subject === subject).length),
+  [8, 8, 8],
+  'an ad line must not move questions into the wrong subject',
+)
+assert.equal(parsePaperSectionMap(adBooklet).subjectRanges.length > 0, true)
+
 const sameStem = {
   text: 'Let $f(x)=x$. Then $f(2)$ equals',
   options: ['$0$', '$1$', '$2$', '$3$'],

@@ -212,7 +212,12 @@ function wrapBareMatrixEnvs(text) {
  */
 /** Scanner notes stay on cleanNotes. They are not question text. */
 function stripScannerNotesFromQuestionText(text) {
-  return String(text ?? '')
+  const s = String(text ?? '')
+  // The leading [^\n]* is slow on long lines, so look for a note first.
+  if (!/(?:Not inventing|missing List-[I]{1,2}|Extraction incomplete|Math looks cut off|Raw LaTeX is still showing)/i.test(s)) {
+    return s.replace(/\n{3,}/g, '\n\n').trim()
+  }
+  return s
     .replace(/[^\n]*(?:Not inventing|missing List-[I]{1,2}|Extraction incomplete|Math looks cut off|Raw LaTeX is still showing)[^\n]*/gi, '')
     .replace(/\n{3,}/g, '\n\n')
     .trim()

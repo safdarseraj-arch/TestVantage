@@ -1,3 +1,4 @@
+import { memoizeText as rememberText } from './textMemo.js'
 /**
  * One display/save stem clean-up for every screen: Official PYQ, Question Bank,
  * exam, results, Convert, Word/PDF. Not a preview-only patch.
@@ -91,6 +92,19 @@ export function stripMatchFigureCaptionLeftovers(text) {
  * Optional options: also cut glued A–D / reagent sequences off the stem.
  */
 export function sanitizeStemForDisplay(text, options = []) {
+  const list = Array.isArray(options) ? options : null
+  if (!list || !list.every((o) => typeof o === 'string')) return sanitizeNow(text, options)
+  const stem = String(text ?? '')
+  return rememberedSanitize(`${stem.length}:${stem}${JSON.stringify(list)}`)
+}
+
+const rememberedSanitize = rememberText((key) => {
+  const colon = key.indexOf(':')
+  const end = colon + 1 + Number(key.slice(0, colon))
+  return sanitizeNow(key.slice(colon + 1, end), JSON.parse(key.slice(end)))
+}, { max: 2000, maxChars: 2_000_000 })
+
+function sanitizeNow(text, options) {
   const raw = linearizeChemReactionAligned(
     cleanMathpixCardText(flattenNestedTabulars(String(text ?? '').replace(/\r\n/g, '\n'))),
   )

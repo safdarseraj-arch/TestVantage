@@ -3,6 +3,8 @@
  * Those are part of the question (List-I drawings, V-T graphs).
  */
 
+import { scanPictureMatchesCrop } from './officialPyqCombinedPages.js'
+
 /** Pictures the admin cut out of the original paper (served by the Hybrid AI helper). */
 export const ORIGINAL_CROP_URL_PREFIX = '/api/official-pyq/original/crops/'
 const MATHPIX_HOST = /cdn\.mathpix\.com|\/api\/official-pyq\/original\/crops\//i
@@ -81,13 +83,44 @@ export function keepOriginalPageFigures(nextText, prevText) {
   const prev = String(prevText ?? '')
   const prevMarks = prev.match(ORIGINAL_PAGE_CROP_MARK_RE) || []
   if (!prevMarks.length) return String(nextText ?? '')
-  const out = keepMarks(String(nextText ?? ''), prevMarks)
+  // The whole printed solution is shown as pictures; the scan's broken copy must not come back.
+  if (prevMarks.every((mark) => mark.includes('printed_solution=1')) && !prev.replace(ORIGINAL_PAGE_CROP_MARK_RE, '').trim()) {
+    return prev
+  }
+  const out = keepMarks(captionedStructuresAsOne(String(nextText ?? ''), prev, prevMarks), prevMarks)
   // The saved card already replaced the scan's SMILES with page crops; a rebuild must not bring them back.
   if (SMILES_BLOCK_RE.test(prev) || !SMILES_BLOCK_RE.test(out)) return out
   return marksIntoSmilesPlace(out)
 }
 
 const SMILES_BLOCK_RE = /<smiles\b[^>]*>[\s\S]*?<\/smiles>/i
+const CAPTION = String.raw`\(?\s*(?:[IVX]{1,4}|[A-Za-z]|[1-6])\s*\)?[.:]?`
+const ONE_SMILES = String.raw`<smiles\b[^>]*>[\s\S]*?<\/smiles>`
+const CAPTIONED_AFTER = new RegExp(`${ONE_SMILES}\\s*${CAPTION}(?:\\s*${ONE_SMILES}\\s*${CAPTION})+`, 'i')
+const CAPTIONED_BEFORE = new RegExp(`(?:^|(?<=\\n))[ \\t]*${CAPTION}\\s*${ONE_SMILES}(?:\\s*${CAPTION}\\s*${ONE_SMILES})+`, 'i')
+
+/** One page crop already shows several structures together with their captions "(I)", "(II)". */
+function captionedStructuresAsOne(next, prev, prevMarks) {
+  if (prevMarks.length !== 1 || SMILES_BLOCK_RE.test(prev) || !SMILES_BLOCK_RE.test(next)) return next
+  const block = (next.match(CAPTIONED_AFTER) || next.match(CAPTIONED_BEFORE))?.[0].trim()
+  if (!block) return next
+  const count = (s) => (s.match(/<smiles\b/gi) || []).length
+  if (count(block) !== count(next)) return next
+  const bare = (s) => s.replace(/\\(?:begin|end)\{[^}]*\}|\\[A-Za-z]+/g, '').toLowerCase().replace(/[^a-z0-9]/g, '')
+  const at = next.indexOf(block)
+  const [lead, tail] = [next.slice(0, at), next.slice(at + block.length)]
+  const cut = prev.indexOf(prevMarks[0])
+  const [hadLead, hadTail] = [bare(prev.slice(0, cut)), bare(prev.slice(cut + prevMarks[0].length))]
+  const sameLead = hadLead.length >= 20 && bare(lead).endsWith(hadLead.slice(-40))
+  if (!sameLead || !bare(tail).startsWith(hadTail)) return next
+  return `${lead}${prevMarks[0]}${tail}`
+}
+
+/** The scan text with the one page crop that already shows its captioned structures, or the same text. */
+export function withCaptionedStructuresCrop(scanText, savedText) {
+  const prev = String(savedText ?? '')
+  return captionedStructuresAsOne(String(scanText ?? ''), prev, prev.match(ORIGINAL_PAGE_CROP_MARK_RE) || [])
+}
 
 function keepMarks(next, prevMarks) {
   const nextMarks = next.match(ORIGINAL_PAGE_CROP_MARK_RE) || []
@@ -98,8 +131,12 @@ function keepMarks(next, prevMarks) {
     return next.replace(MATHPIX_FIGURE_MARK_RE, () => prevMarks[i++] || '')
   }
   let out = next
+  const urlOf = (mark) => (mark.match(/\{([^}]+)\}|\(([^)]+)\)/) || []).slice(1).find(Boolean) || ''
   for (const mark of prevMarks) {
-    if (!out.includes(mark)) out = `${out.trim()}\n${mark}`.trim()
+    if (out.includes(mark)) continue
+    // Put the crop back where its scan picture is, so the drawing is not shown twice.
+    const twin = (out.match(MATHPIX_FIGURE_MARK_RE) || []).find((scan) => scanPictureMatchesCrop(urlOf(scan), urlOf(mark)))
+    out = twin ? out.replace(twin, () => mark) : `${out.trim()}\n${mark}`.trim()
   }
   return out
 }

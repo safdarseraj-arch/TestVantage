@@ -1,3 +1,4 @@
+import { copyPlain, memoizeText } from './textMemo.js'
 /**
  * Read paper section instructions from RAW Mathpix / OCR FIRST.
  * Then extract/clean. Then stamp each card type by printed Q number.
@@ -34,7 +35,7 @@ const PARA_ANCHOR_RE =
   /\\section\*?\{[^}\n]*PARAGRAPH[^}]*\}|(?:^|\n)\s*PARAGRAPH\s*["']?[IVXL\d]|(?:^|\n)\s*Paragraph\s+for\s+(?:Questions?|Q\.?)\s*\d|(?:^|\n)\s*Paragraph\s*(?=\n|$)|(?:^|\n)\s*(?:Passage|Comprehension)\s*:|(?:\\section\*?\{\s*)?Question\s+Stem\s+for\s+Question\s+Nos?\.?\s*\d{1,3}|(?:\\section\*?\{\s*)?Answer\s+Q\.?\s*\d{1,3}(?:\s*,\s*Q\.?\s*\d{1,3})*\s+and\s+Q\.?\s*\d{1,3}\s+by\s+appropriately\s+matching/gi
 
 const Q_ITEM_RE =
-  /\\item\s*\[\s*\*?\s*Q\s*\.?\s*\]\s*(\d{1,3})\b|\\item\s*\[\s*\]\s*\*?\s*Q\s*\.?\s*(\d{1,3})\b|\\item\s*\[\s*\*?\s*Q\s*\.?\s*(\d{1,3})\s*\.?\s*\]|\\item\s*\[\s*(\d{1,3})\s*\.?\s*\]|\\item\s*\[\s*\]\s*\*?\s*(\d{1,3})\s*\.?|(?:^|\n)[ \t]*\*?\s*Q\s*\.?\s*(\d{1,3})\b(?!\s*[,;])/gi
+  /\\item\s*\[\s*\*?\s*Q\s*\.?\s*\]\s*(\d{1,3})\b|\\item\s*\[\s*\]\s*\*?\s*Q\s*\.?\s*(\d{1,3})\b|\\item\s*\[\s*\*?\s*Q\s*\.?\s*(\d{1,3})\s*\.?\s*\]|\\item\s*\[\s*(\d{1,3})\s*\.\s*\]|\\item\s*\[\s*\]\s*\*?\s*(\d{1,3})\b(?!\s*\+)|(?:^|\n)[ \t]*\*?\s*Q\s*\.?\s*(\d{1,3})\b(?!\s*[,;+])/gi
 
 const EMPTY_OPTS = ['', '', '', '']
 
@@ -307,7 +308,9 @@ function collectSubjectHeaderHits(text) {
     const line = body.slice(lineStart, body.indexOf('\n', m.index) === -1 ? body.length : body.indexOf('\n', m.index))
     if (
       (line.match(/\b(?:PHYSICS|CHEMISTRY|MATHEMATICS|MATHS)\b/gi) || []).length >= 2 ||
-      /\bminutes\b|\btime allocated\b|\baspiring ones\b/i.test(line)
+      /\bminutes\b|\btime allocated\b|\baspiring ones\b/i.test(line) ||
+      // Page banners such as "SCORE PAPERS PHYSICS EXPRESS | MAIN PYQ's".
+      (line.includes('|') && line.trim().length > 24)
     ) {
       continue
     }
@@ -472,7 +475,14 @@ export function injectMissingSubjectHeaders(raw) {
  * @param {unknown} raw
  * @returns {Array<{ from: number, to: number, subject: string, source: string }>}
  */
+const rememberedSubjects = memoizeText((raw) => findSubjectRanges(raw), { max: 6 })
+const rememberedSections = memoizeText((raw) => findSectionMap(raw), { max: 6 })
+
 export function parsePaperSubjectRanges(raw) {
+  return copyPlain(rememberedSubjects(String(raw ?? '')))
+}
+
+function findSubjectRanges(raw) {
   const text = String(raw ?? '').replace(/\r\n/g, '\n')
   if (text.length < 40) return []
   const headers = subjectRangesFromHeaders(text)
@@ -503,6 +513,10 @@ export function parsePaperSubjectRanges(raw) {
  * }}
  */
 export function parsePaperSectionMap(raw) {
+  return copyPlain(rememberedSections(String(raw ?? '')))
+}
+
+function findSectionMap(raw) {
   const text = String(raw ?? '').replace(/\r\n/g, '\n')
   /** @type {Array<{ from: number, to: number, type: string, source: string, paragraph?: boolean }>} */
   const ranges = []

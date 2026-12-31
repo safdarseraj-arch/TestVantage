@@ -1,3 +1,4 @@
+import { memoizeText as rememberText } from './textMemo.js'
 /**
  * Wrap contiguous bare LaTeX expressions (outside existing $…$) in inline math
  * delimiters, so OCR / Mathpix stems that emit raw LaTeX mixed with English
@@ -955,6 +956,13 @@ function drawnHtmlEnd(text, at) {
 
 export function wrapBareLatexRuns(text) {
   const raw = String(text ?? '')
+  return raw ? rememberedWrap(raw) : wrapNow(raw)
+}
+
+const rememberedWrap = rememberText((raw) => wrapNow(raw))
+
+function wrapNow(raw) {
+  const text = raw
   if (raw.includes('sheet-config-pair') || raw.includes('class="paper-data-table"')) {
     let out = ''
     let i = 0

@@ -48,3 +48,38 @@ const healed2 = healUploadQuestionCard(withForeign, scan)
 assert.ok(healed2.text.includes(CROP_4) && healed2.text.includes(CROP_5), 'crops kept while cleaning foreign pictures')
 
 console.log('ok - List-II crops cut from the original PDF page survive the heal pass (2024 P1 Q51)')
+
+// JEE Main graph options cut from the original page must stay on the card students see.
+const { healUploadQuestionCard: healShownCard } = await import('../src/utils/uploadQualityGuards.js')
+const { preferOcrSmilesOverBadOptionCrops } = await import('../src/utils/restorePyqOptionFiguresFromOcr.js')
+const graphCrops = [1, 2, 3, 4].map(
+  (n) =>
+    `\\includegraphics{/api/official-pyq/original/crops/q68-${n}.png?page=26&x0=0.1300&y0=${(0.12 + (n - 1) * 0.15).toFixed(4)}&x1=0.3520&y1=${(0.27 + (n - 1) * 0.15).toFixed(4)}}`,
+)
+const graphOcr = [
+  'Which of the following graphs between pressure P versus volume V represent the maximum work done?',
+  '(1) ![](https://cdn.mathpix.com/cropped/q68-1.jpg?height=416&width=447&top_left_y=361&top_left_x=274)',
+  '(2) ![](https://cdn.mathpix.com/cropped/q68-2.jpg?height=417&width=448&top_left_y=821&top_left_x=272)',
+  '(3) ![](https://cdn.mathpix.com/cropped/q68-3.jpg?height=428&width=452&top_left_y=1277&top_left_x=269)',
+  '(4) ![](https://cdn.mathpix.com/cropped/q68-4.jpg?height=413&width=446&top_left_y=1748&top_left_x=274)',
+  'Ans. (2)',
+].join('\n')
+const graphCard = {
+  text: 'Which of the following graphs between pressure P versus volume V represent the maximum work done?',
+  options: graphCrops,
+  questionType: 'single_correct',
+  printedNumber: 68,
+}
+const keptGraphs = preferOcrSmilesOverBadOptionCrops(graphCard, graphOcr)
+assert.equal(
+  keptGraphs.options.filter((opt) => /original\/crops\/q68-/.test(String(opt))).length,
+  4,
+  'boxed graph crops stay when the scan also has four pictures',
+)
+const shownGraphs = healShownCard(graphCard, graphOcr)
+assert.equal(
+  shownGraphs.options.filter((opt) => /original\/crops\/q68-/.test(String(opt))).length,
+  4,
+  'students still see the four page crops, not the scan links',
+)
+console.log('ok - boxed graph crops are not replaced by scan pictures')

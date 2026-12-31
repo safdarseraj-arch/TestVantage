@@ -55,6 +55,7 @@ import {
   defaultUploadExpectedQuestionCount,
   uploadExpectedCountHint,
 } from '../utils/pyqGeminiExtract.js'
+import { parseOfficialPyqMainSittingFromFiles } from '../utils/officialPyqMainSitting.js'
 
 const ExtractionSummaryTable = lazy(() => import('../components/ExtractionSummaryTable.jsx'))
 const OfficialPyqOriginalComparePanel = lazy(() => import('../components/OfficialPyqOriginalComparePanel.jsx'))
@@ -772,9 +773,12 @@ export default function OfficialPyqPending({ kind = 'official', embedded = false
       import('../utils/officialPyqLocalQuality.js')
         .then(async ({ checkNextPendingPaper, persistOfficialPyqQualityRun }) => {
           if (cancelled) return 'done'
+          const { anyOfficialPyqUploadRepairActive } = await import('../utils/officialPyqUploadRepair.js')
+          // An upload being repaired already runs these checks. Stay out of its way.
+          if (anyOfficialPyqUploadRepairActive()) return 'wait'
           let result = checkNextPendingPaper()
           const { expandPendingOriginalOptionCrops } = await import('../utils/officialPyqCutOptionCrops.js')
-          const expandedId = await expandPendingOriginalOptionCrops()
+          const expandedId = await expandPendingOriginalOptionCrops({ skip: anyOfficialPyqUploadRepairActive })
           if (expandedId) {
             const { getOfficialPyqPendingPaper } = await import('../utils/officialPyqPendingStore.js')
             const paper = getOfficialPyqPendingPaper(expandedId)
@@ -786,6 +790,10 @@ export default function OfficialPyqPending({ kind = 'official', embedded = false
         .then((result) => {
           if (cancelled || !result) return
           const status = typeof result === 'string' ? result : result.status
+          if (status === 'wait') {
+            timer = window.setTimeout(step, 5000)
+            return
+          }
           bump()
           if (result.paperId && result.paperId === openPreviewIdRef.current) {
             setPreviewReload((n) => n + 1)
@@ -794,7 +802,7 @@ export default function OfficialPyqPending({ kind = 'official', embedded = false
             if (!prev?.id) return prev
             return lookupSavedPaperSummary(prev.id) || prev
           })
-          if (status === 'more') timer = window.setTimeout(step, 60)
+          if (status === 'more') timer = window.setTimeout(step, 400)
         })
         .catch(() => {})
     }
@@ -1120,8 +1128,20 @@ export default function OfficialPyqPending({ kind = 'official', embedded = false
       return
     }
     if (otherMode && named !== otherPaperName) setOtherPaperName(named)
+    const sitting = !otherMode ? parseOfficialPyqMainSittingFromFiles(picked) : null
+    if (sitting) {
+      setExam('jee-main')
+      setYear(sitting.year)
+      setPyqDate(sitting.pyqDate)
+      setPyqShift(sitting.pyqShift)
+      setSourceUrl('https://jeemain.nta.ac.in/')
+      setSourceLabel('Official NTA JEE Main')
+      setPaperLabel('')
+    }
     // Confirm paper size before the long OCR / Gemini step so landing count matches facts.
-    const def = defaultUploadExpectedQuestionCount(exam, session, year)
+    const examNow = sitting ? 'jee-main' : exam
+    const yearNow = sitting ? sitting.year : year
+    const def = defaultUploadExpectedQuestionCount(examNow, session, yearNow)
     setError('')
     setMessage('')
     const token = Date.now()
@@ -1130,9 +1150,12 @@ export default function OfficialPyqPending({ kind = 'official', embedded = false
       files: picked,
       expectedCount: def > 0 ? def : '',
       named,
-      planNote: '',
+      planNote: sitting
+        ? `JEE Main ${sitting.year} · ${sitting.pyqDate} · Shift ${sitting.pyqShift}`
+        : '',
       hasHindiOnly: false,
       serverHints: [],
+      sitting,
     })
     import('../utils/uploadPipelineManifest.js')
       .then(async ({ buildOfficialPyqUploadManifest, classifyPdfWithServer, describeUploadManifestPlan }) => {
@@ -1172,12 +1195,17 @@ export default function OfficialPyqPending({ kind = 'official', embedded = false
       setError('Enter how many questions this paper has (for example 51 for Advanced).')
       return
     }
+    const sitting = pending.sitting || null
+    const examNow = sitting ? 'jee-main' : exam
+    const yearNow = sitting ? sitting.year : year
+    const pyqDateNow = sitting ? sitting.pyqDate : pyqDate
+    const pyqShiftNow = sitting ? sitting.pyqShift : pyqShift
     if (
       !otherMode &&
-      exam === 'jee-main' &&
-      (!/^\d{4}-\d{2}-\d{2}$/.test(String(pyqDate || '')) || Number(String(pyqDate).slice(0, 4)) !== Number(year))
+      examNow === 'jee-main' &&
+      (!/^\d{4}-\d{2}-\d{2}$/.test(String(pyqDateNow || '')) || Number(String(pyqDateNow).slice(0, 4)) !== Number(yearNow))
     ) {
-      setError(`The exam date (${pyqDate || 'not set'}) does not match the year ${year}. Correct the date or the year before uploading.`)
+      setError(`The exam date (${pyqDateNow || 'not set'}) does not match the year ${yearNow}. Correct the date or the year before uploading.`)
       return
     }
     const picked = pending.files
@@ -1201,10 +1229,10 @@ export default function OfficialPyqPending({ kind = 'official', embedded = false
         ])
       // JEE Main is date + shift only — never store Advanced-style "Paper 1".
       const mainSession =
-        exam === 'jee-main' ? jeeMainSessionFromDate(pyqDate) || undefined : session
+        examNow === 'jee-main' ? jeeMainSessionFromDate(pyqDateNow) || undefined : session
       const mainLabel =
-        exam === 'jee-main' && !String(paperLabel || '').trim()
-          ? jeeMainPaperLabel(year, pyqDate, pyqShift, formatPyqDate)
+        examNow === 'jee-main' && !String(paperLabel || '').trim()
+          ? jeeMainPaperLabel(yearNow, pyqDateNow, pyqShiftNow, formatPyqDate)
           : paperLabel
       const countMeta =
         confirmed >= 8
@@ -1224,13 +1252,13 @@ export default function OfficialPyqPending({ kind = 'official', embedded = false
             ...countMeta,
           }
         : {
-            exam,
-            year,
-            session: exam === 'jee-main' ? mainSession : session,
-            pyqDate: exam === 'jee-main' ? pyqDate : undefined,
-            pyqShift: exam === 'jee-main' ? pyqShift : undefined,
-            sourceUrl,
-            sourceLabel,
+            exam: examNow,
+            year: yearNow,
+            session: examNow === 'jee-main' ? mainSession : session,
+            pyqDate: examNow === 'jee-main' ? pyqDateNow : undefined,
+            pyqShift: examNow === 'jee-main' ? pyqShiftNow : undefined,
+            sourceUrl: examNow === 'jee-main' ? 'https://jeemain.nta.ac.in/' : sourceUrl,
+            sourceLabel: examNow === 'jee-main' ? 'Official NTA JEE Main' : sourceLabel,
             paperLabel: mainLabel,
             uploadServerHints: pending.serverHints,
             ...countMeta,
@@ -1251,16 +1279,34 @@ export default function OfficialPyqPending({ kind = 'official', embedded = false
         // Auto-fix compares with this file, so it must be stored before the paper opens.
         setProgressLabel('Storing the original paper for Compare…')
         // A helper restart mid-upload dropped 2025 P2's original; without it Auto-fix cannot read missing keys or figures.
-        const { uploadOfficialPyqOriginal } = await import('../utils/officialPyqOriginalCompare.js')
+        const { uploadOfficialPyqOriginal, uploadOfficialPyqOriginalParts, officialPyqOriginalParts } =
+          await import('../utils/officialPyqOriginalCompare.js')
+        const originalParts = officialPyqOriginalParts(picked, manifest, paper)
         let storeError = null
         for (let attempt = 0; attempt < 3; attempt += 1) {
           try {
-            await uploadOfficialPyqOriginal(paper.id, file)
+            if (originalParts) {
+              await uploadOfficialPyqOriginalParts(paper.id, originalParts.files, originalParts.pictureIds)
+            } else {
+              await uploadOfficialPyqOriginal(paper.id, file)
+            }
             storeError = null
             break
           } catch (err) {
             storeError = err
             await new Promise((resolve) => setTimeout(resolve, 2000 * (attempt + 1)))
+          }
+        }
+        if (!storeError && paper?.id) {
+          try {
+            const { getOfficialPyqOriginalStatus } = await import('../utils/officialPyqOriginalCompare.js')
+            const { updateOfficialPyqPendingPaper } = await import('../utils/officialPyqPendingStore.js')
+            const status = await getOfficialPyqOriginalStatus(paper.id)
+            if (Array.isArray(status?.parts) && status.parts.length) {
+              updateOfficialPyqPendingPaper(paper.id, { originalParts: status.parts })
+            }
+          } catch {
+            /* quality still runs; repair reads the helper again */
           }
         }
         if (storeError) {
@@ -1310,7 +1356,7 @@ export default function OfficialPyqPending({ kind = 'official', embedded = false
         Number(paper.uploadConfirmedExpected) ||
         Number(paper.expectedQuestionCount) ||
         paper.questions.length
-      const min = expectedMinOfficialPyqCount(exam, otherMode)
+      const min = expectedMinOfficialPyqCount(examNow, otherMode)
       const partsNote = picked.length > 1 ? ` Merged ${picked.length} files.` : ''
       const countNote =
         confirmed >= 8
@@ -2350,9 +2396,9 @@ export default function OfficialPyqPending({ kind = 'official', embedded = false
               />
             </label>
             <p className="form-hint">{uploadExpectedCountHint(exam, year)}</p>
-            {!otherMode && exam === 'jee-main' && Number(String(pyqDate || '').slice(0, 4)) !== Number(year) ? (
+            {!otherMode && (pendingUpload.sitting || exam === 'jee-main') && Number(String((pendingUpload.sitting?.pyqDate || pyqDate) || '').slice(0, 4)) !== Number(pendingUpload.sitting?.year || year) ? (
               <p className="form-hint" role="alert">
-                The exam date ({pyqDate || 'not set'}) does not match the year {year}. Correct the date or the year before uploading.
+                The exam date ({pendingUpload.sitting?.pyqDate || pyqDate || 'not set'}) does not match the year {pendingUpload.sitting?.year || year}. Correct the date or the year before uploading.
               </p>
             ) : null}
             <div className="official-pyq-actions">
@@ -2503,11 +2549,20 @@ export default function OfficialPyqPending({ kind = 'official', embedded = false
                   '../utils/officialPyqInstituteSolutions.js'
                 )
                 const { persistOfficialPyqQualityRun } = await import('../utils/officialPyqLocalQuality.js')
+                try {
+                  const { getOfficialPyqOriginalStatus } = await import('../utils/officialPyqOriginalCompare.js')
+                  const status = await getOfficialPyqOriginalStatus(id)
+                  if (Array.isArray(status?.parts) && status.parts.length) {
+                    updateOfficialPyqPendingPaper(id, { originalParts: status.parts })
+                  }
+                } catch {
+                  /* local quality still runs on the saved cards */
+                }
                 let fresh = getOfficialPyqPendingPaper(id) || paper
                 persistOfficialPyqQualityRun(fresh)
-                clearPoorInstituteSolutionsForHybrid(id)
+                const cleared = clearPoorInstituteSolutionsForHybrid(id)
                 fresh = getOfficialPyqPendingPaper(id) || fresh
-                if (fresh.status === 'pending_review' || fresh.status === 'approved') {
+                if (cleared?.cleared && (fresh.status === 'pending_review' || fresh.status === 'approved')) {
                   persistOfficialPyqQualityRun(fresh)
                 }
                 bump()
@@ -2524,12 +2579,13 @@ export default function OfficialPyqPending({ kind = 'official', embedded = false
                     : 'Quality check and local fix finished for questions and solutions (same PDF or a separate answer/institute PDF). Unreadable solutions were cleared for Hybrid AI gap-fill.',
                 )
                 // Fire-and-forget: do not await Mathpix (keeps Checking… local).
+                // The same background repair as upload then cuts printed structures and wrong-page pictures.
                 if (String(fresh.status || '') === 'pending_review') {
-                  void import('../utils/officialPyqHealFromSavedPdf.js')
-                    .then(({ maybeAutoHealOfficialPyqGapsFromSavedPdf }) =>
-                      maybeAutoHealOfficialPyqGapsFromSavedPdf(id, { reason: 'quality' }),
-                    )
-                    .then((heal) => {
+                  void import('../utils/officialPyqUploadRepair.js')
+                    .then(({ startOfficialPyqUploadRepair }) =>
+                      startOfficialPyqUploadRepair(id, {
+                        reason: 'quality',
+                        onHeal: (heal) => {
                       if (!heal || heal.skipped || !heal.ok) return
                       bump()
                       if (openPreviewIdRef.current === id) setPreviewReload((n) => n + 1)
@@ -2547,7 +2603,15 @@ export default function OfficialPyqPending({ kind = 'official', embedded = false
                             .join(' '),
                         )
                       }
-                    })
+                        },
+                      }),
+                    )
+                    .catch(() =>
+                      // Gap filling still runs when the repair module cannot load.
+                      import('../utils/officialPyqHealFromSavedPdf.js').then(({ maybeAutoHealOfficialPyqGapsFromSavedPdf }) =>
+                        maybeAutoHealOfficialPyqGapsFromSavedPdf(id, { reason: 'quality' }),
+                      ),
+                    )
                     .catch(() => {
                       /* background gap-fill optional */
                     })

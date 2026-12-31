@@ -1,3 +1,4 @@
+import { copyPlain, memoizeText } from './textMemo.js'
 /**
  * Passage / sub-question text hygiene — single source of truth.
  * Rules: `.cursor/rules/question-upload-pipeline.mdc` · Tests: `npm run test:regression`
@@ -562,7 +563,19 @@ function rangeToNums(range) {
  * @param {unknown} source
  * @param {{ passageRanges?: Array<{ from: number, to: number }> }} [map]
  */
+const isTightChildRange = (from, to) =>
+  from > 0 && to >= from && to - from <= 3 && to < 80
+
+/** Only the scan decides these ranges, and every card of a paper asks for them. */
+const rememberedRanges = memoizeText((src) => findPassageRanges(src), { max: 8 })
+const rememberedOcrRanges = memoizeText((src) => passageRangesFromOcr(src), { max: 8 })
+
 export function officialPyqPassageRanges(source, map) {
+  if (map && Array.isArray(map.passageRanges)) return findPassageRanges(source, map)
+  return copyPlain(rememberedRanges(String(source ?? '')))
+}
+
+function findPassageRanges(source, map) {
   const src = String(source ?? '')
   const sectionMap =
     map && Array.isArray(map.passageRanges)
@@ -570,12 +583,20 @@ export function officialPyqPassageRanges(source, map) {
       : src.length >= 40
         ? parsePaperSectionMap(src)
         : { passageRanges: [] }
-  const isTightChildRange = (from, to) =>
-    from > 0 && to >= from && to - from <= 3 && to < 80
   const fromMap = (sectionMap.passageRanges || [])
     .map((r) => ({ from: Number(r.from), to: Number(r.to), source: r.source || '' }))
     .filter((r) => isTightChildRange(r.from, r.to))
-  const fromOcr = extractOfficialPyqParagraphsFromOcr(src)
+  const fromOcr = copyPlain(rememberedOcrRanges(src))
+  const merged = []
+  for (const row of [...fromMap, ...fromOcr].sort((a, b) => a.from - b.from || a.to - b.to)) {
+    if (merged.some((r) => r.from === row.from && r.to === row.to)) continue
+    merged.push(row)
+  }
+  return merged
+}
+
+function passageRangesFromOcr(src) {
+  return extractOfficialPyqParagraphsFromOcr(src)
     .map((p) => {
       const nums = (p.nums || []).filter((n) => n > 0 && n < 80)
       if (!nums.length) return null
@@ -585,12 +606,6 @@ export function officialPyqPassageRanges(source, map) {
       return { from, to, source: '' }
     })
     .filter(Boolean)
-  const merged = []
-  for (const row of [...fromMap, ...fromOcr].sort((a, b) => a.from - b.from || a.to - b.to)) {
-    if (merged.some((r) => r.from === row.from && r.to === row.to)) continue
-    merged.push(row)
-  }
-  return merged
 }
 
 function printedNumberInPassageRange(n, source, map) {
@@ -789,6 +804,12 @@ export function stripMistakenOfficialPyqPassages(questions, source = '') {
 export function extractOfficialPyqParagraphsFromOcr(raw) {
   const t = String(raw ?? '')
   if (t.length < 40) return []
+  return copyPlain(rememberedParagraphs(t))
+}
+
+const rememberedParagraphs = memoizeText((t) => findParagraphsInOcr(t), { max: 8 })
+
+function findParagraphsInOcr(t) {
   const re = new RegExp(PYQ_PARAGRAPH_HEADER_RE.source, 'gi')
   const starts = []
   let m
@@ -863,8 +884,14 @@ const OCR_SUBJECT_HEAD_RE =
   /\\section\*?\{[^}\n]*\b(PHYSICS|CHEMISTRY|MATHEMATICS|MATHS?)\b[^}\n]*\}|(?:^|\n)[ \t]*(?:PART[ \t]*[-–:]?[ \t]*[IVX\d]+[ \t]*[-–:]?[ \t]*)?(PHYSICS|CHEMISTRY|MATHEMATICS)[ \t]*(?=\n|$)/gi
 
 /** Subject sections of the OCR in page order, from the printed subject headings. */
+const rememberedSections = memoizeText((t) => findOcrSubjectSections(t), { max: 8 })
+
+/** Read-only result. */
 function ocrSubjectSections(text) {
-  const t = String(text ?? '')
+  return rememberedSections(String(text ?? ''))
+}
+
+function findOcrSubjectSections(t) {
   const heads = [...t.matchAll(OCR_SUBJECT_HEAD_RE)].map((m) => {
     const name = String(m[1] || m[2]).toLowerCase()
     return { subject: name.startsWith('math') ? 'mathematics' : name, index: m.index ?? 0 }
@@ -891,8 +918,9 @@ function ocrSubjectAt(text, index) {
 export function officialPyqPassageSubjectMismatch(q, source) {
   if (!q || typeof q !== 'object' || q.passageSource === 'admin_edit') return ''
   const want = String(q.subject ?? '').trim().toLowerCase()
+  if (!want) return ''
   const prefix = foldPassageCompare(stripOfficialPyqPaperChrome(q.passageText)).slice(0, 48)
-  if (!want || prefix.length < 24) return ''
+  if (prefix.length < 24) return ''
   const src = String(source ?? '')
   const printedIn = new Set(
     ocrSubjectSections(src)
@@ -1084,7 +1112,14 @@ export function formatOfficialPyqPassageMarkdown(q) {
 
 /** Drop paper chrome that must never show as red KaTeX / extra options. */
 export function stripOfficialPyqPaperChrome(text) {
-  return String(text ?? '')
+  const t = String(text ?? '')
+  return t ? rememberedChrome(t) : ''
+}
+
+const rememberedChrome = memoizeText((t) => stripPaperChrome(t))
+
+function stripPaperChrome(t) {
+  return t
     .replace(/\\section\*?\{([^}]*)\}/gi, '\n$1\n')
     .replace(/\\section\*?/gi, '')
     .replace(/\bJEE\s*\(?\s*Advanced\s*\)?\s*\d{4}\s*Paper\s*[12]\b/gi, '')
@@ -1154,8 +1189,15 @@ export function looksLikeChemistryComprehension(text) {
   return CHEM_COMPREHENSION_RE.test(String(text ?? ''))
 }
 
+const rememberedFold = memoizeText((t) => foldForCompare(t))
+
 function foldPassageCompare(text) {
-  return String(text ?? '')
+  const t = String(text ?? '')
+  return t ? rememberedFold(t) : ''
+}
+
+function foldForCompare(t) {
+  return t
     .replace(/\\includegraphics(?:\[[^\]]*\])?\{[^}]+\}/gi, ' ')
     .replace(/!\[[^\]]*\]\([^)]+\)/g, ' ')
     .replace(/\\(?:mathrm|mathbf|text|operatorname|mathsf|textbf)\s*\{([^{}]*)\}/gi, '$1')
@@ -1492,7 +1534,14 @@ export function peelOfficialPyqParagraph(raw) {
   const t = full.trim()
   const empty = { stem: full, passageText: '', nums: [], isPassageOnly: false, group: '' }
   if (!t || !looksLikePyqParagraphHeader(t)) return empty
+  const peeled = rememberedPeel(t)
+  return peeled ? copyPlain(peeled) : empty
+}
 
+const rememberedPeel = memoizeText((t) => peelParagraph(t), { max: 800 })
+
+function peelParagraph(t) {
+  const empty = null
   const headerMatch = t.match(PYQ_PARAGRAPH_HEADER_LINE_RE)
   if (!headerMatch) return empty
   const nums = parsePyqParagraphQuestionNums(headerMatch[0])

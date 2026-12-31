@@ -15,6 +15,7 @@ import {
   rewriteLatexItemLabels,
 } from './parseMatchingListDisplay.js'
 import { tidyMatchListText } from './matchListTidy.js'
+import { mainMatchListsText, readMainMatchLists } from './mainMatchLists.js'
 
 /** Whole words only: "blister copper" is not a List question. */
 const MATCH_WORD_RE = /\b(?:match|list|column)/i
@@ -111,7 +112,7 @@ function matchListOcrWindow(src, printed) {
   if (!(n > 0)) return ''
   // Paper order (`\\item[16.]`) or subject order (`\\item[Q.] 16 Match…`, 2023 P1 Chem).
   const re = new RegExp(
-    String.raw`\\item\s*\[\s*${n}\s*\.?\s*\]|\\item\s*\[\s*Q\s*\.?\s*\]\s*${n}\b|(?:^|\n)\s*(?:\\item\s*\[\s*\]\s*)?\*?\s*${n}\s*\.`,
+    String.raw`\\item\s*\[\s*${n}\s*\.?\s*\]|\\item\s*\[\s*Q\s*\.?\s*\]\s*${n}\b|(?:^|\n)\s*(?:\\item\s*\[\s*\]\s*)?\*?\s*${n}\s*\.|(?:^|\n)[ \t]*Q\s*\.\s*${n}(?=[ \t]+Match)`,
     'gi',
   )
   const m = re.exec(src)
@@ -153,6 +154,8 @@ function rebuildMatchListStemFromOcr(text, src, printed = 0) {
     }
   }
   if (!window) return ''
+  const main = mainMatchListsText(window.split(/\n\s*(?:\\begin\{itemize\}\s*)?(?:\\item\s*\[\s*\(1\)\s*\]|\(1\)\s*\(?A)/)[0])
+  if (main) return main
   // multirow[t]{(S)![](…)} smash must heal before flatten (2023 P1 Chem Q16).
   const flat = tidyMatchListText(
     rewriteLatexItemLabels(flattenTabularMatchLists(cleanMathpixCardText(window))),
@@ -323,6 +326,9 @@ export function enrichMatchListsFromOcr(q, source) {
   const src = String(source ?? '')
   let text = String(q.text ?? '').trim()
   if (!text) return q
+  // A complete JEE Main table already holds both lists. Every such question opens with the
+  // same words, so searching the scan by them would copy another question's rows.
+  if (readMainMatchLists(text)) return q
   // Even without OCR, persist orphan→row placement so storage matches the preview.
   if (src.length < 40) return finishMatchListCard(q, text)
   if (hasOriginalPageCrop(text) || hasOriginalPageCrop(q.passageText)) return finishMatchListCard(q, text)
@@ -361,6 +367,12 @@ export function enrichMatchListsFromOcr(q, source) {
   )
   const probe = String(rowP?.[0] || distinctive?.[0] || text.replace(/\$+/g, '').replace(/\s+/g, ' ').trim().slice(0, 72))
   const idx = probe.length >= 12 ? src.indexOf(probe) : -1
+  // "Match List I with List II" opens many questions in one paper.
+  const shared = idx >= 0 && /^Match\b/i.test(probe) && src.indexOf(probe.slice(0, 20), idx + 1) >= 0
+  if (shared || (idx < 0 && /^Match\s+(?:the\s+)?List/i.test(text) && (src.match(/Match\s+(?:the\s+)?List/gi) || []).length > 1)) {
+    const rebuilt = rebuildMatchListStemFromOcr(text, src, printed)
+    return rebuilt && readMainMatchLists(rebuilt) ? finishMatchListCard(q, rebuilt) : finishMatchListCard(q, text)
+  }
   // List-II lives after this stem. Do not scan the previous item (that
   // glued a gas List-II onto a light-ray card).
   const from = idx >= 0 ? (needII && !needI ? idx : Math.max(0, idx - 3500)) : 0

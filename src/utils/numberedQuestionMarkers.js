@@ -3,9 +3,12 @@
  * When a paper has no "Q." markers at all, a run of line-start numbers that counts
  * 1, 2, 3 … (restarting at 1 only after a SECTION / PART heading) is the question numbering,
  * and becomes "Q. N" so every reader splits and counts the same questions.
+ * A booklet can mix both styles: Mathematics as "Q. 1" and Physics as "\item[26.]".
+ * Those bracketed numbers are questions only when they continue in a long run.
  */
 
 import { stripEndAnswerSection } from './printedEndSolutions.js'
+import { memoizeText } from './textMemo.js'
 
 /** A bare "\item[Q.]" with no number is row Q of a P/Q/R/S matching list, not a question marker. */
 const Q_MARKER_RE =
@@ -18,8 +21,8 @@ const BOUNDARY_RE =
 /** A real paper has many questions; a short run of "1. 2. 3." is a list inside one question. */
 const MIN_RUN = 8
 
-let lastIn = ''
-let lastOut = ''
+// The raw scan and its labelled copy alternate, so one remembered scan is not enough.
+const rememberedLabels = memoizeText((text) => restorePassageHeadings(labelOnce(stripEndAnswerSection(text))), { max: 8 })
 
 /**
  * Every reader that splits or counts questions goes through here, so an answer / solution part
@@ -27,11 +30,7 @@ let lastOut = ''
  * @param {unknown} raw
  */
 export function labelNumberedQuestions(raw) {
-  const text = String(raw ?? '')
-  if (text === lastIn) return lastOut
-  lastIn = text
-  lastOut = restorePassageHeadings(labelOnce(stripEndAnswerSection(text)))
-  return lastOut
+  return rememberedLabels(String(raw ?? ''))
 }
 
 const PASSAGE_SECTION_RE = /This section contains\s+(?:\w+\s+)?paragraphs?\b|Comprehension\s+Type|Paragraph\s+Type/i
@@ -78,8 +77,55 @@ function restorePassageHeadings(text) {
   })
 }
 
+/** `\item[26.]` — a printed question number, not an option `\item[(1)]`. */
+const ITEM_NUMBER_RE = /(^|\n)([ \t]*)\\item\s*\[\s*(\d{1,3})\s*\.\s*\][ \t]*/g
+
+function rewriteNumbered(text, accepted) {
+  let out = ''
+  let from = 0
+  for (const a of accepted) {
+    out += `${text.slice(from, a.at)}${a.item ? `\\item[Q.] ${a.n} ` : `Q. ${a.n} `}`
+    from = a.end
+  }
+  return out + text.slice(from)
+}
+
+/**
+ * Keep only runs of consecutive `\item[N.]` that are long enough to be questions.
+ * A short list inside one solution (2, 4, 6) is left alone.
+ */
+function labelMixedItemNumbers(text) {
+  const runs = []
+  let run = []
+  let last = 0
+  let lastEnd = 0
+  const close = () => {
+    if (run.length >= MIN_RUN) runs.push(run)
+    run = []
+  }
+  for (const m of text.matchAll(ITEM_NUMBER_RE)) {
+    const n = Number(m[3])
+    const restart = n === 1 && last > 0 && BOUNDARY_RE.test(text.slice(lastEnd, m.index))
+    if (restart || (run.length && n !== last + 1)) close()
+    if (!run.length || n === last + 1) {
+      run.push({
+        at: m.index + m[1].length + m[2].length,
+        end: m.index + m[0].length,
+        n,
+        item: true,
+      })
+      last = n
+      lastEnd = m.index + m[0].length
+    }
+  }
+  close()
+  const accepted = runs.flat()
+  return accepted.length ? rewriteNumbered(text, accepted) : text
+}
+
 function labelOnce(text) {
-  if ((text.match(Q_MARKER_RE) || []).length >= 2) return text
+  // Some "Q." markers already found: still pick up a long "\item[26.]" run the scan left unlabelled.
+  if ((text.match(Q_MARKER_RE) || []).length >= 2) return labelMixedItemNumbers(text)
   const accepted = []
   let last = 0
   let lastEnd = 0
@@ -92,11 +138,5 @@ function labelOnce(text) {
     lastEnd = m.index + m[0].length
   }
   if (accepted.length < MIN_RUN) return text
-  let out = ''
-  let from = 0
-  for (const a of accepted) {
-    out += `${text.slice(from, a.at)}${a.item ? `\\item[Q.] ${a.n} ` : `Q. ${a.n} `}`
-    from = a.end
-  }
-  return out + text.slice(from)
+  return rewriteNumbered(text, accepted)
 }

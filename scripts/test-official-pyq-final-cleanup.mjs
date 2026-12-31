@@ -158,6 +158,51 @@ console.log('ok - crops stop above the footer and include atom labels above chem
   console.log('ok - reaction crops keep the reagents above arrows and leave out the question above')
 }
 
+{
+  const w = 1000
+  const h = 1000
+  const pixels = new Uint8ClampedArray(w * h * 4).fill(255)
+  const fill = (x0, y0, x1, y1) => {
+    for (let y = y0; y < y1; y += 1) for (let x = x0; x < x1; x += 1) {
+      const i = (y * w + x) * 4
+      pixels[i] = pixels[i + 1] = pixels[i + 2] = 0
+    }
+  }
+  // "Input" sits a short gap left of the gate. The crop starts on the gate.
+  fill(576, 340, 584, 368)
+  fill(588, 340, 596, 368)
+  fill(600, 340, 608, 368)
+  fill(616, 348, 760, 352)
+  fill(616, 330, 620, 370)
+  fill(756, 330, 760, 370)
+  const p = { width: w, height: h, data: pixels }
+  const grown = crops.growBoxOnPage(p, { page: 1, x0: 0.614, y0: 0.32, x1: 0.78, y1: 0.39 }, [])
+  assert.ok(grown.box.x0 <= 0.576, JSON.stringify(grown))
+  assert.ok(grown.box.x0 > 0.55, JSON.stringify(grown))
+  assert.equal(grown.cut, false, JSON.stringify(grown))
+  console.log('ok - a circuit label just outside the crop is included')
+}
+
+{
+  const w = 1000
+  const h = 1000
+  const pixels = new Uint8ClampedArray(w * h * 4).fill(255)
+  const fill = (x0, y0, x1, y1) => {
+    for (let y = y0; y < y1; y += 1) for (let x = x0; x < x1; x += 1) {
+      const i = (y * w + x) * 4
+      pixels[i] = pixels[i + 1] = pixels[i + 2] = 0
+    }
+  }
+  fill(220, 300, 520, 420)
+  fill(240, 470, 360, 560) // next question continues below the crop
+  const p = { width: w, height: h, data: pixels }
+  const next = { page: 1, x0: 0.2, y0: 0.5, x1: 0.56, y1: 0.62 }
+  const grown = crops.growBoxOnPage(p, { page: 1, x0: 0.2, y0: 0.28, x1: 0.56, y1: 0.486 }, [next])
+  assert.ok(grown.box.y1 <= 0.43 && grown.box.y1 >= 0.418, JSON.stringify(grown))
+  assert.equal(grown.cut, false, JSON.stringify(grown))
+  console.log('ok - a crop stops above the next question instead of keeping a cut fragment')
+}
+
 const url = '/api/official-pyq/original/crops/opyq-1-p5-abcd.png?page=5&x0=0.0800&y0=0.8776&x1=0.9400&y1=0.9350'
 const card = { text: 'Find the value.', solution: `\\includegraphics{${url}}`, footerCropUrls: [url] }
 assert.equal(quality.originalCropIsPageFooter({ ...card, solution: card.solution.replace('y0=0.8776', 'y0=0.3746'), footerCropUrls: [url.replace('y0=0.8776', 'y0=0.3746')] }), true)
@@ -242,4 +287,42 @@ console.log('ok - a later save cannot restore duplicate options, while Undo can 
   assert.equal(now[0].text, short)
   store.clearOfficialPyqPendingPapers()
   console.log('ok - later saves keep restored words and answer blanks, while Undo and hand edits still work')
+}
+
+{
+  const { combinedPageForPart, officialPyqCardHasWrongPageCrop, officialPyqFieldRepeatsPicture } = await import(
+    '../src/utils/officialPyqCombinedPages.js'
+  )
+  const chem = { file_name: '21-01-2026 S1 Chem.pdf', offset: 20, pages: 10 }
+  assert.equal(combinedPageForPart(chem, 1), 21)
+  assert.equal(combinedPageForPart(chem, 21), 21)
+  const crop = '/api/official-pyq/original/crops/paper-p1-abcd.png?page=1&x0=0.55&y0=0.60&x1=0.70&y1=0.65'
+  const card = {
+    subject: 'chemistry',
+    printedNumber: 53,
+    text: 'Identify A',
+    options: [`\\includegraphics{${crop}}`, 'B', 'C', 'D'],
+    solution: `\\includegraphics{${crop}}\n\\includegraphics{${crop}}`,
+  }
+  const paper = {
+    originalParts: [
+      { file_name: 'Math.pdf', offset: 0, pages: 10 },
+      { file_name: 'Phy.pdf', offset: 10, pages: 10 },
+      chem,
+    ],
+  }
+  assert.equal(officialPyqCardHasWrongPageCrop(card, paper), true)
+  assert.equal(officialPyqFieldRepeatsPicture(card.solution), true)
+  assert.equal(clean(card, '').solution, `\\includegraphics{${crop}}`)
+  console.log('ok - a chemistry crop still numbered from its own PDF is flagged, and a repeated picture is kept once')
+}
+
+{
+  const caption = {
+    text: 'Identify the compound',
+    options: ['A', 'B', 'C', 'D'],
+    solution: `\\includegraphics{/api/official-pyq/original/crops/x.png}\n\nIodoform test +ve Tollen's test`,
+  }
+  assert.equal(clean(caption, '').solution.includes('Iodoform'), false)
+  console.log('ok - a leftover caption under a solution picture is removed')
 }

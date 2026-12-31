@@ -61,6 +61,14 @@ export function stemWithoutPrintedNumber(q, ocr) {
   const lead = text.match(NUMBER_LEAD_RE)
   if (!lead || Number(lead[1]) !== printed) return ''
   const rest = text.slice(lead[0].length)
+  // "\item[10.] 10 mole of oxygen …": the quantity equals the question number.
+  const quantity = text.trim().split(/\s+/).slice(0, 3)
+  if (quantity.length >= 2 && !/^\s*\d{1,3}[.)]/.test(text)) {
+    const printedQuantity = new RegExp(
+      `(?:\\\\item\\s*\\[\\s*(?:Q\\s*\\.?\\s*\\]\\s*)?${printed}\\s*[.)]?\\s*\\]?|Q\\s*\\.?\\s*${printed}\\s*[.)]?|(?:^|\\n)[ \\t]*${printed}\\s*[.)])\\s*${quantity.map(escapeRe).join('\\s+')}`,
+    )
+    if (printedQuantity.test(String(ocr ?? ''))) return ''
+  }
   const opening = openingPattern(rest)
   if (!opening) return ''
   const inScan = new RegExp(

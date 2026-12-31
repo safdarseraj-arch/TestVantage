@@ -6,6 +6,14 @@
 
 import { cropLinesIntoSmilesPlaces, isOriginalCropUrl } from './mathpixMedia.js'
 import { isPrintedSolutionCrop } from './officialPyqCropIdentity.js'
+import { recallCropCheck, rememberCropCheck, saveCropChecks } from './officialPyqCropMemory.js'
+import {
+  applyBookletFit,
+  bookletFitPending,
+  looksLikeBookletPaper,
+  rememberBookletFit,
+  requestBookletFit,
+} from './officialPyqBookletCropFit.js'
 import {
   getOfficialPyqPendingPaper,
   listOfficialPyqPendingSummaries,
@@ -16,8 +24,12 @@ import {
 const FIGURE_URL =
   /\\includegraphics(?:\[[^\]]*\])?\{([^}]+)\}|!\[[^\]]*\]\(([^)\s]+)\)|(\/api\/official-pyq\/original\/crops\/[^\s)}]+)/g
 
-/** @type {Map<string, string>} checked crop url → replacement url (same url when already clean) */
+/** @type {Map<string, { url: string, cut: boolean }>} fitted crop → the crop that replaced it */
 const checked = new Map()
+/** @type {Set<string>} pictures the background loop already looked at in this session */
+const backgroundSeen = new Set()
+/** Failures in a row before one pass stops waiting on a helper that is not answering. */
+const MAX_FAILURES = 3
 
 /**
  * @param {unknown} url
@@ -90,19 +102,6 @@ function replaceUrl(text, from, to) {
   return String(text ?? '').split(from).join(to)
 }
 
-function cropUrlWithBox(url, box) {
-  const raw = String(url ?? '')
-  const qAt = raw.indexOf('?')
-  const base = qAt >= 0 ? raw.slice(0, qAt) : raw
-  const q = new URLSearchParams(qAt >= 0 ? raw.slice(qAt + 1) : '')
-  q.set('page', String(box.page))
-  q.set('x0', box.x0.toFixed(4))
-  q.set('y0', box.y0.toFixed(4))
-  q.set('x1', box.x1.toFixed(4))
-  q.set('y1', box.y1.toFixed(4))
-  return `${base}?${q.toString()}`
-}
-
 function overlapsX(a, b) {
   return a.x0 < b.x1 - 0.01 && b.x0 < a.x1 - 0.01
 }
@@ -158,16 +157,23 @@ async function cropPixels(url) {
   const canvas = document.createElement('canvas')
   canvas.width = img.naturalWidth || img.width
   canvas.height = img.naturalHeight || img.height
-  const ctx = canvas.getContext('2d')
-  if (!ctx) return null
-  ctx.drawImage(img, 0, 0)
-  return ctx.getImageData(0, 0, canvas.width, canvas.height)
+  try {
+    const ctx = canvas.getContext('2d', { willReadFrequently: true })
+    if (!ctx) return null
+    ctx.drawImage(img, 0, 0)
+    return ctx.getImageData(0, 0, canvas.width, canvas.height)
+  } finally {
+    canvas.width = 0
+    canvas.height = 0
+  }
 }
 
-async function edgeCut(url, edge) {
+async function anyEdgeCut(url) {
   const pixels = await cropPixels(url)
   if (!pixels) return false
-  return cropEdgeLooksCut(pixels.data, pixels.width, pixels.height, edge)
+  return /** @type {const} */ (['bottom', 'top', 'left', 'right']).some((edge) =>
+    cropEdgeLooksCut(pixels.data, pixels.width, pixels.height, edge),
+  )
 }
 
 /** @type {Map<string, ImageData>} */
@@ -177,8 +183,8 @@ const loadingPages = new Map()
 /** Footer positions stay available after the much larger page pixels leave memory. */
 /** @type {Map<string, number | null>} */
 const pageFooters = new Map()
-const MAX_CACHED_PAGE_BYTES = 128 * 1024 * 1024
-const MAX_CACHED_PAGES = 4
+const MAX_CACHED_PAGE_BYTES = 64 * 1024 * 1024
+const MAX_CACHED_PAGES = 8
 
 async function pagePixels(paperId, page) {
   const key = `${paperId}:${page}`
@@ -196,7 +202,7 @@ async function pagePixels(paperId, page) {
     canvas.width = img.naturalWidth || img.width
     canvas.height = img.naturalHeight || img.height
     try {
-      const ctx = canvas.getContext('2d')
+      const ctx = canvas.getContext('2d', { willReadFrequently: true })
       if (!ctx) return null
       ctx.drawImage(img, 0, 0)
       const pixels = ctx.getImageData(0, 0, canvas.width, canvas.height)
@@ -275,7 +281,17 @@ function sentenceRow(page, y, x0, x1) {
 }
 
 /** Ink runs across the whole printed column; a sentence or option line (with arrows) is far denser than structure labels. */
+/** @type {WeakMap<object, Int16Array>} */
+const rowRunsCache = new WeakMap()
+
 function fullWidthRuns(page, y) {
+  if (y < 0 || y >= page.height) return 0
+  let cache = rowRunsCache.get(page)
+  if (!cache) {
+    cache = new Int16Array(page.height).fill(-1)
+    rowRunsCache.set(page, cache)
+  }
+  if (cache[y] >= 0) return cache[y]
   let runs = 0
   let prev = false
   for (let x = Math.round(page.width * 0.1); x < Math.round(page.width * 0.95); x += 1) {
@@ -283,6 +299,7 @@ function fullWidthRuns(page, y) {
     if (d && !prev) runs += 1
     prev = d
   }
+  cache[y] = runs
   return runs
 }
 
@@ -578,6 +595,15 @@ export function pageFooterLimit(page) {
 }
 
 async function recrop(paperId, box) {
+  const first = await recropOnce(paperId, box)
+  if (first !== undefined) return first
+  // The helper was busy or restarting. One more try saves a false "cut picture" warning.
+  await new Promise((resolve) => setTimeout(resolve, 1500))
+  return (await recropOnce(paperId, box)) ?? null
+}
+
+/** @returns {Promise<string | null | undefined>} undefined when another try may work */
+async function recropOnce(paperId, box) {
   try {
     const res = await fetch(`/api/official-pyq/original/${encodeURIComponent(paperId)}/crop`, {
       method: 'POST',
@@ -588,25 +614,41 @@ async function recrop(paperId, box) {
         ? { signal: AbortSignal.timeout(45000) }
         : {}),
     })
+    if (res.status >= 500) return undefined
     if (!res.ok) return null
     const data = await res.json()
     const url = String(data?.url ?? '').trim()
     return url && isOriginalCropUrl(url) ? url : null
   } catch {
     // Keep the original picture and the other repairs already made on this paper.
-    return null
+    return undefined
   }
+}
+
+function cropKey(scope, url, mode) {
+  return `${scope}|${mode}|${url}`
+}
+
+function knownCrop(scope, url, mode) {
+  const key = cropKey(scope, url, mode)
+  const hit = checked.get(key)
+  if (hit) return hit
+  const saved = recallCropCheck(key) || recallCropCheck(cropKey(scope, url, 'locked'))
+  return saved ? { url, cut: saved.cut } : null
 }
 
 /**
  * Grow one original-page crop while the edge is still cut.
  * @returns {Promise<{ url: string, cut: boolean }>}
  */
-async function growCrop(paperId, url, neighbors, { option = false, printedSolution = false } = {}) {
-  const cached = checked.get(url)
-  if (cached && !option && !printedSolution) return { url: cached, cut: false }
+async function growCrop(paperId, url, neighbors, { option = false, printedSolution = false, seed = null, run = {} } = {}) {
+  const scope = run.scope || paperId
+  const mode = printedSolution ? 'printed' : option ? 'option' : 'figure'
+  const cached = knownCrop(scope, url, mode)
+  if (cached) return cached
   let box = parseOriginalCropBox(url)
   if (!box) return { url, cut: false }
+  if ((run.failures || 0) >= MAX_FAILURES) return { url, cut: false, unknown: true }
   let page = null
   try {
     page = await pagePixels(paperId, box.page)
@@ -614,20 +656,15 @@ async function growCrop(paperId, url, neighbors, { option = false, printedSoluti
     page = null
   }
   if (!page) {
-    let cut = false
+    run.failures = (run.failures || 0) + 1
     try {
-      cut =
-        (await edgeCut(url, 'bottom')) ||
-        (await edgeCut(url, 'top')) ||
-        (await edgeCut(url, 'left')) ||
-        (await edgeCut(url, 'right'))
+      return { url, cut: await anyEdgeCut(url), unknown: true }
     } catch {
-      cut = false
+      return { url, cut: false, unknown: true }
     }
-    if (!cut) checked.set(url, url)
-    return { url, cut }
   }
   const start = { ...box }
+  if (seed) box = { ...seed }
   const footer = pageFooterLimit(page)
   let grown
   if (printedSolution) {
@@ -644,23 +681,142 @@ async function growCrop(paperId, url, neighbors, { option = false, printedSoluti
   const same = ['x0', 'y0', 'x1', 'y1'].every((k) => Math.abs(box[k] - start[k]) < 0.0005)
   if (!same) {
     const next = await recrop(paperId, box)
-    if (next) {
-      current = next
-      if (printedSolution && current.includes('?') && !current.includes('printed_solution=')) {
-        current += '&printed_solution=1'
-      }
-    } else {
+    if (!next) {
       // The unchanged picture still needs repair; do not remember it as clean.
-      checked.delete(url)
-      return { url, cut: true }
+      run.failures = (run.failures || 0) + 1
+      return { url, cut: true, unknown: true }
+    }
+    current = next
+  }
+  run.failures = 0
+  if (printedSolution && current.includes('?') && !current.includes('printed_solution=')) {
+    current += '&printed_solution=1'
+  }
+  const result = { url: current, cut }
+  checked.set(cropKey(scope, url, mode), result)
+  checked.set(cropKey(scope, current, mode), result)
+  // The fitted picture is final. Fitting it again would creep a little further on every pass.
+  rememberCropCheck(cropKey(scope, current, mode), { cut })
+  return result
+}
+
+/**
+ * A circuit label such as "Input" can sit a short white gap outside the crop.
+ * Include that short label, and stop before the next column.
+ */
+function includeDetachedSideLabels(page, box, neighbors) {
+  let next = { ...box }
+  for (const edge of /** @type {const} */ (['left', 'right'])) {
+    const px = boxPx(page, next)
+    const dir = edge
+    const limit = cropGrowLimit(next, neighbors || [], dir)
+    const searchDist = Math.max(8, Math.round(page.width * 0.03))
+    const hardDist = Math.max(searchDist, Math.round(page.width * 0.04))
+    const maxGap = Math.max(4, Math.round(page.width * 0.012))
+    const y0 = Math.max(0, px.y0 - 2)
+    const y1 = Math.min(page.height, px.y1 + 2)
+    let farthest = edge === 'left' ? px.x0 : px.x1 - 1
+    let seenInk = false
+    let ended = false
+    let gap = 0
+    for (let d = 1; d <= hardDist + maxGap + 1; d += 1) {
+      if (d > hardDist && (!seenInk || gap === 0)) break
+      const x = edge === 'left' ? px.x0 - d : px.x1 - 1 + d
+      if (x < 1 || x >= page.width - 1) break
+      const frac = x / page.width
+      if (edge === 'left' && frac < limit) break
+      if (edge === 'right' && frac > limit) break
+      let ink = 0
+      for (let y = y0; y < y1; y += 1) {
+        if (darkAt(page, x, y)) ink += 1
+      }
+      // A column rule is a tall line. Do not walk through it into the other column.
+      if (ink > (y1 - y0) * 0.45) {
+        ended = gap > 0
+        break
+      }
+      if (ink > 0) {
+        farthest = x
+        seenInk = true
+        gap = 0
+      } else {
+        gap += 1
+        if (gap > maxGap) {
+          ended = true
+          break
+        }
+        if (!seenInk && d >= searchDist) break
+      }
+    }
+    // Ink that keeps going is the next sentence or drawing, so leave it out.
+    if (!seenInk || !ended) continue
+    const from = edge === 'left' ? farthest : px.x1
+    const to = edge === 'left' ? px.x0 : farthest + 1
+    let tallest = 0
+    let band = 0
+    for (let y = y0; y < y1; y += 1) {
+      band = rowDark(page, y, from, to) > 0 ? band + 1 : 0
+      tallest = Math.max(tallest, band)
+    }
+    if (tallest > Math.max(30, page.height * 0.03)) continue
+    if (edge === 'left') next = { ...next, x0: Math.max(limit, (farthest - 2) / page.width) }
+    else next = { ...next, x1: Math.min(limit, (farthest + 3) / page.width) }
+  }
+  return next
+}
+
+/**
+ * A solution crop that runs into the next question leaves a blank gap and then a
+ * small fragment. Pull the bottom edge back above that fragment.
+ */
+function trimTrailingSeparateBlock(page, box, neighbors) {
+  const px = boxPx(page, box)
+  let continuesBelow = boxEdgeCut(page, box, 'bottom')
+  // A clean edge is trimmed only when another picture starts right below it.
+  if (!continuesBelow && cropGrowLimit(box, neighbors || [], 'down') - box.y1 < 0.02) {
+    const look = Math.min(page.height - 1, px.y1 + Math.max(2, Math.round(page.height * 0.004)))
+    for (let y = px.y1; y <= look; y += 1) {
+      if (rowDark(page, y, px.x0, px.x1) > 0) {
+        continuesBelow = true
+        break
+      }
     }
   }
-  if (printedSolution) {
-    if (current.includes('?') && !current.includes('printed_solution=')) current += '&printed_solution=1'
-    return { url: current, cut }
+  if (!continuesBelow) return box
+  const floor = px.y0 + Math.round((px.y1 - px.y0) * 0.45)
+  const blank = Math.max(2, Math.round((px.x1 - px.x0) * 0.006))
+  const emptyRow = (row) => rowDark(page, row, px.x0, px.x1) <= blank
+  let y = Math.min(page.height - 1, px.y1 - 1)
+  const maxSkip = Math.max(3, Math.round(page.height * 0.008))
+  let skipped = 0
+  while (y > floor && emptyRow(y) && skipped < maxSkip) {
+    y -= 1
+    skipped += 1
   }
-  if (!cut) checked.set(url, current)
-  return { url: current, cut }
+  const minGap = Math.max(8, Math.round(page.height * 0.012))
+  let trail = 0
+  let smallGap = 0
+  while (y > floor) {
+    if (!emptyRow(y)) {
+      trail += 1
+      smallGap = 0
+      y -= 1
+      continue
+    }
+    smallGap += 1
+    if (smallGap >= minGap) break
+    y -= 1
+  }
+  if (trail < 2 || trail > page.height * 0.06 || smallGap < minGap) return box
+  let gap = smallGap
+  while (y > floor && emptyRow(y)) {
+    y -= 1
+    gap += 1
+  }
+  if (gap < minGap || y <= floor) return box
+  const y1 = Math.min(box.y1, (y + 3) / page.height)
+  if (y1 - box.y0 < 0.04) return box
+  return { ...box, y1 }
 }
 
 /**
@@ -768,6 +924,10 @@ export function growBoxOnPage(page, startBox, neighbors, { option = false } = {}
   if (!option) box = trimBelowSharedFigureRow(page, box, neighbors)
   box = finishClippedLabels(page, box, neighbors, footer)
   if (!option) box = includeReactionArrowLabels(page, box, neighbors, start)
+  if (!option) {
+    box = includeDetachedSideLabels(page, box, neighbors)
+    box = trimTrailingSeparateBlock(page, box, neighbors)
+  }
   const cutEdges = ['bottom', 'top', 'left', 'right'].filter((edge) => boxEdgeCut(page, box, edge))
   return { box, cut: cutEdges.length > 0, cutEdges }
 }
@@ -1314,7 +1474,7 @@ const rowSplitTried = new Set()
  * Cut a flagged card's single Column-I picture into labelled P, Q, R, S row crops.
  * @returns {Promise<string>} new text, or the same text when it cannot split cleanly
  */
-async function splitUnlabelledMatchColumn(paperId, text) {
+async function splitUnlabelledMatchColumn(paperId, text, scope = paperId) {
   const urls = matchColumnCropUrls(text)
   if (urls.length !== 1) return text
   const key = `${paperId}:${urls[0]}`
@@ -1328,6 +1488,7 @@ async function splitUnlabelledMatchColumn(paperId, text) {
   } catch {
     page = null
   }
+  if (!page) rowSplitTried.delete(key)
   const rows = page ? splitMatchListColumnBox(page, box, 4) : null
   if (!rows) return text
   const rowUrls = []
@@ -1338,9 +1499,12 @@ async function splitUnlabelledMatchColumn(paperId, text) {
     } catch {
       url = null
     }
-    if (!url) return text
+    if (!url) {
+      rowSplitTried.delete(key)
+      return text
+    }
     // Row crops are already tight; growing them would reach into the next row.
-    checked.set(url, url)
+    rememberCropCheck(cropKey(scope, url, 'locked'), { locked: true })
     rowUrls.push(url)
   }
   return replaceUnlabelledMatchColumnCrop(text, rowUrls)
@@ -1378,7 +1542,7 @@ const cutSolutionTried = new Map()
  * A solution made of one picture can lose its last lines if picture fitting trims
  * the cut text away. Locate the whole printed Sol. block instead (2019 P2 Q7).
  */
-async function restoreCutPrintedSolution(paperId, index, card) {
+async function restoreCutPrintedSolution(paperId, index, card, run = {}) {
   const solution = String(card?.solution ?? '').trim()
   const urls = figureUrls(solution)
   if (urls.length !== 1) return ''
@@ -1394,6 +1558,8 @@ async function restoreCutPrintedSolution(paperId, index, card) {
   const key = `${paperId}:${index}:${url}`
   const tried = cutSolutionTried.get(key)
   if (tried && Date.now() - tried < 5 * 60 * 1000) return ''
+  const memoryKey = cropKey(run.scope || paperId, url, 'solution')
+  if (recallCropCheck(memoryKey) || (run.failures || 0) >= MAX_FAILURES) return ''
   try {
     const page = await pagePixels(paperId, box.page)
     if (!page) return ''
@@ -1405,7 +1571,10 @@ async function restoreCutPrintedSolution(paperId, index, card) {
     if (!cutEdges.length && card.figureCropCut === true && !isPrintedSolutionCrop(card, url)) {
       cutEdges = ['bottom', 'top']
     }
-    if (!cutEdges.length) return ''
+    if (!cutEdges.length) {
+      rememberCropCheck(memoryKey)
+      return ''
+    }
     cutSolutionTried.set(key, Date.now())
     const { officialPyqPrintedNumberPlace } = await import('./officialPyqOriginalCompare.js')
     const place = officialPyqPrintedNumberPlace(paperId, index, card)
@@ -1422,6 +1591,8 @@ async function restoreCutPrintedSolution(paperId, index, card) {
         ? { signal: AbortSignal.timeout(120000) }
         : {}),
     })
+    if (res.status >= 500) return ''
+    rememberCropCheck(memoryKey)
     if (!res.ok) return ''
     const got = await res.json()
     const found = Array.isArray(got?.urls) ? got.urls.map((u) => String(u || '').trim()).filter(Boolean) : []
@@ -1473,10 +1644,37 @@ function cardHumanLocked(q) {
  * Expand cut option crops on one pending paper. Returns true when a card changed.
  * @param {string} paperId
  */
-export async function expandCutOriginalOptionCrops(paperId) {
-  if (typeof document === 'undefined' || typeof Image === 'undefined') return false
+export function expandCutOriginalOptionCrops(paperId, { headless = false } = {}) {
+  if (!headless && (typeof document === 'undefined' || typeof Image === 'undefined')) {
+    return Promise.resolve(false)
+  }
+  // The upload repair, Auto-fix and the background loop share one pass per paper.
+  const running = runningPasses.get(paperId)
+  if (running) return running
+  const pass = passQueue
+    .catch(() => false)
+    .then(() => expandCropsOnce(paperId))
+    .finally(() => {
+      runningPasses.delete(paperId)
+      saveCropChecks()
+      if (!runningPasses.size) pages.clear()
+    })
+  runningPasses.set(paperId, pass)
+  passQueue = pass
+  return pass
+}
+
+/** @type {Map<string, Promise<boolean>>} */
+const runningPasses = new Map()
+/** @type {Promise<boolean>} */
+let passQueue = Promise.resolve(false)
+
+const cropScope = (paperId, paper) => `${paperId}@${Number(paper?.originalAttachedAt) || 0}`
+
+async function expandCropsOnce(paperId) {
   const paper = getOfficialPyqPendingPaper(paperId)
   if (!paper || String(paper.status) !== 'pending_review') return false
+  const run = { scope: cropScope(paperId, paper), failures: 0 }
   const questions = Array.isArray(paper.questions) ? paper.questions : []
   const { unlabelledMatchRowsReason } = await import('./officialPyqLocalQuality.js')
   const boxes = []
@@ -1490,6 +1688,11 @@ export async function expandCutOriginalOptionCrops(paperId) {
     }
   })
   const neighbors = boxes.map((b) => b.box)
+  const booklet = await requestBookletFit(paperId, run.scope, paper, questions, cardHumanLocked)
+  // Ordinary fitting would pull booklet pictures into the next column; wait for the helper.
+  if (booklet.state === 'down') return false
+  const inBooklet = booklet.state === 'done'
+  const settled = (url) => inBooklet && !url.includes('-institute-')
   let changed = false
   const nextQuestions = questions.slice()
   for (let i = 0; i < questions.length; i += 1) {
@@ -1497,22 +1700,37 @@ export async function expandCutOriginalOptionCrops(paperId) {
     if (!q || cardHumanLocked(q)) continue
     let cut = false
     let figureCut = false
+    let optionUnknown = false
+    let figureUnknown = false
     let options = Array.isArray(q.options) ? q.options.map((o) => String(o ?? '')) : []
     let text = String(q.text ?? '')
     let passage = String(q.passageText ?? '')
     let solution = String(q.solution ?? '')
     let moved = false
+    let fitted = null
+    if (inBooklet) {
+      fitted = applyBookletFit(q, booklet.results.get(i))
+      moved = fitted.text !== text || fitted.solution !== solution || fitted.options.some((o, k) => o !== options[k])
+      ;({ text, solution, options } = fitted)
+    }
     const cardBoxes = []
+    const seedOf = new Map()
+    let freshOption = false
     for (const opt of options) {
       for (const url of figureUrls(opt)) {
         const box = parseOriginalCropBox(url)
-        if (box) cardBoxes.push(box)
+        if (!box) continue
+        cardBoxes.push(box)
+        seedOf.set(url, box)
+        if (!settled(url) && !knownCrop(run.scope, url, 'option')) freshOption = true
       }
     }
-    for (let a = 0; a < cardBoxes.length; a += 1) {
+    for (let a = 0; freshOption && a < cardBoxes.length; a += 1) {
       for (let b = a + 1; b < cardBoxes.length; b += 1) {
         const upper = cardBoxes[a].y0 <= cardBoxes[b].y0 ? cardBoxes[a] : cardBoxes[b]
         const lower = upper === cardBoxes[a] ? cardBoxes[b] : cardBoxes[a]
+        if (upper.page !== lower.page || !overlapsX(upper, lower) || lower.y0 - upper.y1 > 0.03) continue
+        if (run.failures >= MAX_FAILURES) continue
         let page = null
         try {
           page = await pagePixels(paperId, upper.page)
@@ -1529,19 +1747,20 @@ export async function expandCutOriginalOptionCrops(paperId) {
       for (const url of figureUrls(options[oi])) {
         const box = parseOriginalCropBox(url)
         if (!box) continue
-        const stacked = cardBoxes.find((item) => item.page === box.page && Math.abs(item.x0 - box.x0) < 0.02 && Math.abs(item.y0 - box.y0) < 0.03)
-        const seed = stacked ? cropUrlWithBox(url, stacked) : url
         const growNeighbors = [
-          ...boxes.filter((item) => item.index !== i).map((item) => item.box),
+          ...boxes.filter((item) => item.index !== i && item.box.page === box.page).map((item) => item.box),
           ...cardBoxes,
         ]
-        const grown = await growCrop(paperId, seed, growNeighbors, { option: true })
+        const grown = settled(url)
+          ? { url, cut: false }
+          : await growCrop(paperId, url, growNeighbors, { option: true, seed: seedOf.get(url), run })
         if (grown.cut) cut = true
+        if (grown.unknown) optionUnknown = true
         if (grown.url !== url) {
           options[oi] = replaceUrl(options[oi], url, grown.url)
           moved = true
         }
-        if (!grown.cut && /<smiles\b/i.test(options[oi]) && cropCount(options[oi])) {
+        if (!grown.cut && !grown.unknown && /<smiles\b/i.test(options[oi]) && cropCount(options[oi])) {
           options[oi] = stripSmiles(options[oi]) || options[oi]
           moved = true
         }
@@ -1556,7 +1775,13 @@ export async function expandCutOriginalOptionCrops(paperId) {
         const box = parseOriginalCropBox(url)
         if (!box) continue
         const printedSolution = solutionPart && isPrintedSolutionCrop(q, url)
-        const grown = await growCrop(paperId, url, partNeighbors.filter((b) => b !== box), { printedSolution })
+        const grown = settled(url) && part !== passage
+          ? { url, cut: false }
+          : await growCrop(paperId, url, partNeighbors.filter((b) => b !== box && b.page === box.page), { printedSolution, run })
+        if (grown.unknown) {
+          figureUnknown = true
+          partCut = true
+        }
         if (grown.cut) {
           figureCut = true
           partCut = true
@@ -1579,25 +1804,39 @@ export async function expandCutOriginalOptionCrops(paperId) {
       return next
     }
     text = await growPart(text)
-    if (unlabelledMatchRowsReason(text)) {
-      const labelled = await splitUnlabelledMatchColumn(paperId, text)
+    if (!inBooklet && unlabelledMatchRowsReason(text)) {
+      const labelled = await splitUnlabelledMatchColumn(paperId, text, run.scope)
       if (labelled !== text) {
         text = labelled
         moved = true
       }
     }
     if (passage) passage = await growPart(passage)
-    const restoredSolution = solution ? await restoreCutPrintedSolution(paperId, i, q) : ''
+    const restoredSolution = solution && !inBooklet ? await restoreCutPrintedSolution(paperId, i, q, run) : ''
     if (restoredSolution) {
       solution = restoredSolution
       moved = true
     }
+    const solutionBefore = solution
     if (solution) solution = await growPart(solution, true)
+    // The saved booklet copy follows the fitted pictures, so a later restore keeps them.
+    let institute = fitted ? fitted.institute : typeof q.solutionInstitute === 'string' ? q.solutionInstitute : ''
+    if (institute && solution !== solutionBefore) {
+      const was = figureUrls(solutionBefore)
+      const now = figureUrls(solution)
+      if (was.length === now.length) was.forEach((url, k) => {
+        if (url !== now[k] && institute.includes(url)) institute = replaceUrl(institute, url, now[k])
+      })
+    }
     const footerCrops = []
     const footerSafe = []
     for (const url of figureUrls(solution)) {
       const box = parseOriginalCropBox(url)
       if (!box || box.y0 < 0.85 || !isPrintedSolutionCrop(q, url)) continue
+      if (settled(url)) {
+        footerSafe.push(url)
+        continue
+      }
       const key = `${paperId}:${box.page}`
       const page = pageFooters.has(key)
       const footer = pageFooters.get(key) ?? null
@@ -1607,7 +1846,7 @@ export async function expandCutOriginalOptionCrops(paperId) {
     for (const part of [text, passage, solution, ...options]) {
       for (const url of figureUrls(part)) {
         const box = parseOriginalCropBox(url)
-        if (!box || box.y1 < 0.84) continue
+        if (!box || box.y1 < 0.84 || settled(url)) continue
         const key = `${paperId}:${box.page}`
         const page = pageFooters.has(key)
         const footer = pageFooters.get(key) ?? null
@@ -1624,8 +1863,16 @@ export async function expandCutOriginalOptionCrops(paperId) {
       JSON.stringify(footerSafe) !== JSON.stringify(q.footerSafeCropUrls || [])
     const hadCut = q.optionCropCut === true
     const hadFigureCut = q.figureCropCut === true
-    if (!moved && !footerChanged && hadCut === cut && hadFigureCut === figureCut) continue
+    // A picture that could not be loaded keeps its earlier warning.
+    if (optionUnknown && hadCut) cut = true
+    if (figureUnknown && hadFigureCut) figureCut = true
+    if (!moved && !footerChanged && hadCut === cut && hadFigureCut === figureCut) {
+      if (inBooklet) rememberBookletFit(run.scope, paper, q, i)
+      continue
+    }
     const next = { ...q, options, text, solution }
+    if (inBooklet) rememberBookletFit(run.scope, paper, next, i)
+    if (institute && institute !== q.solutionInstitute) next.solutionInstitute = institute
     if (!Array.isArray(q.options) && !options.length) {
       if (q.options === undefined) delete next.options
       else next.options = q.options
@@ -1669,6 +1916,9 @@ export async function expandCutOriginalOptionCrops(paperId) {
         next[key] = now[key]
       }
     }
+    if (nextQuestions[i].solutionInstitute !== before.solutionInstitute && now.solutionInstitute === before.solutionInstitute) {
+      next.solutionInstitute = nextQuestions[i].solutionInstitute
+    }
     for (const key of ['optionCropCut', 'figureCropCut']) {
       if (nextQuestions[i][key]) next[key] = true
       else delete next[key]
@@ -1688,32 +1938,43 @@ export async function expandCutOriginalOptionCrops(paperId) {
  * One pending paper that still has unchecked original option crops.
  * @returns {Promise<string>} paper id, or '' when none changed
  */
-export async function expandPendingOriginalOptionCrops() {
+export async function expandPendingOriginalOptionCrops({ skip } = {}) {
   const papers = listOfficialPyqPendingSummaries('pending_review')
   const { unlabelledMatchRowsReason } = await import('./officialPyqLocalQuality.js')
+  const cardUrls = (q) =>
+    [q?.text, q?.passageText, q?.solution, ...(Array.isArray(q?.options) ? q.options : [])]
+      .flatMap((part) => figureUrls(part))
+      .filter((url) => parseOriginalCropBox(url))
   for (const row of papers) {
     const id = String(row?.id ?? '')
-    if (!id) continue
+    if (!id || runningPasses.has(id) || skip?.(id)) continue
     const paper = getOfficialPyqPendingPaper(id)
-    const needs = (paper?.questions || []).some((q) => {
-      const parts = [q?.text, q?.passageText, q?.solution, ...(Array.isArray(q?.options) ? q.options : [])]
-      if (parts.some((part) => figureUrls(part).some((url) => parseOriginalCropBox(url) && !checked.has(url)))) return true
-      if (!q || cardHumanLocked(q) || !unlabelledMatchRowsReason(q.text)) return false
+    const scope = cropScope(id, paper)
+    const known = (url) =>
+      backgroundSeen.has(url) || ['figure', 'option', 'printed'].some((mode) => knownCrop(scope, url, mode))
+    const inBooklet = Boolean(paper) && looksLikeBookletPaper(id, paper)
+    const needs = (paper?.questions || []).some((q, index) => {
+      if (!q || cardHumanLocked(q)) return false
+      if (inBooklet) {
+        const mark = `${scope}#${index}#${String(q.text ?? '').length}#${String(q.solution ?? '').length}`
+        if (backgroundSeen.has(mark) || !bookletFitPending(scope, paper, q, index)) return false
+        backgroundSeen.add(mark)
+        return true
+      }
+      if (cardUrls(q).some((url) => !known(url))) return true
+      if (!unlabelledMatchRowsReason(q.text)) return false
       const column = matchColumnCropUrls(q.text)
       return column.length === 1 && !rowSplitTried.has(`${id}:${column[0]}`)
     })
     if (!needs) continue
     const changed = await expandCutOriginalOptionCrops(id)
-    if (changed) return id
-    // Mark remaining urls checked so the quality loop does not refetch every tick.
-    for (const q of paper?.questions || []) {
-      const parts = [q?.text, q?.passageText, q?.solution, ...(Array.isArray(q?.options) ? q.options : [])]
-      for (const part of parts) {
-        for (const url of figureUrls(part)) {
-          if (parseOriginalCropBox(url) && !checked.has(url)) checked.set(url, url)
-        }
-      }
+    // Look at each picture once per session, even when the helper was down.
+    const after = changed ? getOfficialPyqPendingPaper(id) : paper
+    for (const q of after?.questions || []) {
+      for (const url of cardUrls(q)) backgroundSeen.add(url)
+      for (const url of matchColumnCropUrls(q?.text)) rowSplitTried.add(`${id}:${url}`)
     }
+    if (changed) return id
   }
   return ''
 }

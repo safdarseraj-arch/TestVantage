@@ -6,7 +6,7 @@ import http from 'http'
 import { existsSync, openSync, readdirSync, statSync } from 'fs'
 import { dirname, join } from 'path'
 import { fileURLToPath } from 'url'
-import { freePort } from './dev-server-utils.mjs'
+import { freePort, isPortTaken, rotateLog } from './dev-server-utils.mjs'
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..')
 const HYBRID_HOST = '127.0.0.1'
@@ -75,7 +75,13 @@ async function helperStartedAt() {
 }
 
 async function main() {
-  if (await isHybridApiHealthy()) {
+  let healthy = await isHybridApiHealthy()
+  // A helper busy cutting pictures can miss one check. Restarting it would lose that work.
+  for (let i = 0; !healthy && i < 4 && (await isPortTaken(HYBRID_PORT)); i += 1) {
+    await new Promise((r) => setTimeout(r, 3000))
+    healthy = await isHybridApiHealthy()
+  }
+  if (healthy) {
     const startedAt = await helperStartedAt()
     if (startedAt && newestBackendCodeTime() <= startedAt) {
       console.log(`TestVantages Hybrid AI already running at http://${HYBRID_HOST}:${HYBRID_PORT}`)
@@ -94,6 +100,7 @@ async function main() {
 
   const logPath = join(ROOT, '.hybrid-api.log')
   let logFd = 'ignore'
+  rotateLog(logPath)
   try {
     logFd = openSync(logPath, 'a')
   } catch {
@@ -112,9 +119,16 @@ async function main() {
       env: { ...process.env },
     },
   )
+  let exited = false
+  child.once('exit', () => {
+    exited = true
+  })
+  child.once('error', () => {
+    exited = true
+  })
   child.unref()
 
-  for (let i = 0; i < 60; i++) {
+  for (let i = 0; i < 180 && !exited; i++) {
     await new Promise((r) => setTimeout(r, 500))
     if (await isHybridApiHealthy()) {
       console.log(`TestVantages Hybrid AI ready at http://${HYBRID_HOST}:${HYBRID_PORT}`)

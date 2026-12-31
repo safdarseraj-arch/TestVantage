@@ -229,9 +229,31 @@ def _read_meta(paper_id: str) -> dict[str, Any]:
         return {}
 
 
+def _write_atomic(path: Path, data: bytes) -> None:
+    """Swap in a whole file, so a reader never opens a half-written PDF or picture."""
+    tmp = path.with_name(f"{path.name}.{os.getpid()}-{threading.get_ident()}.tmp")
+    try:
+        tmp.write_bytes(data)
+        for attempt in range(6):
+            try:
+                os.replace(tmp, path)
+                return
+            except PermissionError:
+                # Windows refuses the swap while another request has the file open.
+                time.sleep(0.1 * (attempt + 1))
+    except OSError:
+        logger.debug("Atomic write failed for %s", path.name, exc_info=True)
+    finally:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+    path.write_bytes(data)
+
+
 def _write_meta(paper_id: str, meta: dict[str, Any]) -> None:
     ORIGINALS_DIR.mkdir(parents=True, exist_ok=True)
-    _meta_path(paper_id).write_text(json.dumps(meta), encoding="utf-8")
+    _write_atomic(_meta_path(paper_id), json.dumps(meta).encode("utf-8"))
 
 
 def _ensure_washed_original_from_raw(paper_id: str) -> Path | None:
@@ -251,7 +273,7 @@ def _ensure_washed_original_from_raw(paper_id: str) -> Path | None:
         washed_bytes, pages, kind = _washed_document_bytes(data, is_pdf=is_pdf)
         dest_suffix = ".pdf" if kind == "pdf" else ".png"
         dest = ORIGINALS_DIR / f"{safe}{dest_suffix}"
-        dest.write_bytes(washed_bytes)
+        _write_atomic(dest, washed_bytes)
         meta = _read_meta(paper_id)
         meta.update(
             {
@@ -308,6 +330,10 @@ def _washed_document_bytes(data: bytes, *, is_pdf: bool) -> tuple[bytes, int, st
         pages = int(src.page_count or 0)
         if pages < 1:
             raise ValueError("That file has no pages.")
+        if is_pdf:
+            from official_pyq_pdf_watermark import remove_tagged_watermarks
+
+            remove_tagged_watermarks(src)
         if not is_pdf and pages == 1:
             pix = src[0].get_pixmap(alpha=False)
             if pix.n > 3:
@@ -326,6 +352,8 @@ def _washed_document_bytes(data: bytes, *, is_pdf: bool) -> tuple[bytes, int, st
                     _lighten_crop_watermark(pix)
                 except Exception:
                     logger.debug("Page watermark wash skipped", exc_info=True)
+                # Leave room for the pictures the upload is cutting right now.
+                time.sleep(0.02)
                 new_page = out.new_page(width=rect.width, height=rect.height)
                 new_page.insert_image(new_page.rect, stream=pix.tobytes("png"))
             return out.tobytes(deflate=True, garbage=3), pages, "pdf"
@@ -333,7 +361,14 @@ def _washed_document_bytes(data: bytes, *, is_pdf: bool) -> tuple[bytes, int, st
             out.close()
 
 
-def save_original(paper_id: str, filename: str, data: bytes, *, wash: bool = True) -> dict[str, Any]:
+def save_original(
+    paper_id: str,
+    filename: str,
+    data: bytes,
+    *,
+    wash: bool = True,
+    parts: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
     """Store the original paper for See original / crops.
 
     Writes the upload immediately so Attach does not hang on watermark wash.
@@ -362,9 +397,9 @@ def save_original(paper_id: str, filename: str, data: bytes, *, wash: bool = Tru
     safe = _safe_id(paper_id)
     _clear_paper_files(paper_id)
     raw_dest = ORIGINALS_DIR / f"{safe}.raw{suffix}"
-    raw_dest.write_bytes(data)
+    _write_atomic(raw_dest, data)
     # Available immediately (as-is). Wash may replace this view file next.
-    (ORIGINALS_DIR / f"{safe}{suffix}").write_bytes(data)
+    _write_atomic(ORIGINALS_DIR / f"{safe}{suffix}", data)
     kind = "pdf" if is_pdf else "image"
     _write_meta(
         paper_id,
@@ -373,6 +408,7 @@ def save_original(paper_id: str, filename: str, data: bytes, *, wash: bool = Tru
             "kind": kind,
             "pages": pages,
             "watermark_washed": False,
+            **({"parts": parts, "source_sha256": hashlib.sha256(data).hexdigest()} if parts else {}),
         },
     )
     if wash:
@@ -380,8 +416,90 @@ def save_original(paper_id: str, filename: str, data: bytes, *, wash: bool = Tru
     return original_status(paper_id)
 
 
-def wash_stored_original(paper_id: str) -> dict[str, Any]:
+def save_original_parts(
+    paper_id: str, files: list[tuple[str, bytes]], picture_ids: list[list[str]] | None = None
+) -> dict[str, Any]:
+    """Store every subject PDF of one paper as a single original, remembering each part's pages."""
+    if not 2 <= len(files) <= 6:
+        raise ValueError("Choose between 2 and 6 PDF parts.")
+    if picture_ids is not None and len(picture_ids) != len(files):
+        raise ValueError("The picture list does not match the uploaded PDF parts.")
+    parts: list[dict[str, Any]] = []
+    with fitz.open() as combined:
+        for index, (filename, data) in enumerate(files):
+            if not data or data[:5] != b"%PDF-":
+                raise ValueError(f"{filename or 'This part'} is not a PDF.")
+            try:
+                with fitz.open(stream=data, filetype="pdf") as doc:
+                    if doc.page_count < 1:
+                        raise ValueError("empty")
+                    offset = combined.page_count
+                    combined.insert_pdf(doc)
+                    count = doc.page_count
+            except Exception as exc:  # noqa: BLE001
+                raise ValueError(f"{filename or 'This part'} could not be opened as a PDF.") from exc
+            ids = picture_ids[index] if picture_ids is not None else []
+            parts.append(
+                {
+                    "file_name": filename,
+                    "offset": offset,
+                    "pages": count,
+                    "picture_ids": [str(i).lower() for i in ids if re.fullmatch(r"[A-Za-z0-9-]+", str(i))],
+                }
+            )
+        data = combined.tobytes(deflate=True)
+    if len(data) > 60 * 1024 * 1024:
+        raise ValueError("The combined PDF is over 60 MB.")
+    name = " + ".join(Path(filename or "part.pdf").stem for filename, _ in files)[:180] + ".pdf"
+    return save_original(paper_id, name, data, wash=False, parts=parts)
+
+
+def _mapped_mathpix_page(parts: list[dict[str, Any]], picture_id: str, page: int) -> int | None:
+    """Page in the combined original for a Mathpix picture of one separately read subject PDF."""
+    if not parts:
+        return page
+    for part in parts:
+        if picture_id in (part.get("picture_ids") or []):
+            if not 1 <= page <= int(part.get("pages") or 0):
+                return None
+            return int(part.get("offset") or 0) + page
+    # An unknown document must not be cut from another subject's page.
+    return None
+
+
+_ORIGINAL_WASH_LOCK = threading.Lock()
+
+
+def unwashed_original_ids() -> list[str]:
+    """Paper ids whose raw upload is stored but the hatch wash never finished."""
+    found: list[str] = []
+    if not ORIGINALS_DIR.exists():
+        return found
+    for meta_path in sorted(ORIGINALS_DIR.glob("*.meta.json")):
+        paper_id = meta_path.name[: -len(".meta.json")]
+        try:
+            meta = _read_meta(paper_id)
+        except Exception:
+            continue
+        if meta.get("watermark_washed"):
+            continue
+        safe = _safe_id(paper_id)
+        has_raw = any((ORIGINALS_DIR / f"{safe}.raw{suffix}").exists() for suffix in (".pdf", *_IMAGE_SUFFIXES.keys()))
+        if has_raw:
+            found.append(paper_id)
+    return found
+
+
+def wash_stored_original(paper_id: str, *, only_unfinished: bool = False) -> dict[str, Any]:
     """Replace the view file with a hatch-washed copy from the raw upload when possible."""
+    with _ORIGINAL_WASH_LOCK:
+        if only_unfinished and _read_meta(paper_id).get("watermark_washed"):
+            return original_status(paper_id)
+        return _wash_stored_original_locked(paper_id)
+
+
+def _wash_stored_original_locked(paper_id: str) -> dict[str, Any]:
+    """Wash one stored original. Caller holds ``_ORIGINAL_WASH_LOCK``."""
     safe = _safe_id(paper_id)
     true_raw = None
     for suffix in (".pdf", *_IMAGE_SUFFIXES.keys()):
@@ -396,11 +514,17 @@ def wash_stored_original(paper_id: str) -> dict[str, Any]:
     meta = _read_meta(paper_id)
     try:
         washed_bytes, pages, kind = _washed_document_bytes(data, is_pdf=is_pdf)
+        # A newer upload replaced the original while this wash was running.
+        if true_raw.exists() and true_raw.read_bytes() != data:
+            return original_status(paper_id)
+        if not true_raw.exists():
+            return original_status(paper_id)
+        meta = _read_meta(paper_id)
         dest_suffix = ".pdf" if kind == "pdf" else ".png"
         for suffix in (".pdf", *_IMAGE_SUFFIXES.keys()):
             if suffix != dest_suffix:
                 (ORIGINALS_DIR / f"{safe}{suffix}").unlink(missing_ok=True)
-        (ORIGINALS_DIR / f"{safe}{dest_suffix}").write_bytes(washed_bytes)
+        _write_atomic(ORIGINALS_DIR / f"{safe}{dest_suffix}", washed_bytes)
         meta.update({"kind": kind, "pages": pages, "watermark_washed": True})
         _write_meta(paper_id, meta)
     except Exception:
@@ -423,6 +547,7 @@ def original_status(paper_id: str) -> dict[str, Any]:
         "original_count": meta.get("page_map", {}).get("total_questions"),
         "watermark_washed": bool(meta.get("watermark_washed")),
         "gemini_key": gemini_key_present(),
+        "parts": meta.get("parts") or [],
     }
 
 
@@ -837,7 +962,9 @@ def render_original_page(paper_id: str, page: int) -> tuple[bytes, str]:
         with fitz.open(str(path)) as doc:
             if not 1 <= page <= doc.page_count:
                 raise ValueError(f"Page {page} is not in the original paper (1-{doc.page_count}).")
-        result = _render_pages(path, [page])[0]
+        # Washed view files are already clean. Washing again held the page lock for ~45s.
+        wash = not bool(_read_meta(paper_id).get("watermark_washed"))
+        result = _render_pages(path, [page], wash=wash)[0]
         if len(result[0]) <= _PAGE_RENDER_CACHE_BYTES:
             while _PAGE_RENDER_CACHE and (
                 sum(len(item[0]) for item in _PAGE_RENDER_CACHE.values()) + len(result[0])
@@ -1428,7 +1555,55 @@ def _visual_footer_limit(page: fitz.Page) -> float | None:
     return None
 
 
+_CROP_RESULT_LOCK = threading.Lock()
+_CROP_RESULTS: dict[tuple, Any] = {}
+_CROP_RESULTS_MAX = 4000
+# Many crops at once only fill memory and slow every other request.
+_CROP_SLOTS = threading.BoundedSemaphore(3)
+_MATHPIX_CROP_LOCK = threading.Lock()
+
+
+def _file_stamp(path: Path | None) -> tuple:
+    if path is None:
+        return ()
+    try:
+        stat = path.stat()
+    except OSError:
+        return (str(path),)
+    return (str(path), stat.st_mtime_ns, stat.st_size)
+
+
+def _remembered_crop(key: tuple) -> Any:
+    with _CROP_RESULT_LOCK:
+        return _CROP_RESULTS.get(key)
+
+
+def _remember_crop(key: tuple, value: Any) -> None:
+    with _CROP_RESULT_LOCK:
+        _CROP_RESULTS[key] = value
+        while len(_CROP_RESULTS) > _CROP_RESULTS_MAX:
+            _CROP_RESULTS.pop(next(iter(_CROP_RESULTS)))
+
+
 def crop_original_page(
+    paper_id: str, page: int, box: dict[str, Any], *, refine: bool = True, grow: str = "lrtb"
+) -> dict[str, Any]:
+    """Cut one box out of the original page. The same box of the same file is cut once."""
+    path = _raw_original_file(paper_id) or _original_file(paper_id)
+    if path is None:
+        raise OriginalMissingError(ORIGINAL_MISSING_MESSAGE)
+    view = _file_stamp(_original_file(paper_id)) if refine else ()
+    key = ("crop", paper_id, _file_stamp(path), view, str(CROPS_DIR), page, _crop_box(box), refine, grow)
+    known = _remembered_crop(key)
+    if known and _local_file_exists(known["url"]):
+        return dict(known)
+    with _CROP_SLOTS:
+        result = _crop_original_page(paper_id, page, box, refine=refine, grow=grow)
+    _remember_crop(key, dict(result))
+    return result
+
+
+def _crop_original_page(
     paper_id: str, page: int, box: dict[str, Any], *, refine: bool = True, grow: str = "lrtb"
 ) -> dict[str, Any]:
     """Cut one box (page fractions) out of the original page as a PNG. Copies pixels only; nothing is redrawn.
@@ -1444,6 +1619,9 @@ def crop_original_page(
     with fitz.open(str(path)) as doc:
         if not 1 <= page <= doc.page_count:
             raise ValueError(f"Page {page} is not in the original paper (1-{doc.page_count}).")
+        from official_pyq_pdf_watermark import remove_tagged_watermarks
+
+        remove_tagged_watermarks(doc, page_index=page - 1)
         pdf_page = doc[page - 1]
         rect = pdf_page.rect
         clip = fitz.Rect(
@@ -1456,6 +1634,16 @@ def crop_original_page(
             look = _look_doc(_original_file(paper_id), path)
             try:
                 look_page = _look_page(look, page, pdf_page)
+                if look_page is not None:
+                    remove_tagged_watermarks(look, page_index=page - 1)
+                # Numbered booklet options already have their label beside the card.
+                if y1 - y0 <= _OPTION_LETTER_CROP_MAX_H:
+                    peeled = peel_option_letter_from_figure_box(
+                        (x0, y0, x1, y1), _page_option_letters(path, page), ""
+                    )
+                    if peeled[0] > x0 + 0.001:
+                        x0, y0, x1, y1 = peeled
+                        grow = "rtb"
                 clip, (x0, y0, x1, y1) = _refined_clip(pdf_page, look_page, (x0, y0, x1, y1), grow)
                 if y1 >= 0.85:
                     footer = _visual_footer_limit(look_page or pdf_page)
@@ -1483,6 +1671,13 @@ def _lighten_crop_watermark(pix: fitz.Pixmap) -> None:
     """
     if pix.n < 3:
         return
+    try:
+        from official_pyq_watermark_wash import lighten_crop_watermark
+
+        lighten_crop_watermark(pix)
+        return
+    except Exception:
+        logger.debug("Fast watermark wash unavailable; using the pixel wash", exc_info=True)
     w, h, n = pix.width, pix.height, pix.n
     mv = pix.samples_mv
     # Gray wipe pool (includes pale hatch ~200–230). Coloured / light-blue ink is never a candidate.
@@ -1735,16 +1930,30 @@ def _pixmap_png_washed(pix: fitz.Pixmap) -> bytes:
 
 
 def _save_crop(
-    paper_id: str, page: int, pdf_page: fitz.Page, clip: fitz.Rect, scale: float, box: tuple[float, float, float, float]
+    paper_id: str,
+    page: int,
+    pdf_page: fitz.Page,
+    clip: fitz.Rect,
+    scale: float,
+    box: tuple[float, float, float, float],
+    *,
+    hide_divider: float | None = None,
 ) -> dict[str, Any]:
+    from official_pyq_pdf_watermark import remove_tagged_watermarks
+
+    remove_tagged_watermarks(pdf_page.parent, page_index=pdf_page.number)
     pix = pdf_page.get_pixmap(matrix=fitz.Matrix(scale, scale), clip=clip, alpha=False)
     data = _pixmap_png_washed(pix)
+    if hide_divider is not None:
+        from official_pyq_divided_crops import without_colored_divider
+
+        data = without_colored_divider(data, hide_divider * scale - pix.x)
     digest = hashlib.sha1(data).hexdigest()[:16]
     name = f"{_safe_id(paper_id)}-p{page}-{digest}.png"
     CROPS_DIR.mkdir(parents=True, exist_ok=True)
     dest = CROPS_DIR / name
     if not dest.exists():
-        dest.write_bytes(data)
+        _write_atomic(dest, data)
     x0, y0, x1, y1 = box
     place = f"page={page}&x0={x0:.4f}&y0={y0:.4f}&x1={x1:.4f}&y1={y1:.4f}"
     return {"name": name, "url": f"{CROP_URL_PREFIX}{name}?{place}", "width": pix.width, "height": pix.height}
@@ -1777,6 +1986,12 @@ def _mathpix_key(url: str) -> str | None:
 
 
 def crops_for_mathpix_links(paper_id: str, urls: list[str], institute: bool = False) -> dict[str, Any]:
+    """Local copies of Mathpix links. One batch runs at a time, so a repeated request reuses the first."""
+    with _MATHPIX_CROP_LOCK:
+        return _crops_for_mathpix_links(paper_id, urls, institute)
+
+
+def _crops_for_mathpix_links(paper_id: str, urls: list[str], institute: bool = False) -> dict[str, Any]:
     """The same boxes cut from the stored original PDF, so pictures survive the Mathpix links. Pixels only.
 
     `institute` cuts from the stored institute solutions PDF instead. Links read from that file are
@@ -1796,7 +2011,16 @@ def crops_for_mathpix_links(paper_id: str, urls: list[str], institute: bool = Fa
     skipped: list[str] = []
     seen_ids: set[str] = set()
     letter_cache: dict[int, list[tuple[str, Box]]] = {}
-    look = _look_doc(None if institute else _original_file(paper_id), path)
+    from official_pyq_pdf_watermark import remove_tagged_watermarks, repeated_footer_banner
+
+    parts = [] if institute else (_read_meta(paper_id).get("parts") or [])
+    discarded: list[str] = []
+    cleaned_pages: set[int] = set()
+    footer_cache: dict[int, fitz.Rect | None] = {}
+    divided_cache: dict[int, dict | None] = {}
+    view = None if institute else _original_file(paper_id)
+    stamp = ("mathpix", paper_id, institute, _file_stamp(path), _file_stamp(view), str(CROPS_DIR), repr(parts))
+    look = _look_doc(view, path)
     with fitz.open(str(path)) as doc:
         for url in list(dict.fromkeys(str(u or "") for u in urls))[:_MAX_MATHPIX_URLS]:
             box = _mathpix_box(url)
@@ -1804,17 +2028,49 @@ def crops_for_mathpix_links(paper_id: str, urls: list[str], institute: bool = Fa
                 skipped.append(url)
                 continue
             seen_ids.add(box[0])
-            _, page, x, y, w, h = box
+            picture_id, page, x, y, w, h = box
+            mapped = _mapped_mathpix_page(parts, picture_id, page)
+            if mapped is None:
+                skipped.append(url)
+                continue
+            page = mapped
             if not 1 <= page <= doc.page_count or w <= 0 or h <= 0:
                 skipped.append(url)
                 continue
+            cache_key = (*stamp, _mathpix_key(url))
+            known = _remembered_crop(cache_key)
+            if known == "":
+                discarded.append(url)
+                skipped.append(url)
+                continue
+            if known and _local_file_exists(known):
+                out[url] = known
+                keyed[str(cache_key[-1])] = known
+                continue
             pdf_page = doc[page - 1]
+            if page not in cleaned_pages:
+                remove_tagged_watermarks(doc, page_index=page - 1)
+                cleaned_pages.add(page)
             rect = pdf_page.rect
             s = 72.0 / _MATHPIX_DPI
             clip = fitz.Rect(rect.x0 + x * s, rect.y0 + y * s, rect.x0 + (x + w) * s, rect.y0 + (y + h) * s) & rect
             if clip.is_empty or clip.width < 2 or clip.height < 2:
                 skipped.append(url)
                 continue
+            if page not in footer_cache:
+                try:
+                    footer_cache[page] = repeated_footer_banner(doc, page - 1)
+                except Exception:
+                    logger.debug("Footer banner detection skipped", exc_info=True)
+                    footer_cache[page] = None
+            footer_banner = footer_cache[page]
+            if footer_banner is not None:
+                overlap = (clip & footer_banner)
+                if not overlap.is_empty and overlap.get_area() >= clip.get_area() * 0.6:
+                    _remember_crop(cache_key, "")
+                    discarded.append(url)
+                    skipped.append(url)
+                    continue
             box = (
                 (clip.x0 - rect.x0) / rect.width,
                 (clip.y0 - rect.y0) / rect.height,
@@ -1830,9 +2086,52 @@ def crops_for_mathpix_links(paper_id: str, urls: list[str], institute: bool = Fa
                 if peeled[0] > box[0] + 0.001:
                     box = peeled
                     grow = "rtb"
-            clip, box = _refined_clip(pdf_page, _look_page(look, page, pdf_page), box, grow)
+            look_page = _look_page(look, page, pdf_page)
+            if look_page is not None:
+                remove_tagged_watermarks(look, page_index=page - 1)
+            scanned_clip = fitz.Rect(clip)
+            hide_divider = None
+            clip, box = _refined_clip(pdf_page, look_page, box, grow)
+            if not institute:
+                try:
+                    from official_pyq_divided_crops import divided_page_layout, fit_divided_crop
+
+                    if page not in divided_cache:
+                        divided_cache[page] = divided_page_layout(pdf_page)
+                    if divided_cache[page]:
+                        clip = fit_divided_crop(pdf_page, divided_cache[page], scanned_clip, clip)
+                        divider_x = divided_cache[page]["divider"].x0
+                        if (
+                            scanned_clip.x0 < divider_x
+                            and scanned_clip.x1 < divider_x + 5
+                            and (scanned_clip.x0 + scanned_clip.x1) / 2 < divider_x
+                            and clip.x0 < divider_x < clip.x1
+                        ):
+                            hide_divider = divider_x
+                        box = (
+                            (clip.x0 - rect.x0) / rect.width,
+                            (clip.y0 - rect.y0) / rect.height,
+                            (clip.x1 - rect.x0) / rect.width,
+                            (clip.y1 - rect.y0) / rect.height,
+                        )
+                except Exception:
+                    logger.debug("Column crop adjustment skipped", exc_info=True)
+            if footer_banner is not None and clip.y0 < footer_banner.y0 < clip.y1:
+                # Leave out the banner and the horizontal rule directly above it.
+                limit = footer_banner.y0 - 4
+                if limit > clip.y0 + 2:
+                    clip.y1 = limit
+                    box = (box[0], box[1], box[2], (limit - rect.y0) / rect.height)
             crop_id = f"{paper_id}-institute" if institute else paper_id
-            out[url] = _save_crop(crop_id, page, pdf_page, clip, _CROP_DPI / 72.0, box)["url"]
+            extra = {"hide_divider": hide_divider} if hide_divider is not None else {}
+            try:
+                out[url] = _save_crop(crop_id, page, pdf_page, clip, _CROP_DPI / 72.0, box, **extra)["url"]
+            except Exception:
+                # One unreadable picture must not lose the rest of the paper.
+                logger.warning("Could not cut a picture on page %s of %s", page, paper_id, exc_info=True)
+                skipped.append(url)
+                continue
+            _remember_crop(cache_key, out[url])
             keyed[str(_mathpix_key(url))] = out[url]
     if look is not None:
         look.close()
@@ -1841,7 +2140,7 @@ def crops_for_mathpix_links(paper_id: str, urls: list[str], institute: bool = Fa
         meta["picture_ids"] = sorted(_institute_picture_ids(paper_id) | seen_ids)
         _write_institute_meta(paper_id, meta)
     _remember_mathpix_links(keyed)
-    return {"crops": out, "skipped": skipped}
+    return {"crops": out, "skipped": skipped, "discarded": discarded}
 
 
 # FIITJEE / Allen solution diagrams are often vector drawings (no Mathpix includegraphics).
@@ -2041,24 +2340,40 @@ _MAX_PICTURE_BYTES = 8 * 1024 * 1024
 _PICTURE_TIMEOUT_S = 20.0
 
 
+_MATHPIX_LINKS_CACHE: tuple[tuple, dict[str, str]] = ((), {})
+_DEAD_LINKS: dict[str, float] = {}
+_DEAD_LINK_RETRY_S = 3600.0
+_MAX_NETWORK_FAILURES = 3
+
+
 def _read_mathpix_links() -> dict[str, str]:
+    """Caller holds _MATHPIX_LINKS_LOCK and must not change the result."""
+    global _MATHPIX_LINKS_CACHE
+    stamp = _file_stamp(MATHPIX_LINKS_FILE)
+    if len(stamp) == 3 and _MATHPIX_LINKS_CACHE[0] == stamp:
+        return _MATHPIX_LINKS_CACHE[1]
     try:
         data = json.loads(MATHPIX_LINKS_FILE.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return {}
-    return data if isinstance(data, dict) else {}
+    if not isinstance(data, dict):
+        return {}
+    _MATHPIX_LINKS_CACHE = (stamp, data)
+    return data
 
 
 def _remember_mathpix_links(keyed: dict[str, str]) -> None:
+    global _MATHPIX_LINKS_CACHE
     if not keyed:
         return
     with _MATHPIX_LINKS_LOCK:
         known = _read_mathpix_links()
-        known.update(keyed)
+        if all(known.get(key) == value for key, value in keyed.items()):
+            return
+        known = {**known, **keyed}
         MATHPIX_LINKS_FILE.parent.mkdir(parents=True, exist_ok=True)
-        tmp = MATHPIX_LINKS_FILE.with_suffix(".tmp")
-        tmp.write_text(json.dumps(known, ensure_ascii=False), encoding="utf-8")
-        tmp.replace(MATHPIX_LINKS_FILE)
+        _write_atomic(MATHPIX_LINKS_FILE, json.dumps(known, ensure_ascii=False).encode("utf-8"))
+        _MATHPIX_LINKS_CACHE = (_file_stamp(MATHPIX_LINKS_FILE), known)
 
 
 def _local_file_exists(local: Any) -> bool:
@@ -2107,24 +2422,37 @@ def keep_mathpix_pictures(urls: list[str], fetch: Any = None) -> dict[str, Any]:
             failed.append(url)
         elif _local_file_exists(known.get(key)):
             kept.append(url)
+        elif not fetch and time.monotonic() - _DEAD_LINKS.get(key, -_DEAD_LINK_RETRY_S) < _DEAD_LINK_RETRY_S:
+            failed.append(url)
         else:
             todo.append((url, "https://" + clean.split("://", 1)[1], key))
 
     saved: dict[str, str] = {}
     keyed: dict[str, str] = {}
+    if not todo:
+        return {"saved": saved, "kept": kept, "failed": failed}
     client = None if fetch else httpx.Client(timeout=_PICTURE_TIMEOUT_S, follow_redirects=False)
+    network_failures = 0
     try:
         for url, link, key in todo:
+            if network_failures >= _MAX_NETWORK_FAILURES:
+                failed.append(url)
+                continue
             try:
                 if fetch:
                     status, body = fetch(link)
                 else:
                     resp = client.get(link)
                     status, body = resp.status_code, resp.content
+                    network_failures = 0
+                    if status in (403, 404, 410):
+                        _DEAD_LINKS[key] = time.monotonic()
                 if status != 200 or not body or len(body) > _MAX_PICTURE_BYTES:
                     raise ValueError(f"HTTP {status}")
                 data = _picture_png(body)
             except Exception as exc:  # noqa: BLE001 - one dead link must not stop the rest
+                if isinstance(exc, httpx.TransportError):
+                    network_failures += 1
                 logger.info("Mathpix picture not kept (%s): %s", exc, link[:120])
                 failed.append(url)
                 continue
@@ -2133,7 +2461,7 @@ def keep_mathpix_pictures(urls: list[str], fetch: Any = None) -> dict[str, Any]:
             CROPS_DIR.mkdir(parents=True, exist_ok=True)
             dest = CROPS_DIR / name
             if not dest.exists():
-                dest.write_bytes(data)
+                _write_atomic(dest, data)
             saved[url] = keyed[key] = f"{CROP_URL_PREFIX}{name}"
     finally:
         if client is not None:
@@ -2630,10 +2958,13 @@ def _page_option_letters(path: Path, page: int) -> list[tuple[str, Box]]:
         w, h = pdf_page.rect.width or 1.0, pdf_page.rect.height or 1.0
         for word in pdf_page.get_text("words") or []:
             token = str(word[4] or "").strip()
-            m = re.fullmatch(r"\(([A-Ha-h])\)", token)
+            m = re.fullmatch(r"\(([A-Ha-h1-4])\)", token)
             if not m:
                 continue
-            out.append((m.group(1).upper(), (word[0] / w, word[1] / h, word[2] / w, word[3] / h)))
+            label = m.group(1).upper()
+            if label.isdigit():
+                label = chr(64 + int(label))
+            out.append((label, (word[0] / w, word[1] / h, word[2] / w, word[3] / h)))
     return out
 
 
@@ -3415,7 +3746,11 @@ def _sibling_box_from_url(paper_id: str, url: str, doc: fitz.Document) -> tuple[
     mp = _mathpix_box(clean)
     if not mp or mp[0] in _institute_picture_ids(paper_id):
         return None
-    _, page, x, y, w, h = mp
+    picture_id, page, x, y, w, h = mp
+    mapped = _mapped_mathpix_page(_read_meta(paper_id).get("parts") or [], picture_id, page)
+    if mapped is None:
+        return None
+    page = mapped
     if not 1 <= page <= doc.page_count or w <= 0 or h <= 0:
         return None
     rect = doc[page - 1].rect
@@ -4019,6 +4354,19 @@ def crop_printed_solution(
     if path.suffix != ".pdf":
         return {"ok": False, "urls": [], "boxes": []}
     located = [int(p) for p in (pages or []) if int(p) > 0]
+    try:
+        from official_pyq_booklet_crops import booklet_printed_solution
+
+        # Two-column booklets continue a solution in the next column, not across the page.
+        in_booklet = booklet_printed_solution(
+            paper_id, int(printed_number), located, card_text, occurrence, same_number_count
+        )
+    except OriginalMissingError:
+        raise
+    except Exception:  # noqa: BLE001 - fall back to the general locator
+        in_booklet = None
+    if in_booklet is not None:
+        return in_booklet
     if not located:
         located = locate_question_local(
             paper_id, printed_number, card_text, occurrence, same_number_count

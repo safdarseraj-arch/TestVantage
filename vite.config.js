@@ -1,7 +1,7 @@
 import { defineConfig } from 'vite'
 import react from '@vitejs/plugin-react'
 import { tmpdir } from 'node:os'
-import { join, dirname } from 'node:path'
+import { join, dirname, relative, isAbsolute } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { scqTrialDevPlugin } from './server/scqTrialDevPlugin.js'
 
@@ -10,6 +10,33 @@ const nodeOnlyStub = join(__dirname, 'src/utils/nodeOnlyStub.js')
 
 /** OneDrive paths break native file watchers — use polling for stable dev server. */
 const onOneDrive = /OneDrive/i.test(process.cwd())
+
+/** Folders the website never imports. Polling thousands of saved crops kept the server busy. */
+const UNWATCHED_DIRS = new Set([
+  'data',
+  'scripts',
+  'server',
+  'python',
+  'static',
+  'dist',
+  'docs',
+  'deploy',
+  'originals-to-attach',
+  'branding-concepts',
+  '__pycache__',
+  '.cursor',
+  '.vscode',
+])
+
+function isUnwatchedPath(file) {
+  const rel = relative(__dirname, String(file)).replace(/\\/g, '/')
+  if (!rel || rel.startsWith('..') || isAbsolute(rel)) return false
+  const top = rel.split('/')[0]
+  if (UNWATCHED_DIRS.has(top) || top.startsWith('.tmp')) return true
+  if (rel.startsWith('public/temp-upload')) return true
+  if (rel.includes('/')) return false
+  return /\.(?:py|pyc|log|lock|txt|md|bat|ps1|pdf|png|jpe?g|traineddata|yml)$/i.test(top)
+}
 
 const HYBRID_AI_URL = 'http://127.0.0.1:8000'
 const HYBRID_AI_DOWN_BODY = JSON.stringify({
@@ -135,7 +162,9 @@ export default defineConfig({
     open: false,
     watch: {
       usePolling: process.env.VITE_ONEDRIVE_POLL === '1' || onOneDrive,
-      interval: 800,
+      interval: 1500,
+      binaryInterval: 5000,
+      ignored: [isUnwatchedPath],
     },
     /**
      * Hybrid AI (FastAPI :8000) vs Node API (:3001): list specific /api/* paths BEFORE the

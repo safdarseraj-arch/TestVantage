@@ -328,9 +328,42 @@ def _build_clone_token_estimate_text(
 
 
 
+# asyncio keeps only a weak reference to a task, so hold each one until it ends.
+_BACKGROUND_TASKS: set[Any] = set()
+
+
+def _start_background(coro: Any) -> None:
+    import asyncio
+
+    task = asyncio.create_task(coro)
+    _BACKGROUND_TASKS.add(task)
+    task.add_done_callback(_BACKGROUND_TASKS.discard)
+
+
+async def _resume_unfinished_original_washes() -> None:
+    """Finish hatch wash left incomplete when the helper stopped mid-upload."""
+    import asyncio
+
+    import official_pyq_compare as opc
+
+    try:
+        paper_ids = await asyncio.to_thread(opc.unwashed_original_ids)
+    except Exception:
+        logging.getLogger("main").exception("Could not list originals waiting for watermark wash")
+        return
+    for paper_id in paper_ids:
+        try:
+            await asyncio.to_thread(opc.wash_stored_original, paper_id, only_unfinished=True)
+        except Exception:
+            logging.getLogger("main").exception("Background original wash failed for %s", paper_id)
+
+
 @app.on_event("startup")
 async def on_startup() -> None:
+    import asyncio
+
     await ensure_hybrid_db_ready()
+    _start_background(_resume_unfinished_original_washes())
 
 
 import time as _time
@@ -1530,6 +1563,45 @@ async def official_pyq_mathpix_crops(paper_id: str, body: OfficialPyqMathpixCrop
     return {"ok": True, **result}
 
 
+class OfficialPyqBookletStructuresRequest(BaseModel):
+    cards: list[dict[str, Any]] = Field(default_factory=list, max_length=100)
+
+
+@app.post("/api/official-pyq/original/{paper_id}/booklet-structures", tags=["Official PYQ"])
+async def official_pyq_booklet_structures(paper_id: str, body: OfficialPyqBookletStructuresRequest) -> dict[str, Any]:
+    """Printed chemical structures cut locally from a two-column solutions booklet."""
+    import asyncio
+
+    import official_pyq_compare as opc
+    from official_pyq_booklet_structures import booklet_structure_crops
+
+    try:
+        result = await asyncio.to_thread(booklet_structure_crops, paper_id, body.cards)
+    except (opc.OriginalMissingError, ValueError) as exc:
+        raise _compare_http_error(exc) from exc
+    return {"ok": True, **result}
+
+
+class OfficialPyqBookletCropsRequest(BaseModel):
+    cards: list[dict[str, Any]] = Field(default_factory=list, max_length=150)
+    scan: list[str] = Field(default_factory=list, max_length=800)
+
+
+@app.post("/api/official-pyq/original/{paper_id}/booklet-crops", tags=["Official PYQ"])
+async def official_pyq_booklet_crops(paper_id: str, body: OfficialPyqBookletCropsRequest) -> dict[str, Any]:
+    """Fit every picture of a two-column solutions booklet in one pass. Pixels only; no Gemini."""
+    import asyncio
+
+    import official_pyq_compare as opc
+    from official_pyq_booklet_crops import fit_booklet_crops
+
+    try:
+        result = await asyncio.to_thread(fit_booklet_crops, paper_id, body.cards, body.scan)
+    except (opc.OriginalMissingError, ValueError) as exc:
+        raise _compare_http_error(exc) from exc
+    return {"ok": True, **result}
+
+
 @app.get("/api/official-pyq/original/mathpix-picture", tags=["Official PYQ"])
 async def official_pyq_mathpix_picture(u: str = Query(..., max_length=600)) -> Response:
     """Washed local copy of a Mathpix picture (download+wash on first request if needed)."""
@@ -1636,7 +1708,10 @@ async def official_pyq_institute_upload(
     if len(data) > 60 * 1024 * 1024:
         raise HTTPException(status_code=413, detail={"code": "too_large", "message": "File is over 60 MB."})
     try:
-        return {"ok": True, **opc.save_institute(paper_id, file.filename or "institute.pdf", institute, data)}
+        import asyncio
+
+        stored = await asyncio.to_thread(opc.save_institute, paper_id, file.filename or "institute.pdf", institute, data)
+        return {"ok": True, **stored}
     except ValueError as exc:
         raise _institute_http_error(exc) from exc
 
@@ -1743,7 +1818,53 @@ async def official_pyq_original_upload(paper_id: str, file: UploadFile = File(..
         except Exception:
             logging.getLogger("main").exception("Background original wash failed for %s", paper_id)
 
-    asyncio.create_task(_wash_later())
+    _start_background(_wash_later())
+    return {"ok": True, **stored}
+
+
+@app.post("/api/official-pyq/original/{paper_id}/parts", tags=["Official PYQ"])
+async def official_pyq_original_parts_upload(
+    paper_id: str,
+    files: list[UploadFile] = File(...),
+    picture_ids: str = Form("[]"),
+) -> dict[str, Any]:
+    """Store all subject PDFs of one paper together for Compare and picture crops."""
+    import asyncio
+    import json
+    import logging
+
+    import official_pyq_compare as opc
+
+    if not 2 <= len(files) <= 6:
+        raise HTTPException(status_code=400, detail={"code": "bad_parts", "message": "Choose between 2 and 6 PDF parts."})
+    try:
+        ids = json.loads(picture_ids)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail={"code": "bad_parts", "message": "Invalid picture list."}) from exc
+    if ids == []:
+        ids = None
+    elif not isinstance(ids, list) or any(not isinstance(group, list) for group in ids):
+        raise HTTPException(status_code=400, detail={"code": "bad_parts", "message": "Invalid picture list."})
+    contents: list[tuple[str, bytes]] = []
+    total = 0
+    for part in files:
+        data = await part.read()
+        total += len(data)
+        if total > 60 * 1024 * 1024:
+            raise HTTPException(status_code=413, detail={"code": "too_large", "message": "Files are over 60 MB together."})
+        contents.append((part.filename or "part.pdf", data))
+    try:
+        stored = await asyncio.to_thread(opc.save_original_parts, paper_id, contents, ids)
+    except ValueError as exc:
+        raise _compare_http_error(exc) from exc
+
+    async def _wash_later() -> None:
+        try:
+            await asyncio.to_thread(opc.wash_stored_original, paper_id)
+        except Exception:
+            logging.getLogger("main").exception("Background original wash failed for %s", paper_id)
+
+    _start_background(_wash_later())
     return {"ok": True, **stored}
 
 

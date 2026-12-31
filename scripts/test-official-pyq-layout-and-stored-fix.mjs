@@ -215,6 +215,34 @@ await test('a "____" blank in prose is fine; bare underscores inside $…$ break
   assert.equal(bareBlankInsideMath(String.raw`Let $a_{1}$ and $x_i$ be given; find ____.`), false)
 })
 
+await test('a scan blank $\\_\\_\\_\\_$ and a card blank ____ are the same printed blank', async () => {
+  const { officialPyqCardDamageReason } = await import('../src/utils/officialPyqLocalQuality.js')
+  const scan = String.raw`\item[Q.] 1 The value of $p+q$ is $\_\_\_\_$.
+Ans. 4
+Sol. Working.`
+  const paper = addOfficialPyqPendingPaper({
+    exam: 'jee-main',
+    year: 2094,
+    session: 'Shift 1',
+    sourceLabel: 'test',
+    preparedText: scan,
+    questions: [
+      {
+        id: 'blank-1',
+        text: 'The value of $p+q$ is ____.',
+        questionType: 'numerical',
+        subject: 'mathematics',
+        printedNumber: 1,
+        questionNumber: 1,
+        options: [],
+        correctNumerical: 4,
+      },
+    ],
+  })
+  const stored = getOfficialPyqPendingPaper(paper.id)
+  assert.doesNotMatch(String(officialPyqCardDamageReason(stored, 0) || ''), /answer blank/)
+})
+
 await test('2023 P2: "Paper-2-MPC" page headers give the booklet order when the Mathematics heading was not read', () => {
   const block = (subject, n) =>
     Array.from({ length: 8 }, (_, i) =>

@@ -1,3 +1,4 @@
+import { memoizeText } from './textMemo.js'
 import { closedChemReactionDisplays, finishedMathReviewView, hasUnclosedDisplayMath } from './healTruncatedLatex.js'
 import { prepareTextForMathTextDisplay, commandLeftOutsideMathSegments } from './prepareMathForRender.js'
 import { stripSheetConfigHtml } from './latexTabularDisplay.js'
@@ -12,6 +13,13 @@ const CHECKER_NOTE =
  * @returns {string[]}
  */
 export function visibleLatexSourceHits(text) {
+  const raw = String(text ?? '')
+  return raw.trim() ? rememberedHits(raw).slice() : []
+}
+
+const rememberedHits = memoizeText((text) => findVisibleLatexSourceHits(text))
+
+function findVisibleLatexSourceHits(text) {
   const raw = String(text ?? '')
   if (!raw.trim()) return []
   const hits = []

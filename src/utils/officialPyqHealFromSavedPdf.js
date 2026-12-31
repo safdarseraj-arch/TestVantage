@@ -18,6 +18,7 @@ import {
 } from './officialPyqMissingSlots.js'
 import { formatOfficialPyqStoredNotes } from './pyqGeminiExtract.js'
 import { getOfficialPyqOriginalStatus } from './officialPyqOriginalCompare.js'
+import { notesAfterSavedPdfReread } from './officialPyqNotesCompact.js'
 
 const FIGURE_MARKUP =
   /\\includegraphics(?:\[[^\]]*])?\{[^}]+\}|!\[[^\]]*]\([^)]+\)|cdn\.mathpix\.com|\/api\/official-pyq\/original\/crops\//i
@@ -92,9 +93,50 @@ export function shouldAttemptOfficialPyqSavedPdfAutoHeal(paper, opts = {}) {
   if (opts.force) return listOfficialPyqSavedPdfHealGaps(paper.questions).length > 0
   const fingerprint = officialPyqSavedPdfHealFingerprint(paper.questions)
   if (!fingerprint) return false
-  const last = paper.savedPdfGapHeal
+  const last = paper.savedPdfGapHeal || rememberedAttempt(paper.id)
+  const attached = Number(paper.originalAttachedAt) || 0
+  if (last && last.attachedAt != null && attached && Number(last.attachedAt) !== attached) return true
   if (last && String(last.fingerprint || '') === fingerprint) return false
+  if (last && Array.isArray(last.tried)) {
+    // Reading the same PDF again finds the same text. Only a gap never tried before is worth it.
+    const tried = new Set(last.tried)
+    return fingerprint.split('|').every((gap) => tried.has(gap)) === false && (Number(last.attempts) || 1) < MAX_AUTO_REREADS
+  }
+  // Papers re-read before attempts were remembered carry the result in their notes.
+  if (!last && /Saved-PDF Mathpix re-read: filled 0 empty stem\(s\), 0 missing figure\(s\)/.test(String(paper.notes || ''))) {
+    return false
+  }
   return true
+}
+
+const ATTEMPT_KEY = 'testvantage-official-pyq-pdf-reread'
+const MAX_AUTO_REREADS = 2
+
+function readAttempts() {
+  try {
+    const all = JSON.parse(globalThis.localStorage?.getItem(ATTEMPT_KEY) || '{}')
+    return all && typeof all === 'object' ? all : {}
+  } catch {
+    return {}
+  }
+}
+
+function rememberedAttempt(id) {
+  return readAttempts()[id] || null
+}
+
+/** Kept apart from the paper too, so an interrupted run or a rebuilt paper does not scan again. */
+function rememberAttempt(id, meta) {
+  try {
+    const all = readAttempts()
+    delete all[id]
+    all[id] = meta
+    const ids = Object.keys(all)
+    for (const old of ids.slice(0, Math.max(0, ids.length - 60))) delete all[old]
+    globalThis.localStorage?.setItem(ATTEMPT_KEY, JSON.stringify(all))
+  } catch {
+    /* the stamp on the paper still holds */
+  }
 }
 
 /** @param {string} text */
@@ -260,16 +302,49 @@ export async function fetchStoredOriginalPdfFile(paperId) {
 function stampSavedPdfGapHeal(paperId, meta) {
   const fingerprint = String(meta.fingerprint || '').trim()
   if (!fingerprint) return getOfficialPyqPendingPaper(paperId)
-  return updateOfficialPyqPendingPaper(paperId, {
-    savedPdfGapHeal: {
+  const paper = getOfficialPyqPendingPaper(paperId)
+  const attachedAt = Number(paper?.originalAttachedAt) || 0
+  const prior = paper?.savedPdfGapHeal || rememberedAttempt(paperId)
+  const sameFile = prior && (Number(prior.attachedAt) || 0) === attachedAt
+  const tried = new Set(sameFile && Array.isArray(prior.tried) ? prior.tried : [])
+  for (const gap of `${meta.before || ''}|${fingerprint.replace(/^cleared:/, '')}`.split('|')) {
+    if (gap && gap !== 'none') tried.add(gap)
+  }
+  const attempts = (sameFile ? Number(prior.attempts) || 1 : 0) + (meta.counted ? 0 : 1)
+  const savedPdfGapHeal = {
       fingerprint,
+      tried: [...tried].slice(-200),
+      attempts: Math.max(1, attempts),
+      attachedAt,
       attemptedAt: new Date().toISOString(),
       stemsFilled: Math.max(0, Math.floor(Number(meta.stemsFilled) || 0)),
       figuresFilled: Math.max(0, Math.floor(Number(meta.figuresFilled) || 0)),
       stillEmpty: Math.max(0, Math.floor(Number(meta.stillEmpty) || 0)),
       auto: Boolean(meta.auto),
-    },
-  })
+  }
+  rememberAttempt(paperId, savedPdfGapHeal)
+  return updateOfficialPyqPendingPaper(paperId, { savedPdfGapHeal })
+}
+
+/** Fill empty slots from the scan text already saved with the paper. @param {any} paper */
+function fillGapsFromStoredOcr(paper) {
+  const ocr = getOfficialPyqPendingOcrText(paper?.id) || String(paper?.preparedText ?? '')
+  if (String(ocr).trim().length < 400) return { paper, stemsFilled: 0, figuresFilled: 0 }
+  let incoming = []
+  try {
+    incoming = paperItemsFromMathpixOcr(ocr)
+  } catch {
+    incoming = []
+  }
+  if (!incoming.length) return { paper, stemsFilled: 0, figuresFilled: 0 }
+  const filled = fillOfficialPyqGapsFromIncoming(paper.questions, incoming)
+  if (!filled.stemsFilled && !filled.figuresFilled) return { paper, stemsFilled: 0, figuresFilled: 0 }
+  const saved = updateOfficialPyqPendingPaper(paper.id, { questions: filled.questions })
+  return {
+    paper: saved || { ...paper, questions: filled.questions },
+    stemsFilled: filled.stemsFilled,
+    figuresFilled: filled.figuresFilled,
+  }
 }
 
 /**
@@ -286,6 +361,24 @@ export async function healOfficialPyqGapsFromSavedPdf(paperId, opts = {}) {
   }
 
   const gapFingerprintBefore = officialPyqSavedPdfHealFingerprint(paper.questions)
+
+  // The saved scan already holds a dropped question. Fill that before a slow PDF re-read.
+  const fromScan = fillGapsFromStoredOcr(paper)
+  if (fromScan.stemsFilled || fromScan.figuresFilled) {
+    onProgress?.(8, 'Filling empty questions from the saved scan…')
+  }
+  const afterScan = getOfficialPyqPendingPaper(paperId) || fromScan.paper || paper
+  if (!listOfficialPyqSavedPdfHealGaps(afterScan.questions).length) {
+    return {
+      ok: true,
+      paper: afterScan,
+      stemsFilled: fromScan.stemsFilled,
+      figuresFilled: fromScan.figuresFilled,
+      stillEmpty: 0,
+      skipped: false,
+      note: fromScan.stemsFilled ? `Filled ${fromScan.stemsFilled} empty question(s) from the saved scan.` : '',
+    }
+  }
 
   onProgress?.(4, 'Checking saved PDF…')
   const status = await getOfficialPyqOriginalStatus(paperId).catch(() => null)
@@ -345,8 +438,11 @@ export async function healOfficialPyqGapsFromSavedPdf(paperId, opts = {}) {
   const beforeGaps = (Array.isArray(paper.questions) ? paper.questions : []).filter((q) =>
     isOfficialPyqPlaceholder(q),
   ).length
+  // The re-read takes minutes. Fill gaps in the paper as it is now, keeping edits made meanwhile.
+  const live = getOfficialPyqPendingPaper(paperId) || afterScan
+  if (live.status === 'published') return { ok: false, error: 'This paper was published while the PDF was being read.' }
   const { questions, stemsFilled, figuresFilled } = fillOfficialPyqGapsFromIncoming(
-    paper.questions,
+    live.questions,
     incoming,
   )
 
@@ -356,18 +452,28 @@ export async function healOfficialPyqGapsFromSavedPdf(paperId, opts = {}) {
   const preferNewOcr = newMarkers > oldMarkers || visionText.length > oldOcr.length + 400
   const nextPrepared = preferNewOcr ? visionText : oldOcr.length >= 80 ? oldOcr : visionText
 
-  const notes = formatOfficialPyqStoredNotes({
-    fileName: fetched.fileName || status.file_name,
-    summaryLine: `Saved-PDF Mathpix re-read: filled ${stemsFilled} empty stem(s), ${figuresFilled} missing figure(s); markers ${oldMarkers} → ${newMarkers}.`,
-    pdfText: '',
-    visionText: preferNewOcr ? visionText : oldOcr.length >= 80 ? oldOcr : visionText,
+  const summaryLine = `Saved-PDF Mathpix re-read: filled ${stemsFilled} empty stem(s), ${figuresFilled} missing figure(s); markers ${oldMarkers} → ${newMarkers}.`
+  const freshNotes =
+    nextPrepared === visionText && visionText !== oldOcr.trim()
+      ? formatOfficialPyqStoredNotes({ fileName: fetched.fileName || status.file_name, summaryLine, pdfText: '', visionText })
+      : ''
+  const notes = notesAfterSavedPdfReread(live.notes || paper.notes, summaryLine, freshNotes)
+  // Remember the finished scan now, in case the page closes during the later steps.
+  stampSavedPdfGapHeal(paperId, {
+    fingerprint: gapFingerprintBefore || 'none',
+    before: gapFingerprintBefore,
+    stemsFilled,
+    figuresFilled,
+    auto: Boolean(opts.auto),
   })
 
   onProgress?.(88, 'Saving filled gaps…')
   let saved = updateOfficialPyqPendingPaper(paperId, {
-    questions,
+    ...(stemsFilled || figuresFilled ? { questions } : {}),
     preparedText: nextPrepared,
-    notes: [String(paper.notes || '').trim(), notes].filter(Boolean).join('\n\n'),
+    notes,
+    replaceNotes: true,
+    ...(freshNotes ? { replacePreparedText: true } : {}),
     expectedQuestionCount: officialPyqExpectedTotal({ ...paper, preparedText: nextPrepared }) || paper.expectedQuestionCount,
   })
   if (!saved) return { ok: false, error: 'Could not save the healed paper.' }
@@ -398,7 +504,7 @@ export async function healOfficialPyqGapsFromSavedPdf(paperId, opts = {}) {
   let quality = null
   try {
     const { persistOfficialPyqQualityRun } = await import('./officialPyqLocalQuality.js')
-    quality = persistOfficialPyqQualityRun(paperId)
+    quality = persistOfficialPyqQualityRun(getOfficialPyqPendingPaper(paperId) || saved)
   } catch {
     quality = null
   }
@@ -424,6 +530,8 @@ export async function healOfficialPyqGapsFromSavedPdf(paperId, opts = {}) {
   const remainingFp = officialPyqSavedPdfHealFingerprint(saved.questions)
   const stamped = stampSavedPdfGapHeal(paperId, {
     fingerprint: remainingFp || `cleared:${gapFingerprintBefore || 'none'}`,
+    before: gapFingerprintBefore,
+    counted: true,
     stemsFilled: stemsFilledFinal,
     figuresFilled: figuresFilledFinal,
     stillEmpty,
@@ -507,9 +615,21 @@ export async function maybeAutoHealOfficialPyqGapsFromSavedPdf(paperId, opts = {
 
   autoHealInFlight.add(id)
   try {
+    const scanned = fillGapsFromStoredOcr(paper)
+    const live = getOfficialPyqPendingPaper(id) || scanned.paper || paper
+    if (!listOfficialPyqSavedPdfHealGaps(live.questions).length) {
+      return {
+        ok: true,
+        skipped: false,
+        reason: opts.reason || 'saved-scan',
+        stemsFilled: scanned.stemsFilled,
+        figuresFilled: scanned.figuresFilled,
+        gaps: 0,
+      }
+    }
     const status = await getOfficialPyqOriginalStatus(id).catch(() => null)
     if (!status?.available) {
-      return { ok: true, skipped: true, reason: 'no_stored_pdf', gaps: listOfficialPyqSavedPdfHealGaps(paper.questions).length }
+      return { ok: true, skipped: true, reason: 'no_stored_pdf', gaps: listOfficialPyqSavedPdfHealGaps(live.questions).length }
     }
     if (status.kind && status.kind !== 'pdf') {
       return { ok: true, skipped: true, reason: 'not_pdf', gaps: listOfficialPyqSavedPdfHealGaps(paper.questions).length }

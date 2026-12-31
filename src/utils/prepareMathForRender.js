@@ -1,3 +1,4 @@
+import { memoizeText } from './textMemo.js'
 import { dedupeRepeatedStemPhrase } from './dedupeStemText.js'
 import { repairCorruptedLatexRight, repairMatchArrowLatex } from './latexValidateRepair.js'
 import { rewriteCaptionCommands, rewriteLatexItemLabels, stripMarkdownBoldOutsideMath } from './parseMatchingListDisplay.js'
@@ -231,9 +232,10 @@ export function repairPiecewiseBraceArray(text) {
       `\\begin{cases}${a}\\end{cases}$ and $$${gAssign}\\begin{cases}${b}\\end{cases}$$`,
   )
   // cases brings its own brace, so the "\right." that closed \left\{ goes too.
+  // Braces closed on both sides are a set or matrix that KaTeX already draws.
   s = s.replace(
-    /\\left\s*\\\{\s*\\begin\{array\}\{l+\}([\s\S]*?)\\end\{array\}(?:\s*\\right\s*\.)?/gi,
-    (_, body) => `\\begin{cases}${body}\\end{cases}`,
+    /\\left\s*\\\{\s*\\begin\{array\}\{l+\}((?:(?!\\begin\{array\})[\s\S])*?)\\end\{array\}(?:\s*\\right\s*(\.|\\\}|\\rbrace|\\rangle|[)\]|]|\\[|}]|\\[A-Za-z]+))?/gi,
+    (full, body, close) => (close && close !== '.' ? full : `\\begin{cases}${body}\\end{cases}`),
   )
   // After sanitize: f(x)=$\{$ $$\begin{array}…\end{array}$$
   s = s.replace(
@@ -245,7 +247,7 @@ export function repairPiecewiseBraceArray(text) {
     (_, body) => `=$$\\begin{cases}${body}\\end{cases}$$`,
   )
   s = s.replace(
-    /\\\{\s*\\begin\{array\}\{l+\}([\s\S]*?)\\end\{array\}/gi,
+    /(?<!\\left\s*)\\\{\s*\\begin\{array\}\{l+\}((?:(?!\\begin\{array\})[\s\S])*?)\\end\{array\}(?!\s*\\\})/gi,
     (_, body) => `\\begin{cases}${body}\\end{cases}`,
   )
   s = s.replace(
@@ -853,6 +855,13 @@ export function answerBlanksInMath(text) {
  * @param {{ questionContext?: string, optionLetter?: string }} [opts]
  */
 export function prepareTextForMathTextDisplay(text, opts = {}) {
+  if (typeof text === 'string' && text && opts && !opts.optionLetter) return rememberedPrep(text)
+  return prepareDisplayText(text, opts)
+}
+
+const rememberedPrep = memoizeText((text) => prepareDisplayText(text, {}))
+
+function prepareDisplayText(text, opts = {}) {
   if (!text?.trim()) return text ?? ''
   const raw = String(text).replace(/\uFFFD+/g, '').trim()
   if (raw.length > 24_000) {

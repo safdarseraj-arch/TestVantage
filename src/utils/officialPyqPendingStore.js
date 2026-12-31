@@ -1,3 +1,4 @@
+import { compactOfficialPyqNotes } from './officialPyqNotesCompact.js'
 /**
  * Separate staging bank for official previous-year papers awaiting approval.
  * Never auto-publishes to student PYQ or the main Question Bank.
@@ -6,6 +7,7 @@
 import { getOfficialPyqExamLabel } from '../data/officialPyqSources.js'
 import {
   cleanOfficialPyqQuestionList,
+  keepBookletCleanupOnSave,
   keepDuplicateOptionsRemoved,
   keepPrintedTextOnSave,
 } from './officialPyqFinalCleanup.js'
@@ -1731,6 +1733,7 @@ export function updateOfficialPyqPendingPaper(id, updates) {
     allowPublishedQuestionWrite: _allowPublishedQuestionWrite,
     releaseAdminEditIndexes: _releaseAdminEditIndexes,
     preserveUndo: _preserveUndo,
+    replaceNotes: _replaceNotes,
     ...safeUpdates
   } = updates || {}
   const adminFacts = Object.prototype.hasOwnProperty.call(safeUpdates, 'adminFacts')
@@ -1751,6 +1754,11 @@ export function updateOfficialPyqPendingPaper(id, updates) {
     updates.preserveUndo !== true
   ) {
     nextQuestions = keepDuplicateOptionsRemoved(prev.questions, nextQuestions)
+    nextQuestions = keepBookletCleanupOnSave(
+      prev.questions,
+      nextQuestions,
+      () => getOfficialPyqPendingOcrText(id) || String(prev.preparedText ?? ''),
+    )
     nextQuestions = keepPrintedTextOnSave(
       prev.questions,
       nextQuestions,
@@ -1761,7 +1769,11 @@ export function updateOfficialPyqPendingPaper(id, updates) {
     ? String(safeUpdates.notes ?? '')
     : String(prev.notes ?? '')
   const prevNotes = String(prev.notes ?? '')
-  const keepNotes = prevNotes.length > nextNotes.length ? prevNotes : nextNotes
+  let keepNotes = prevNotes.length > nextNotes.length ? prevNotes : nextNotes
+  if (String(prev.status) === 'pending_review' && (!updates?.status || String(updates.status) === 'pending_review')) {
+    if (updates?.replaceNotes === true && nextNotes) keepNotes = nextNotes
+    keepNotes = compactOfficialPyqNotes(keepNotes)
+  }
   const nextPrepared = Object.prototype.hasOwnProperty.call(safeUpdates, 'preparedText')
     ? String(safeUpdates.preparedText ?? '')
     : String(prev.preparedText ?? '')

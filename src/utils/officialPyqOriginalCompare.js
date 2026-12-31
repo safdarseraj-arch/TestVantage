@@ -138,6 +138,55 @@ export async function uploadOfficialPyqOriginal(paperId, file, fileName) {
 }
 
 /**
+ * Choose the subject PDFs that together make up one uploaded paper.
+ * Separate answer/solution sidecars stay out of the question paper.
+ * @param {File[]} picked @param {any} manifest @param {any} [paper]
+ * @returns {{ files: File[], pictureIds: string[][] } | null}
+ */
+export function officialPyqOriginalParts(picked, manifest, paper) {
+  if (!Array.isArray(picked) || picked.length < 2 || !manifest) return null
+  let entries = Array.isArray(manifest.questionFiles) ? [...manifest.questionFiles] : []
+  entries = entries.filter((e) => !e.hindiOnly)
+  if (manifest.mode === 'questions_plus_solutions') {
+    entries = entries.filter((e) => e.role !== 'solutions')
+  }
+  if (entries.length < 2) return null
+  if (entries.some((e) => !/\.pdf$/i.test(String(picked[e.index]?.name || '')))) return null
+  const main = paper?.exam === 'jee-main' && Number(paper?.year) >= 2025
+  const order = main
+    ? { mathematics: 0, physics: 1, chemistry: 2 }
+    : { physics: 0, chemistry: 1, mathematics: 2 }
+  entries.sort((a, b) => {
+    const ra = order[/** @type {keyof typeof order} */ (a.subjectPart)] ?? 99
+    const rb = order[/** @type {keyof typeof order} */ (b.subjectPart)] ?? 99
+    return ra !== rb ? ra - rb : a.index - b.index
+  })
+  const parts = Array.isArray(manifest.originalParts) ? manifest.originalParts : []
+  return {
+    files: entries.map((e) => picked[e.index]),
+    pictureIds: entries.map((e) => parts.find((p) => p.index === e.index)?.pictureIds || []),
+  }
+}
+
+/** @param {string} paperId @param {File[]} files @param {string[][]} pictureIds */
+export async function uploadOfficialPyqOriginalParts(paperId, files, pictureIds) {
+  const form = new FormData()
+  for (const file of files) form.append('files', file, file.name || 'part.pdf')
+  form.append('picture_ids', JSON.stringify(pictureIds))
+  const res = await fetchWithTimeout(
+    `/api/official-pyq/original/${encodeURIComponent(paperId)}/parts`,
+    { method: 'POST', body: form },
+    undefined,
+    { timeoutMs: UPLOAD_TIMEOUT_MS, timeoutMessage: UPLOAD_TIMEOUT_MESSAGE },
+  )
+  if (!res.ok) throw await readError(res)
+  const stored = await res.json()
+  noteOfficialPyqOriginalAttached(paperId)
+  void keepPaperPicturesLocal(paperId)
+  return stored
+}
+
+/**
  * A newly stored original gives every pending card a fresh Auto-fix try: tries made before it
  * (no page to read, or another file) say nothing about what this file prints (2025 P2 Q35, Q36).
  * `at` stays newer than any Compare report made against the earlier file.

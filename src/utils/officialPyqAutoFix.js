@@ -79,6 +79,9 @@ export const OFFICIAL_PYQ_AUTO_FIX_STRUCTURE_TRIES = 2
 /** Compare retries for a blank box, a collapsed matrix, or a lost determinant. */
 export const OFFICIAL_PYQ_AUTO_FIX_PAGE_TRIES = 2
 
+/** Several failures in a row mean the service is down; waiting on every card would not help. */
+const MAX_ERRORS_IN_ROW = 4
+
 const MCQ_TYPES = /single_correct|multiple_correct|matrix_match/
 
 /** @param {any} card */
@@ -398,6 +401,7 @@ function markAttempt(paperId, index, signatures, info) {
 async function runFreeFallbackRepairs(paperId, out, opts) {
   let paper = getOfficialPyqPendingPaper(paperId)
   if (!paper || String(paper.status) !== 'pending_review') return
+  let cropsChecked = false
   for (const goTo of officialPyqAlertGoTo(paper)) {
     if (opts.signal?.aborted) return
     paper = getOfficialPyqPendingPaper(paperId)
@@ -411,7 +415,8 @@ async function runFreeFallbackRepairs(paperId, out, opts) {
     const footer = originalCropIsPageFooter(card)
     if (!printed && !footer) continue
     try {
-      if (footer) {
+      if (footer && !cropsChecked) {
+        cropsChecked = true
         const { expandCutOriginalOptionCrops } = await import('./officialPyqCutOptionCrops.js')
         await expandCutOriginalOptionCrops(paperId)
       }
@@ -457,6 +462,8 @@ const activeAutoFixes = new Map()
  *   max?: number,
  *   compare?: typeof compareOfficialPyqCardRemote,
  *   storedOnly?: boolean,
+ *   prepared?: boolean,
+ *   repeatPass?: boolean,
  * }} [opts] `storedOnly`: apply only corrections a Compare run already saved; no Gemini, no Mathpix.
  */
 export async function autoFixFlaggedOfficialPyqCards(paperId, opts = {}) {
@@ -488,14 +495,43 @@ async function runAutoFixFlaggedOfficialPyqCards(paperId, opts = {}) {
   if (String(paper.status) !== 'pending_review') {
     return { ok: false, error: 'Auto-fix runs only on a pending paper. Published questions stay locked.' }
   }
+  let prepared = false
   try {
     const { expandCutOriginalOptionCrops } = await import('./officialPyqCutOptionCrops.js')
-    if (await expandCutOriginalOptionCrops(paperId)) {
-      persistOfficialPyqQualityRun(getOfficialPyqPendingPaper(paperId) || paper)
-      paper = getOfficialPyqPendingPaper(paperId) || paper
-    }
+    if (!opts.prepared) prepared = await expandCutOriginalOptionCrops(paperId)
   } catch {
     /* cut-crop expand is local and best-effort */
+  }
+  if (!storedOnly && !opts.prepared) {
+    try {
+      const { cleanOfficialPyqQuestionList } = await import('./officialPyqFinalCleanup.js')
+      const { repairOfficialPyqBookletPictures } = await import('./officialPyqBookletPictures.js')
+      const live = getOfficialPyqPendingPaper(paperId) || paper
+      const scan = getOfficialPyqPendingOcrText(paperId) || String(live.preparedText ?? '')
+      const questions = cleanOfficialPyqQuestionList(live.questions || [], scan)
+      let cleaned = false
+      if (questions !== live.questions) {
+        const changed = questions.map((q, i) => (q !== live.questions[i] ? i : -1)).filter((i) => i >= 0)
+        cleaned = Boolean(updateOfficialPyqPendingPaper(paperId, { questions, releaseAdminEditIndexes: changed }))
+      }
+      cleaned = (await repairOfficialPyqBookletPictures(paperId)) || cleaned
+      prepared = cleaned || prepared
+      if (cleaned) {
+        // Cleanup can add pictures from the original PDF; fit those too.
+        const { expandCutOriginalOptionCrops } = await import('./officialPyqCutOptionCrops.js')
+        await expandCutOriginalOptionCrops(paperId)
+      }
+    } catch {
+      /* local cleanup is best-effort; Compare still checks the remaining errors */
+    }
+  }
+  if (prepared) {
+    try {
+      persistOfficialPyqQualityRun(getOfficialPyqPendingPaper(paperId) || paper)
+    } catch {
+      /* the saved pictures and text stay */
+    }
+    paper = getOfficialPyqPendingPaper(paperId) || paper
   }
   /** @type {{ from: number, to: number, expected: number } | null} */
   let rebuilt = null
@@ -578,13 +614,13 @@ async function runAutoFixFlaggedOfficialPyqCards(paperId, opts = {}) {
   // Empty seats solutions OCR never had: Mathpix the attached original PDF and fill
   // only real gaps (never invent). Auto-fix used to skip this and leave 53/57 forever.
   try {
-    const emptyStems = storedOnly
+    // Reading the whole PDF again is slow and costly, so only the first pass does it.
+    const emptyStems = storedOnly || opts.repeatPass
       ? []
       : listOfficialPyqSavedPdfHealGaps(paper.questions).filter((g) => g.kind === 'empty_stem')
     if (emptyStems.length && String(paper.status) === 'pending_review') {
       onProgress?.(0, 1, 'Auto-fix · Filling empty questions from the original PDF…')
       const pdfHeal = await maybeAutoHealOfficialPyqGapsFromSavedPdf(paperId, {
-        force: true,
         signal,
         reason: 'auto_fix',
         onProgress: (pct, label) =>
@@ -664,6 +700,7 @@ async function runAutoFixFlaggedOfficialPyqCards(paperId, opts = {}) {
   }
   const run = todo.slice(0, Math.max(0, max))
   out.notTried = [...out.notTried, ...todo.slice(run.length)]
+  let errorsInRow = 0
   for (let i = 0; i < run.length; i += 1) {
     if (signal?.aborted) return { ...out, ok: false, aborted: true, error: 'Stopped.' }
     if (String(getOfficialPyqPendingPaper(paperId)?.status || '') !== 'pending_review') {
@@ -879,10 +916,13 @@ async function runAutoFixFlaggedOfficialPyqCards(paperId, opts = {}) {
         : {}),
       ...(hadPageDamage ? { pageTries: (Number(liveCard.autoFix?.pageTries) || 0) + 1 } : {}),
     }
+    // The version Compare saw may differ from the first one after a local repair.
+    const triedNow = [officialPyqAutoFixSignature(liveCard), signature]
     const note = (reason) => {
       out.needsAdmin.push({ goTo, reason })
-      markAttempt(paperId, index, [signature], { outcome: 'needs_admin', reason, ...keyInfo })
+      markAttempt(paperId, index, triedNow, { outcome: 'needs_admin', reason, ...keyInfo })
     }
+    errorsInRow = verdict === 'error' ? errorsInRow + 1 : 0
     if (verdict === 'error') {
       // A timeout or network failure does not use up the card's one try, up to OFFICIAL_PYQ_AUTO_FIX_ERROR_RETRIES runs.
       const errors = (Number(liveCard.autoFix?.errors) || 0) + 1
@@ -891,6 +931,13 @@ async function runAutoFixFlaggedOfficialPyqCards(paperId, opts = {}) {
         markAttempt(paperId, index, [], { outcome: 'error', errors, reason: String(result?.error || '') })
       } else {
         note(`Compare failed ${errors} times: ${result?.error || 'no answer'}`)
+      }
+      if (errorsInRow >= MAX_ERRORS_IN_ROW) {
+        return {
+          ...out,
+          ok: false,
+          error: `Compare with the original PDF failed ${errorsInRow} times in a row (${result?.error || 'no answer'}). Run the quality check later to continue.`,
+        }
       }
       continue
     }
@@ -901,7 +948,7 @@ async function runAutoFixFlaggedOfficialPyqCards(paperId, opts = {}) {
         result?.notFound === true ||
         (Array.isArray(result?.differences) && result.differences.some((d) => d?.kind === 'extra_card'))
       if (!lost && keyOnly.has(goTo) && compared?.printedAnswer === '') {
-        markAttempt(paperId, index, [signature], { outcome: 'no_printed_key', ...keyInfo })
+        markAttempt(paperId, index, triedNow, { outcome: 'no_printed_key', ...keyInfo })
         const rechecked = recheckOfficialPyqCardQuality(paperId, index)
         if ((rechecked?.localQuality?.failedGoTo || []).map(Number).includes(goTo)) out.stillFlagged.push(goTo)
         continue

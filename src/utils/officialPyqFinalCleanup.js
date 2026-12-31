@@ -3,6 +3,16 @@
  * Removes only text proved to be extra; never invents question content.
  */
 import {
+  bookletKey,
+  bookletMatchListFix,
+  bookletScanIsOneFile,
+  plainPercentOutsideMath,
+  restoreBookletCardFromScan,
+  withoutBookletAdvertisements,
+} from './officialPyqBookletCleanup.js'
+import { withoutRepeatedPictureCaption } from './officialPyqMainSitting.js'
+import { withoutRepeatedPictures } from './officialPyqCombinedPages.js'
+import {
   gluedOptionsSplit,
   stemWithoutOwnOptionLines,
   stemWithoutPrintedNumber,
@@ -17,6 +27,32 @@ export function officialPyqCleanupProtected(q) {
   return q.adminEdited === true && !String(q.editSource ?? '').startsWith('auto_')
 }
 
+/** The same picture link written twice in one field is shown twice. Keep the first. */
+/** "$\\&" broken across lines before a structure code. */
+function withBrokenStructureJoins(text) {
+  const s = String(text ?? '')
+  return s.includes('<$smiles>') ? s.replace(/\$\\&\s*<\$smiles>/g, '&\n<smiles>').replace(/<\$smiles>/g, '<smiles>') : s
+}
+
+function withoutRepeatedPicture(value, scan = false) {
+  if (String(value ?? '').includes('/original/crops/')) {
+    const once = withoutRepeatedPictures(value, { scan })
+    if (once !== value) return once
+  }
+  const text = String(value ?? '')
+  if (!text) return text
+  const seen = new Set()
+  const pic = /\\includegraphics(?:\[[^\]]*\])?\{([^}]+)\}|!\[[^\]]*\]\(([^)]+)\)/g
+  const next = text.replace(pic, (full, a, b) => {
+    const url = String(a || b || '')
+    if (!url || seen.has(url)) return url ? '' : full
+    seen.add(url)
+    return full
+  })
+  if (next === text) return text
+  return next.replace(/[ \t]+\n/g, '\n').replace(/\n{3,}/g, '\n\n').trim()
+}
+
 function equivalent(text) {
   return String(text ?? '')
     .replace(/\\(?:rightarrow|longrightarrow|to)\b/g, '→')
@@ -28,7 +64,7 @@ function equivalent(text) {
 }
 
 const TRAILING_OPTION_RE =
-  /^\s*(?:\\item\s*\[\s*\(?\s*([A-D])\s*\.?\s*\)?\s*\]|\(\s*([A-D])\s*\)|\[\s*([A-D])\s*\])\s*(.+?)\s*$/
+  /^\s*(?:\\item\s*\[\s*\(?\s*([A-D1-4])\s*\.?\s*\)?\s*\]|\(\s*([A-D1-4])\s*\)|\[\s*([A-D1-4])\s*\])\s*(.+?)\s*$/
 
 /** Remove a trailing copy of saved options, including a single leftover option line. */
 function withoutTrailingDuplicateOptions(q) {
@@ -47,10 +83,11 @@ function withoutTrailingDuplicateOptions(q) {
     }
     const m = line.match(TRAILING_OPTION_RE)
     if (!m) break
-    const index = (m[1] || m[2] || m[3]).charCodeAt(0) - 65
+    const label = m[1] || m[2] || m[3]
+    const index = /[1-4]/.test(label) ? Number(label) - 1 : label.charCodeAt(0) - 65
     if (index >= previous) break
-    const body = equivalent(m[4])
-    if (!body || body !== equivalent(options[index])) break
+    const body = bookletKey(equivalent(m[4]))
+    if (!body || body !== bookletKey(equivalent(options[index]))) break
     previous = index
     removed += 1
     end -= 1
@@ -96,6 +133,39 @@ function withoutPublisherLines(text) {
   return out || s
 }
 
+/** Show a LaTeX figure wrapper as the picture itself, keeping a descriptive caption as plain text. */
+function withoutFigureWrappers(text) {
+  const s = String(text ?? '')
+  if (!s.includes('\\begin{figure')) return text
+  return s.replace(
+    /\\begin\{figure\*?\}(?:\[[^\]]*\])?\s*(?:\\centering\s*)?(\\includegraphics(?:\[[^\]]*\])?\{[^}]+\})\s*(?:\\caption\{([^{}]*(?:\{[^{}]*\}[^{}]*)*)\}\s*)?\\end\{figure\*?\}/g,
+    (_full, picture, caption) => {
+      const c = String(caption ?? '').trim()
+      // A lone label such as (S) is printed inside the chemical drawing itself.
+      if (!c || /^\(\s*[A-Z]\s*\)$/.test(c)) return picture
+      return `${picture}\n${c}`
+    },
+  )
+}
+
+/** Remove an immediately repeated labelled statement ("E. …" twice). */
+function withoutRepeatedStatements(text) {
+  const lines = String(text ?? '').split('\n')
+  const out = []
+  let previous = ''
+  let changed = false
+  for (const line of lines) {
+    const t = line.trim()
+    if (t && t.length >= 20 && /^(?:[A-E][.)]|\([A-E]\))\s+/.test(t) && t === previous) {
+      changed = true
+      continue
+    }
+    if (t) previous = t
+    out.push(line)
+  }
+  return changed ? out.join('\n') : text
+}
+
 function normalizeMatchingSeparators(option) {
   const s = String(option ?? '')
   const pair = /\(?[P-T]\)?\s*(?:→|->|\\rightarrow|\\to|[-–])\s*\(?[1-5P-T]\)?/
@@ -111,7 +181,7 @@ function normalizeMatchingSeparators(option) {
  */
 export function cleanOfficialPyqKnownLeftovers(q, ocr = '') {
   if (officialPyqCleanupProtected(q)) return q
-  let next = q
+  let next = restoreBookletCardFromScan(q, ocr)
   const set = (key, value) => {
     if (value !== next[key]) next = { ...next, [key]: value }
   }
@@ -121,12 +191,28 @@ export function cleanOfficialPyqKnownLeftovers(q, ocr = '') {
     text = withoutTrailingDuplicateOptions({ ...next, text })
     text = stemWithoutScanPlaceholders(text) || text
     text = withoutPublisherLines(text)
+    if (text.includes('/original/crops/')) text = withoutRepeatedPictures(text)
+    text = withoutBookletAdvertisements(text, ocr) || text
+    if (Array.isArray(next.options) && next.options.length >= 2 && next.options.every((o) => String(o ?? '').trim())) {
+      text = text.replace(/\n[ \t]*(?:\*\*)?Options?(?:\*\*)?[ \t]*:?[ \t]*$/i, '').trimEnd() || text
+    }
+    text = text.replace(/^[ \t]*\\item\s*\[\s*([A-E])\s*[.)]?\s*\][ \t]*/gm, '$1. ')
+    text = withoutRepeatedStatements(text)
+    text = plainPercentOutsideMath(text)
     text = withSpaceAfterComma(text) || text
     text = withGluedWordsSplit(text, ocr) || text
     set('text', text)
   }
-  for (const key of ['passageText', 'solution']) {
-    if (typeof next[key] === 'string' && next[key]) set(key, withoutPublisherLines(next[key]))
+  for (const key of ['passageText', 'solution', 'solutionInstitute']) {
+    if (typeof next[key] === 'string' && next[key]) {
+      let value = key === 'solutionInstitute' ? next[key] : withoutPublisherLines(next[key])
+      value = withoutBookletAdvertisements(value, ocr)
+      value = withoutFigureWrappers(value)
+      value = withBrokenStructureJoins(value)
+      value = withoutRepeatedPicture(value, value.includes('mathpix') && value.includes('/original/crops/') && bookletScanIsOneFile(ocr, value))
+      if (key === 'solution' || key === 'solutionInstitute') value = withoutRepeatedPictureCaption(value)
+      set(key, value)
+    }
   }
   if (Array.isArray(next.options)) {
     const split = splitLabelledOptions(next) || gluedOptionsSplit(next)
@@ -134,6 +220,8 @@ export function cleanOfficialPyqKnownLeftovers(q, ocr = '') {
     const options = next.options.map((o) => {
       if (typeof o !== 'string' || !o) return o
       let out = withoutPublisherLines(o)
+      out = withoutBookletAdvertisements(out, ocr) || out
+      out = plainPercentOutsideMath(out)
       out = normalizeMatchingSeparators(out)
       return out
     })
@@ -155,7 +243,10 @@ export function keepDuplicateOptionsRemoved(previous, incoming) {
     if (!q || officialPyqCleanupProtected(q) || typeof q.text !== 'string') return q
     const before = q.id ? byId.get(String(q.id)) : previous[i]
     if (!before || before.text === q.text || typeof before.text !== 'string') return q
-    const text = withoutTrailingDuplicateOptions(q)
+    let text = withoutTrailingDuplicateOptions(q)
+    if (text === q.text && /Options?[ \t*:]*$/i.test(q.text)) {
+      text = q.text.replace(/\n[ \t]*(?:\*\*)?Options?(?:\*\*)?[ \t]*:?[ \t]*$/i, '').trimEnd()
+    }
     if (text === q.text) return q
     // Only preserve a clean version of the same question.
     if (before.text.trim() !== text.trim()) return q
@@ -257,6 +348,65 @@ export function keepPrintedTextOnSave(previous, incoming, getOcr) {
   return changed ? out : incoming
 }
 
+/** True when an incoming field is the saved printed-structure field written back as SMILES. */
+function sameExceptPrintedStructures(before, incoming) {
+  if (!/<smiles>/i.test(incoming) || !before.includes('/api/official-pyq/original/crops/')) return false
+  const token = '\u0000'
+  const a = before.replace(/\\includegraphics\{\/api\/official-pyq\/original\/crops\/[^}]+\}/g, token)
+  const b = incoming.replace(/<smiles>[\s\S]*?<\/smiles>(?:\s*<smiles>[\s\S]*?<\/smiles>)*/gi, token)
+  return a.trim() === b.trim()
+}
+
+/**
+ * Later automatic saves must not bring back advertisements or drop restored opening quantities.
+ * @param {any[]} previous @param {any[]} incoming @param {() => string} getOcr
+ */
+export function keepBookletCleanupOnSave(previous, incoming, getOcr) {
+  if (!Array.isArray(previous) || !Array.isArray(incoming)) return incoming
+  const byId = new Map(previous.filter((q) => q?.id).map((q) => [String(q.id), q]))
+  let ocr = null
+  const scan = () => {
+    if (ocr === null) ocr = String(getOcr() || '')
+    return ocr
+  }
+  let changed = false
+  const out = incoming.map((q) => {
+    if (!q || officialPyqCleanupProtected(q) || !q.id) return q
+    const before = byId.get(String(q.id))
+    if (!before || before === q) return q
+    let next = q
+    for (const key of ['text', 'passageText', 'solution', 'solutionInstitute']) {
+      if (typeof q[key] !== 'string' || !q[key] || q[key] === before[key]) continue
+      const cleaned = withoutBookletAdvertisements(q[key], scan())
+      if (cleaned !== q[key] && cleaned) next = { ...next, [key]: cleaned }
+    }
+    // An older copy of the same card must not replace printed structures with scan codes.
+    for (const key of ['text', 'solution', 'solutionInstitute']) {
+      if (typeof next[key] === 'string' && typeof before[key] === 'string' && next[key] !== before[key]) {
+        if (sameExceptPrintedStructures(before[key], next[key])) next = { ...next, [key]: before[key] }
+      }
+    }
+    if (Array.isArray(next.options) && Array.isArray(before.options) && next.options.length === before.options.length) {
+      const options = next.options.map((o, i) =>
+        typeof o === 'string' && typeof before.options[i] === 'string' && sameExceptPrintedStructures(before.options[i], o)
+          ? before.options[i]
+          : o,
+      )
+      if (options.some((o, i) => o !== next.options[i])) next = { ...next, options }
+    }
+    if (typeof next.text === 'string' && typeof before.text === 'string' && next.text !== before.text) {
+      const lead = before.text.match(/^(\d+(?:\.\d+)?)\s+([\s\S]+)$/)
+      if (lead && lead[2].trim() === next.text.trim()) {
+        const restored = restoreBookletCardFromScan(next, scan())
+        if (restored.text !== next.text) next = { ...next, text: restored.text }
+      }
+    }
+    if (next !== q) changed = true
+    return next
+  })
+  return changed ? out : incoming
+}
+
 /** @param {any[]} questions @param {string} [ocr] */
 export function cleanOfficialPyqQuestionList(questions, ocr = '') {
   if (!Array.isArray(questions)) return questions
@@ -274,6 +424,9 @@ export function officialPyqKnownLeftoverReason(q, ocr = '') {
   if (!q || officialPyqCleanupProtected(q)) return ''
   const next = cleanOfficialPyqKnownLeftovers(q, ocr)
   if (next === q) return ''
+  if (next.text !== q.text && /^\s*Match\b/i.test(String(q.text ?? '')) && bookletMatchListFix(q, ocr)) {
+    return 'The List-I / List-II rows on this card are incomplete or out of shape; they are put back from the scan'
+  }
   if (next.text !== q.text && stemWithoutPrintedNumber(q, ocr)) {
     return 'The card text starts with its printed question number'
   }

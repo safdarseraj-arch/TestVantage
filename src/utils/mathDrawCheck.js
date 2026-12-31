@@ -1,3 +1,4 @@
+import { memoizeText } from './textMemo.js'
 import katex from 'katex'
 import { convertLatexTabularToArray } from './latexTabularDisplay.js'
 import { prepareTextForMathTextDisplay } from './prepareMathForRender.js'
@@ -24,8 +25,14 @@ export function repairGreatestIntegerBracketsInMath(text) {
  * @returns {string}
  */
 export function mathDrawFailure(text) {
-  let raw = String(text ?? '')
-  if (!raw.trim()) return ''
+  const raw = String(text ?? '')
+  return raw.trim() ? rememberedFailure(raw) : ''
+}
+
+const rememberedFailure = memoizeText((text) => findMathDrawFailure(text))
+
+function findMathDrawFailure(text) {
+  let raw = text
   // MathText draws its own reaction-align blocks; "2<P<8" in math is not a <p> tag.
   const htmlLeft = raw.replace(/<div class="reaction-align"[\s\S]*?<\/div>/gi, ' ')
   if (/<(?:div|table|span|br|p|td|tr)(?:\s[^<>]*)?\/?>/i.test(htmlLeft)) return 'raw HTML'
@@ -71,10 +78,17 @@ export function mathDrawFailure(text) {
   return ''
 }
 
+const rememberedDraw = memoizeText((key) => katexDrawsNow(key.slice(1), key[0] === '1'), { max: 8000 })
+
 function katexDraws(latex, displayMode) {
+  return rememberedDraw((displayMode ? '1' : '0') + latex)
+}
+
+function katexDrawsNow(latex, displayMode) {
   try {
     const html = katex.renderToString(latex, {
       throwOnError: false,
+      output: 'html',
       displayMode: Boolean(displayMode),
       strict: 'ignore',
     })

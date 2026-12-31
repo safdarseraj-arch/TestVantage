@@ -1,3 +1,5 @@
+import { memoizeText } from './textMemo.js'
+import { bookletKey, bookletMatchListFix, letteredListBeforeNumberedOptions, withoutBookletAdvertisements } from './officialPyqBookletCleanup.js'
 /**
  * A coaching institute's solutions PDF (Allen, Resonance, FIITJEE…) added to an Official PYQ paper.
  * Read with Mathpix like an answer file; the PDF is kept on the helper beside the original.
@@ -1116,6 +1118,12 @@ function instituteStemOnlyText(questionText, options) {
  * @param {unknown} ocr
  */
 export function ocrLooksLikeInstituteSolutionsBooklet(ocr) {
+  return rememberedBookletLook(String(ocr ?? ''))
+}
+
+const rememberedBookletLook = memoizeText((ocr) => looksLikeBooklet(ocr), { max: 6 })
+
+function looksLikeBooklet(ocr) {
   const s = String(ocr ?? '')
   if (s.length < 400) return false
   const ans = (s.match(/\bAns\.?\b/gi) || []).length
@@ -1240,9 +1248,10 @@ export function maybeRebuildPendingFromSolutionsOcr(paperId, opts = {}) {
 function cardFromInstituteEntry(rawEntry, n, paper, key = '', slot = 0) {
   const entry = { ...rawEntry, question: relabelLetteredListIRows(rawEntry?.question) }
   const numerical = paper.exam === 'jee-main' ? jeeMainIsNumerical(n, paper) : false
-  let rawOptions = numerical ? [] : instituteOptionsOf(entry.question) || []
-  let text = ''
-  if (!numerical) {
+  const listed = paper.exam === 'jee-main' && !numerical ? letteredListBeforeNumberedOptions(rawEntry?.question) : null
+  let rawOptions = numerical ? [] : listed ? listed.options : instituteOptionsOf(entry.question) || []
+  let text = listed ? listed.stem : ''
+  if (!numerical && !listed) {
     const figures = unlabeledFigureOptions(entry.question)
     if (figures && rawOptions.filter((o) => String(o ?? '').trim()).length < 2) {
       rawOptions = figures.options
@@ -1263,6 +1272,7 @@ function cardFromInstituteEntry(rawEntry, n, paper, key = '', slot = 0) {
   }
   const mappedOptions = rawOptions.map((o) =>
     String(o ?? '')
+      .replace(/\s*\\item\s*\[\s*\]\s*(?:\\(?:begin|end)\{(?:itemize|enumerate)\}\s*)?$/i, '')
       .replace(/\\end\{(?:itemize|enumerate)\}\s*$/i, '')
       .replace(/\\begin\{(?:itemize|enumerate)\}\s*$/i, '')
       .trim(),
@@ -1491,6 +1501,9 @@ function sameBookletQuestion(have, want) {
 
 function stemPlainLength(text) {
   return String(text ?? '')
+    .replace(/<smiles>[\s\S]*?<\/smiles>/gi, ' ')
+    .replace(/\\(?:left|right|mathrm|mathbf|text)\b/g, '')
+    .replace(/[$${}]/g, '')
     .replace(/!\[[^\]]*\]\([^)]*\)|\\includegraphics(?:\[[^\]]*\])?\{[^}]*\}|https?:\/\/\S+/gi, ' ')
     .replace(/\s+/g, ' ')
     .trim().length
@@ -1512,7 +1525,29 @@ function keepBookletCardFigures(built, cur) {
     next.options = built.options.map((opt, i) => keepOriginalPageFigures(opt, cur.options[i]))
   }
   if (cur.solution) next.solution = keepOriginalPageFigures(built.solution, cur.solution)
+  if (cur.solutionInstitute && next.solutionInstitute) {
+    next.solutionInstitute = keepOriginalPageFigures(next.solutionInstitute, cur.solutionInstitute)
+  }
+  // The same pictures keep their warnings and repair history.
+  for (const key of ['figureCropCut', 'optionCropCut', 'footerCropUrls', 'footerSafeCropUrls', 'autoFix', 'pageAnswerKey']) {
+    if (cur[key] !== undefined && next[key] === undefined) next[key] = cur[key]
+  }
   return next
+}
+
+const optionBody = (o) =>
+  bookletKey(String(o ?? '').replace(/\\item\s*\[\s*\]/g, '').replace(/\\(?:dfrac|tfrac)\b/g, '\\frac'))
+    .replace(/\\(?:circ|degree)\b|°/g, 'deg')
+    .replace(/[^a-z0-9+\-.=<>/]/g, '')
+
+/** Numbers and formulas have no long words, so compare their characters. */
+function sameOptionBodies(have, want) {
+  const a = (Array.isArray(have) ? have : []).map(optionBody)
+  const b = (Array.isArray(want) ? want : []).map(optionBody)
+  const pairs = b.map((body, i) => [a[i] || '', body]).filter(([, body]) => body)
+  if (pairs.length < 2) return false
+  const close = pairs.filter(([x, y]) => x && (x === y || (Math.min(x.length, y.length) >= 3 && (x.includes(y) || y.includes(x)))))
+  return close.length >= Math.ceil(pairs.length / 2)
 }
 
 const BOOKLET_LATEX_WORDS = new Set([
@@ -1625,8 +1660,10 @@ export function realignOfficialPyqCardsFromInstituteOcr(paperId, opts = {}) {
     const wantStem = instituteStemOnly(entry.question) || String(entry.question || '')
     const haveStem = String(cur?.text ?? '')
     const placeholder = !cur || isOfficialPyqPlaceholder(cur) || !haveStem.trim()
-    const headHit = sameBookletQuestion(haveStem, wantStem)
+    const listsSettled = !placeholder && Boolean(haveStem) && bookletMatchListFix(cur, ocr) === haveStem
+    const headHit = listsSettled || sameBookletQuestion(haveStem, wantStem)
     const truncated =
+      !listsSettled &&
       stemPlainLength(wantStem) > stemPlainLength(haveStem) + 40 &&
       stemPlainLength(haveStem) >= 24 &&
       bookletHead(wantStem).startsWith(bookletHead(haveStem).slice(0, 18))
@@ -1645,9 +1682,18 @@ export function realignOfficialPyqCardsFromInstituteOcr(paperId, opts = {}) {
       (Array.isArray(opts) ? opts : [])
         .map((o) => String(o ?? '').replace(/\\includegraphics[\s\S]*?\}|!\[[^\]]*\]\([^)]*\)|https?:\/\/\S+/g, ' '))
         .join(' ')
+    // Picture choices cut from the page stand in for the scan's pictures or structure codes.
+    const drawnChoices =
+      headHit &&
+      filledOpts >= 4 &&
+      filledOpts === builtOpts &&
+      cur.options.every((o) => /\/original\/crops\//.test(String(o ?? ''))) &&
+      built.options.every((o) => /<smiles\b|cdn\.mathpix\.com|\/original\/crops\//i.test(String(o ?? '')))
     const wrongOpts =
+      !drawnChoices &&
       builtOpts >= 3 &&
       filledOpts >= 1 &&
+      !sameOptionBodies(cur?.options, built.options) &&
       bookletOverlap(optWords(cur?.options), optWords(built.options)) < 0.34 &&
       bookletOverlap(optWords(built.options), optWords(cur?.options)) < 0.34
     // List-I rows taken from another question (2024 P1 Math Q16 showed Q14's matrices rows).
@@ -1697,10 +1743,12 @@ export function realignOfficialPyqCardsFromInstituteOcr(paperId, opts = {}) {
         (s.match(/\/original\/crops\//g) || []).length,
       )
     }
-    const builtSolFigs = pictureMarks(built.solution)
+    const builtSolFigs = pictureMarks(withoutBookletAdvertisements(String(built.solution ?? ''), ocr))
     const haveSolFigs = pictureMarks(cur?.solution)
-    const missingSolFigs = builtSolFigs >= 1 && haveSolFigs < builtSolFigs
-    const builtStemFigs = pictureMarks(`${built.text}\n${(built.options || []).join('\n')}`)
+    // The whole printed solution already shows every drawing in it.
+    const wholePrintedSol = haveSolFigs >= 1 && /printed_solution=1/.test(String(cur?.solution ?? ''))
+    const missingSolFigs = !wholePrintedSol && builtSolFigs >= 1 && haveSolFigs < builtSolFigs
+    const builtStemFigs = pictureMarks(withoutBookletAdvertisements(`${built.text}\n${(built.options || []).join('\n')}`, ocr))
     const haveStemFigs = pictureMarks(`${haveStem}\n${(Array.isArray(cur?.options) ? cur.options : []).join('\n')}`)
     const missingStemFigs = builtStemFigs > haveStemFigs
     const storedSol = String(cur?.solution ?? '')
@@ -1720,9 +1768,12 @@ export function realignOfficialPyqCardsFromInstituteOcr(paperId, opts = {}) {
         printedKey.endsWith(storedHead) &&
         printedKey.length - storedHead.length <= 2)
     const solOverlap = bookletOverlap(storedSol, bookletSol)
+    // Working made only of formulas has no words to compare.
+    const comparable = bookletWords(storedSol).length > 0 && bookletWords(bookletSol).length > 0
     const wrongSol =
       bookletSol.trim().length > 24 &&
       storedSol.trim().length > 12 &&
+      comparable &&
       solOverlap < 0.25
     const replace =
       placeholder ||
@@ -1805,6 +1856,10 @@ export function realignOfficialPyqCardsFromInstituteOcr(paperId, opts = {}) {
       if (prepared) {
         const base = questions[slot - 1] || cur
         const solution = keepOriginalPageFigures(prepared, base?.solution)
+        const bare = (s) => String(s ?? '').replace(/[\s$]/g, '')
+        // Only the spacing or dollar marks differ: rewriting it starts the same loop again.
+        if (!missingSol && bare(solution) === bare(base?.solution)) continue
+        if (!missingSol && !wrongSol && !truncatedHead && !missingSolFigs && base?.solutionInstitute === solution) continue
         const next = {
           ...base,
           solution,

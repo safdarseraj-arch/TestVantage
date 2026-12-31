@@ -433,6 +433,9 @@ export function factsForPaper(paper) {
     const facts = adminFactsToPaperFacts(adminFactsMatchingScan(paper.adminFacts, paper.preparedText))
     if (facts) return facts
   }
+  if (paper?.paperFacts?.known) return paper.paperFacts
+  const rebuilt = buildPaperFacts(paper?.preparedText)
+  if (rebuilt?.known) return rebuilt
   return paper?.paperFacts || null
 }
 

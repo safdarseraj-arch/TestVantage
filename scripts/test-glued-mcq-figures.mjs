@@ -408,7 +408,7 @@ assert.equal(
   'Q75 stem stays prose-only when options already hold the drawings',
 )
 
-// S1 Q63: four distinct arenium SMILES must win over original page crops (pairRe gap fill).
+// S1 Q63: distinct printed option crops stay; scan SMILES would only raise a structure alert.
 const q63Ocr = [
   '63. The arenium ion which is not involved in the bromination of Aniline is ____.',
   '(1)',
@@ -435,8 +435,8 @@ const q63Fixed = preferOcrSmilesOverBadOptionCrops(
   },
   q63Ocr,
 )
-assert.equal(q63Fixed.options.filter((o) => /<smiles>/i.test(String(o))).length, 4, 'Q63 prefers four OCR SMILES')
-assert.match(String(q63Fixed.options[2]), /NC1=CC=CC\(Br\)\[CH\+\]1/)
+assert.equal(q63Fixed.options.filter((o) => /original\/crops\//i.test(String(o))).length, 4, 'Q63 keeps the printed option crops')
+assert.equal(q63Fixed.options[2], q63Crops[2])
 
 // Q78: bare stem crop → cyclohexene SMILES, not an earlier enol SMILES from a wide OCR window.
 const q78Ocr = [
@@ -493,8 +493,8 @@ const s1Q76Prefer = preferOcrSmilesOverBadOptionCrops(
   { text: s1Q76Stem, options: s1Q76Crops, printedNumber: 76 },
   s1Q76Ocr,
 )
-assert.equal(s1Q76Prefer.options.filter((o) => /<smiles>/i.test(String(o))).length, 4, 'S1 Q76 prefers OCR SMILES over Compare crops')
-assert.match(String(s1Q76Prefer.options[3]), /CC\(Br\)c1cccc\(O\)c1/)
+assert.equal(s1Q76Prefer.options.filter((o) => /original\/crops\//i.test(String(o))).length, 4, 'S1 Q76 keeps the printed option crops')
+assert.equal(s1Q76Prefer.options[3], s1Q76Crops[3])
 const s1Q76Shown = officialPyqCardAsShown(
   {
     text: s1Q76Stem,
@@ -506,7 +506,7 @@ const s1Q76Shown = officialPyqCardAsShown(
   },
   s1Q76Ocr,
 )
-assert.equal(s1Q76Shown.options.filter((o) => /<smiles>/i.test(String(o))).length, 4, 'S1 Q76 asShown shows SMILES options')
+assert.equal(s1Q76Shown.options.filter((o) => /original\/crops\//i.test(String(o))).length, 4, 'S1 Q76 keeps the printed option crops')
 assert.match(String(s1Q76Shown.text), /s1-76-stem\.jpg/, 'S1 Q76 stem keeps the reaction figure')
 assert.doesNotMatch(String(s1Q76Shown.text), /s1-76-sol/, 'S1 Q76 stem never pulls Sol. figures')
 
@@ -568,8 +568,8 @@ const s1Q78Prefer = preferOcrSmilesOverBadOptionCrops(
   { text: s1Q78Stem, options: s1Q78Crops, printedNumber: 78 },
   s1Q78Ocr,
 )
-assert.equal(s1Q78Prefer.options.filter((o) => /<smiles>/i.test(String(o))).length, 4, 'S1 Q78 prefers OCR SMILES over Compare crops')
-assert.match(String(s1Q78Prefer.options[3]), /CCc1ccccc1/)
+assert.equal(s1Q78Prefer.options.filter((o) => /original\/crops\//i.test(String(o))).length, 4, 'S1 Q78 keeps the printed option crops')
+assert.equal(s1Q78Prefer.options[3], s1Q78Crops[3])
 const s1Q78Shown = officialPyqCardAsShown(
   {
     text: s1Q78Stem,
@@ -581,7 +581,7 @@ const s1Q78Shown = officialPyqCardAsShown(
   },
   s1Q78Ocr,
 )
-assert.equal(s1Q78Shown.options.filter((o) => /<smiles>/i.test(String(o))).length, 4, 'S1 Q78 asShown shows SMILES options')
+assert.equal(s1Q78Shown.options.filter((o) => /original\/crops\//i.test(String(o))).length, 4, 'S1 Q78 keeps the printed option crops')
 assert.match(String(s1Q78Shown.text), /s1-78-stem\.jpg/, 'S1 Q78 stem keeps the multistep scheme')
 assert.doesNotMatch(String(s1Q78Shown.text), /s1-78-sol/, 'S1 Q78 stem never pulls Sol. figures')
 

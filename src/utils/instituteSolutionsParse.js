@@ -1,3 +1,4 @@
+import { memoizeText } from './textMemo.js'
 /**
  * Solutions PDFs from coaching institutes (Allen, Resonance, FIITJEE…), as Mathpix reads them:
  * every question is printed again with its options, then "Ans. (B)" / "Answer: 2.25" and
@@ -714,6 +715,12 @@ export function peelGluedNextPassageFromSolution(solution, nextPassage) {
 }
 
 export function cleanInstituteSolutionBody(text) {
+  return rememberedSolutionBody(String(text ?? ''))
+}
+
+const rememberedSolutionBody = memoizeText((text) => cleanSolutionBody(text), { max: 1000 })
+
+function cleanSolutionBody(text) {
   let s = String(text ?? '')
   if (!s.trim()) return ''
   const rawDraws = !mathDrawFailure(s)

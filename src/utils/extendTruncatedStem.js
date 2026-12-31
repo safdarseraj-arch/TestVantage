@@ -1,3 +1,4 @@
+import { memoizeText as rememberText } from './textMemo.js'
 /**
  * Shared paper-quality heal for EVERY TestVantages upload (Question Bank Convert,
  * Official PYQ, Word/PDF/JSON/CSV, Mathpix split). All years: JEE Main, Advanced, NEET.
@@ -385,7 +386,16 @@ function indexIgnoreMathWs(haystack, needle) {
     .trim()
   if (want.length < 10) return -1
   const raw = String(haystack ?? '')
-  const limit = Math.min(raw.length, INDEX_IGNORE_MAX)
+  const { folded, map } = rememberedFoldIndex(raw.length > INDEX_IGNORE_MAX ? raw.slice(0, INDEX_IGNORE_MAX) : raw)
+  const at = folded.indexOf(want)
+  if (at < 0) return -1
+  return map[at] ?? -1
+}
+
+const rememberedFoldIndex = rememberText((raw) => foldWithIndex(raw), { max: 200, maxChars: 400_000 })
+
+function foldWithIndex(raw) {
+  const limit = raw.length
   const parts = []
   const map = []
   let lastSpace = false
@@ -403,9 +413,7 @@ function indexIgnoreMathWs(haystack, needle) {
     parts.push(ch)
     map.push(i)
   }
-  const at = parts.join('').indexOf(want)
-  if (at < 0) return -1
-  return map[at] ?? -1
+  return { folded: parts.join(''), map }
 }
 
 /**
@@ -1126,8 +1134,15 @@ function probeIsGenericMatch(probe) {
   return /^match each/i.test(s) && s.length < 56
 }
 
+const rememberedProbeFold = rememberText((x) => foldProbe(x))
+
 function foldStemProbeText(x) {
-  return String(x ?? '')
+  const t = String(x ?? '')
+  return t ? rememberedProbeFold(t) : ''
+}
+
+function foldProbe(x) {
+  return x
     .replace(/\\includegraphics[\s\S]*?(?:\}|$)/gi, ' ')
     .replace(/!\[[^\]]*\]\([^)]+\)/g, ' ')
     .replace(/\$+/g, '')

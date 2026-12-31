@@ -304,7 +304,7 @@ await test('new pending papers: the panel runs auto-fix on its own and upload st
   const page = readFileSync(new URL('../src/pages/OfficialPyqPending.jsx', import.meta.url), 'utf8')
   const upload = page.indexOf('uploadOfficialPyqOriginal(paper.id, file)')
   assert.ok(upload > 0)
-  assert.match(page.slice(upload - 200, upload), /await import\('\.\.\/utils\/officialPyqOriginalCompare\.js'\)/)
+  assert.match(page.slice(upload - 500, upload), /await import\('\.\.\/utils\/officialPyqOriginalCompare\.js'\)/)
   assert.ok(page.indexOf('openOfficialPaper(paper)', upload) > upload)
 })
 await test('a Gemini timeout does not use up the try: the next run asks again, the second failure goes to the admin', async () => {

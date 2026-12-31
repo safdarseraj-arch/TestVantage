@@ -15,7 +15,7 @@ import {
  * @param {string} paperId
  * @param {any} draft
  */
-export function confirmOfficialPyqPaperFacts(paperId, draft) {
+export function confirmOfficialPyqPaperFacts(paperId, draft, confirmedBy = 'admin') {
   const paper = getOfficialPyqPendingPaper(paperId)
   if (!paper) return { ok: false, errors: ['Paper not found.'] }
   if (String(paper.status) === 'published') {
@@ -27,7 +27,7 @@ export function confirmOfficialPyqPaperFacts(paperId, draft) {
   const { errors } = validateAdminFacts(draft)
   if (errors.length) return { ok: false, errors }
   const { readFromPaper: _read, readNotes: _notes, ...kept } = draft || {}
-  const admin = { ...kept, version: ADMIN_FACTS_VERSION, confirmedAt: Date.now(), confirmedBy: 'admin' }
+  const admin = { ...kept, version: ADMIN_FACTS_VERSION, confirmedAt: Date.now(), confirmedBy: confirmedBy || 'admin' }
   const ocr = getOfficialPyqPendingOcrText(paperId) || String(paper.preparedText ?? '')
   const before = Array.isArray(paper.questions) ? paper.questions.length : 0
   const { questions, facts } = applyAdminFactsToQuestions(paper.questions, admin, ocr)

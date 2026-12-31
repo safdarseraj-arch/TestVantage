@@ -1,3 +1,4 @@
+import { memoizeText as rememberText } from './textMemo.js'
 /** Shared: remove question stem / next-question text accidentally stored in an MCQ option. */
 
 import { keepStructuredQuestionLines, restoreVerticalStatisticListLines } from './repairMatrixStem.js'
@@ -499,8 +500,14 @@ export function stripStemLeakFromOptions(options, stem) {
   })
 }
 
+const rememberedRepeatFold = rememberText((t) => foldRepeat(t))
+
 function foldStemRepeat(text) {
-  return String(text ?? '')
+  return rememberedRepeatFold(String(text ?? ''))
+}
+
+function foldRepeat(t) {
+  return t
     .replace(/<smiles>[\s\S]*?<\/smiles>/gi, ' ')
     .replace(/\$+/g, '')
     .replace(/\\[A-Za-z]+/g, ' ')

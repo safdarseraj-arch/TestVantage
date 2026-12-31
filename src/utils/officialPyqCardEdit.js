@@ -1,3 +1,4 @@
+import { mainMatchListsText } from './mainMatchLists.js'
 /**
  * Admin "Edit question" on a PENDING Official PYQ card.
  * Saves into the same pending store the preview reads, marks the card as
@@ -490,7 +491,8 @@ function withoutLeftoverSmiles(text) {
 export function officialPyqDraftFromSuggestion(card, compare) {
   const base = officialPyqDraftFromCard(card)
   const figures = officialPyqSuggestedFigures(compare?.suggestedFigures)
-  const text = String(compare?.suggestedText ?? '').trim()
+  const written = String(compare?.suggestedText ?? '').trim()
+  const text = (figures.text.length ? '' : mainMatchListsText(written)) || written
   const passage = String(compare?.suggestedPassage ?? '').trim()
   const opts = Array.isArray(compare?.suggestedOptions) ? compare.suggestedOptions : []
   if (figures.text.length && suggestionDropsTheLists(base.text, text)) {

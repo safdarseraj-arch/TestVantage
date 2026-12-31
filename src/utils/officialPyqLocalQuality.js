@@ -57,6 +57,7 @@ import {
 import { sanitizeStemForDisplay, stemLooksIncompleteOnDisplay } from './sanitizeStemForDisplay.js'
 import {
   keepStructuredQuestionLines,
+  restoreMissingSolutionMatrixRow,
   restoreVerticalStatisticListLines,
 } from './repairMatrixStem.js'
 import {
@@ -340,7 +341,7 @@ function hasScrapOption(q) {
   return scrapOpt || leftovers || blank || repeats || cut
 }
 
-export const LOCAL_QUALITY_REVISION = 95
+export const LOCAL_QUALITY_REVISION = 97
 
 /**
  * Layout slips that draw without errors but look wrong (2024 P1 Math Q14/Q15/Q17, Chem Q4):
@@ -927,11 +928,17 @@ function stemMissingScanFigures(card, fresh, ocr = '') {
   const probe = Math.min(60, mine.length, theirs.length)
   if (mine.slice(0, probe) !== theirs.slice(0, probe)) return ''
   const owned = new Set(parts.flatMap((p) => extractMathpixImageUrls(p)))
+  const ownedUrls = [...owned]
+  const pictureAlreadyOnCard = (url) =>
+    owned.has(url) || ownedUrls.some((have) => scanPictureMatchesCrop(url, have))
   const missing = [...scanText.matchAll(new RegExp(FIGURE_IN_TEXT_RE.source, 'g'))]
     .map((m) => m[0])
     .filter((token) => {
       const urls = extractMathpixImageUrls(token)
-      return urls.length > 0 && urls.every((url) => !owned.has(url) && !bookletPictureIsAdvertisement(url, ocr))
+      return (
+        urls.length > 0 &&
+        urls.every((url) => !pictureAlreadyOnCard(url) && !bookletPictureIsAdvertisement(url, ocr))
+      )
     })
   if (!missing.length) return ''
   const restored = `${have.trim()}\n${missing.join('\n')}`
@@ -1522,7 +1529,7 @@ function scanTidyReason(q, ocr) {
   }
   if (withEnglishSpacing(q, ocr) !== q) return 'Words are glued together (“whichpasses”, “,as”); the spaces are put back'
   if (withStructuredListLinesRestored(q) !== q) {
-    return 'A vertical list (Box-I / Box-II… or count rows) was one paragraph; paper line breaks are put back'
+    return 'Statement-I / Statement-II rows, or a vertical list, were one paragraph; paper line breaks are put back'
   }
   return ''
 }
@@ -1531,6 +1538,19 @@ function scanTidyReason(q, ocr) {
  * Box-I…IV inventory / pandemic-style count lists: OCR often glues paper lines into one
  * paragraph. Put the newlines back on text/passage so quality heal matches MathText preview.
  */
+/** A solution matrix that dropped the last printed row gets that row back from the question. */
+function withSolutionMatrixRowRestored(q) {
+  if (!q || typeof q !== 'object') return q
+  const stem = String(q.text ?? '')
+  let next = q
+  for (const key of ['solution', 'solutionInstitute']) {
+    if (typeof q?.[key] !== 'string') continue
+    const fixed = restoreMissingSolutionMatrixRow(q[key], stem)
+    if (fixed !== q[key]) next = { ...next, [key]: fixed }
+  }
+  return next
+}
+
 function withStructuredListLinesRestored(q) {
   if (!q || typeof q !== 'object') return q
   const fix = (raw) => {
@@ -2450,6 +2470,10 @@ function withDamageRepairedBody(q, fresh, siblingPassage, items = [], ocr = '') 
     if (siblingPassage && !FIGURE_IN_TEXT_RE.test(String(next.passageText ?? ''))) {
       next = { ...next, passageText: siblingPassage }
     }
+    // Booklet cards skip the scan rebuild below, so Statement-I / Statement-II rows
+    // still need the printed line breaks put back here.
+    next = withStructuredListLinesRestored(next)
+    next = withSolutionMatrixRowRestored(next)
     return withBookletSolutionRestored(next, ocr)
   }
   next = withStemLeaksRepaired(next, fresh, items, ocr)
@@ -2511,11 +2535,12 @@ function withDamageRepairedBody(q, fresh, siblingPassage, items = [], ocr = '') 
   // After any scan-prefer / start-heal, re-apply Box / count list line breaks so a flat
   // fresh stem cannot leave the card as one smashed paragraph.
   next = withStructuredListLinesRestored(next)
+  next = withSolutionMatrixRowRestored(next)
   if (siblingPassage && !FIGURE_IN_TEXT_RE.test(String(next.passageText ?? ''))) next = { ...next, passageText: siblingPassage }
   next = withParagraphSplitFromStem(next)
   next = withBookletParagraphRestored(next, ocr)
   next = withMissingBookletAnswer(next, ocr)
-  return withBookletSolutionRestored(next, ocr)
+  return withSolutionMatrixRowRestored(withBookletSolutionRestored(next, ocr))
 }
 
 const optionKey = (text) => String(text ?? '').replace(/\s+/g, ' ').trim()
@@ -2552,7 +2577,8 @@ function optionsCutShortOfScan(card, fresh) {
     if (!mine || full.length <= mine.length || !full.startsWith(mine)) return opt
     const tail = full.slice(mine.length).trim()
     // "1" and "18" are two different numbers, not a cut-off option.
-    if (/^[-−+]?\d+(?:\.\d+)?$/.test(mine) && /^\d/.test(full.slice(mine.length))) return opt
+    // "1" and "1 2" is two choices glued by a bad split, not a longer reading of "1".
+    if (/^[-−+]?\d+(?:\.\d+)?$/.test(mine) && /^\s*\d/.test(full.slice(mine.length))) return opt
     if (tail.length > 60 || KEY_OR_HEAD_RUN.test(tail)) return opt
     if (/\([A-D]\)|!\[|\\(?:includegraphics|item|section|begin|end)\b|\b(?:Answer|Ans|Sol)\b/i.test(tail)) return opt
     /** A tail on its own line is page text after the option, not the option's end. */
@@ -2848,6 +2874,9 @@ function pageLeftoverReason(q, paper) {
   }
   if (officialPyqSolutionRepeatsPictureCaption(q?.solution) || officialPyqSolutionRepeatsPictureCaption(q?.solutionInstitute)) {
     return 'The solution repeats words that are already printed in the picture'
+  }
+  if (/\\\\\s*\\end\{(?:array|bmatrix|pmatrix)\}/.test(String(q?.solution ?? ''))) {
+    return 'The solution matrix lost its last printed row'
   }
   return ''
 }
@@ -3564,6 +3593,8 @@ function repairFailingCardBody(q, ocr) {
     const picturesAgain = stemRepeatsOptionPictures(next)
     if (picturesAgain) next = { ...next, text: picturesAgain }
     next = withBookletParagraphRestored(withParagraphSplitFromStem(next), ocr)
+    next = withStructuredListLinesRestored(next)
+    next = withSolutionMatrixRowRestored(next)
     // Booklet heal can drop the dollars around `$\_\_\_\_$` (2021 P2 Q17, Q19).
     return withSquareBeforeArrowRemoved(
       dropCutPrintedKeyLine(withScanAnswerBlankRestored(withBookletSolutionRestored(next, ocr), freshPrintedCard(next, ocr))),
@@ -3789,10 +3820,13 @@ function repairFailingCardBody(q, ocr) {
   const unnumbered = stemWithoutPrintedNumber(next, ocr)
   if (unnumbered) next = { ...next, text: unnumbered }
   next = withBookletSolutionRestored(next, ocr)
+  next = withSolutionMatrixRowRestored(next)
   // A scan rebuild can clear empty option boxes and still rewrite `$\_\_\_\_$` as `____` (2025 P2 Q11).
   next = withScanAnswerBlankRestored(next, freshPrintedCard(next, ocr))
   const same =
-    cardSignature(next) === cardSignature(q) && String(next?.solution ?? '') === String(q?.solution ?? '')
+    cardSignature(next) === cardSignature(q) &&
+    String(next?.solution ?? '') === String(q?.solution ?? '') &&
+    String(next?.solutionInstitute ?? '') === String(q?.solutionInstitute ?? '')
   return same ? q : next
 }
 

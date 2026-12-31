@@ -600,13 +600,38 @@ class _Fitter:
                 out = self.pad(ci, tight, lim, erase)
                 out.x1 = wide.x1 + 1
                 return out
+            if option:
+                done = self.gather(ci, done, lim, erase)
         else:
             done = self.complete(ci, tight, lim, erase, reach_x=30, reach_y=24)
             done = self.gather(ci, done, lim, erase)
         tight = ink.bbox(done, erase)
         if tight is None or tight.width < 6 or tight.height < 5:
             return None
+        # Ink can stop short of a printed atom label (Br, OH, O). Keep the whole word.
+        if option:
+            tight = self.include_labels(ci, tight, lim, erase)
         return self.pad(ci, tight, lim, erase)
+
+    def include_labels(self, ci: int, r: fitz.Rect, lim: fitz.Rect, erase) -> fitz.Rect:
+        """Grow an option box to the printed atom-label words that belong to the drawing."""
+        out = fitz.Rect(r)
+        label = re.compile(r"^(?:[A-Z][a-z]?\d*|[A-Z][a-z]?[A-Z][a-z]?\d*|OH|NH\d?|COOH|CHO|OMe|OEt)$")
+        for w in self.book.cols[ci]["words"]:
+            text = str(w[4])
+            if not label.fullmatch(text):
+                continue
+            word = fitz.Rect(w[:4])
+            if any(_inter(word, e) > _area(word) * 0.5 for e in erase):
+                continue
+            if word.x1 < out.x0 - 1 or word.x0 > out.x1 + 1:
+                continue
+            if word.y1 < out.y0 - 3.5 or word.y0 > out.y1 + 3.5:
+                continue
+            if _inter(word, lim) < _area(word) * 0.8:
+                continue
+            out = _join(out, word)
+        return _clip(out, lim)
 
     def gather(self, ci: int, r: fitz.Rect, lim: fitz.Rect, erase) -> fitz.Rect:
         """Add atom labels printed just above or below a structure."""
@@ -633,6 +658,9 @@ class _Fitter:
                     continue
                 band = ink.bbox(fitz.Rect(max(lim.x0, out.x0 - 30), a, min(lim.x1, out.x1 + 30), b), erase)
                 if band is None or band.x0 < out.x0 - 15 or band.x1 > out.x1 + 15:
+                    continue
+                # A sentence above the drawing is not an atom label (O, OH, Br, NH2).
+                if band.width > max(26.0, out.width * 0.55):
                     continue
                 out = _join(out, band)
                 moved = True
@@ -912,7 +940,11 @@ def _fit_card(fitter: _Fitter, card, anchors, save, prefix):
                 refit = None
         for i, c in enumerate(crops):
             if refit:
-                put(c, *refit[i])
+                ci, seed = refit[i]
+                lim = region_for(ci, "text") or fitz.Rect(fitter.book.cols[ci]["rect"])
+                others = [refit[j][1] for j in range(len(refit)) if j != i]
+                # The row trim can stop under an atom label printed above the drawing.
+                put(c, ci, fitter.fit(ci, seed, lim, anchored=False, text=text, option=True, others=others))
                 continue
             seed = found[i] or c[3]
             ci = fitter.column_of(c[1], seed, allowed)

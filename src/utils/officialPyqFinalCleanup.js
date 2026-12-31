@@ -123,6 +123,13 @@ function splitLabelledOptions(q) {
 const PUBLISHER_LINE =
   /^[ \t]*(?:(?:FIITJEE|ALLEN|Aakash|Resonance)\b[^\n]*(?:House|www\.|Ph\.?\s*\d|Fax\s*\d)[^\n]*|(?:website\s*:\s*)?www\.(?:fiitjee|allen|aakash)\.[a-z.]+[^\n]*|JEE\s*\(?ADVANCED\)?\s*[-–]\s*\d{4}\s*[-–]\s*Paper\s*[-–]?\s*[12]\s*[-–]\s*PCM\s*[-–]\s*\d+)[ \t]*$/i
 
+/** "Allen Ans. (Bonus)" / "NTA Ans. (1)" is the printed key line, not the working. */
+function withoutPrintedAnswerHeaders(text) {
+  const s = String(text ?? '')
+  const next = s.replace(/^(?:\s*(?:NTA|Allen)\s+Ans(?:wer)?\.?\s*(?:\([^)\n]*\)|[^\n]*)\s*)+/i, '').trim()
+  return next || s
+}
+
 function withoutPublisherLines(text) {
   const s = String(text ?? '')
   if (!/FIITJEE|ALLEN|Aakash|Resonance|JEE/i.test(s)) return s
@@ -196,7 +203,7 @@ export function cleanOfficialPyqKnownLeftovers(q, ocr = '') {
     if (Array.isArray(next.options) && next.options.length >= 2 && next.options.every((o) => String(o ?? '').trim())) {
       text = text.replace(/\n[ \t]*(?:\*\*)?Options?(?:\*\*)?[ \t]*:?[ \t]*$/i, '').trimEnd() || text
     }
-    text = text.replace(/^[ \t]*\\item\s*\[\s*([A-E])\s*[.)]?\s*\][ \t]*/gm, '$1. ')
+    text = text.replace(/\\item\s*\[\s*\(?\s*([A-E])\s*[.):]?\s*\)?\s*\]/gi, '\n($1) ')
     text = withoutRepeatedStatements(text)
     text = plainPercentOutsideMath(text)
     text = withSpaceAfterComma(text) || text
@@ -206,6 +213,7 @@ export function cleanOfficialPyqKnownLeftovers(q, ocr = '') {
   for (const key of ['passageText', 'solution', 'solutionInstitute']) {
     if (typeof next[key] === 'string' && next[key]) {
       let value = key === 'solutionInstitute' ? next[key] : withoutPublisherLines(next[key])
+      if (key === 'solution' || key === 'solutionInstitute') value = withoutPrintedAnswerHeaders(value)
       value = withoutBookletAdvertisements(value, ocr)
       value = withoutFigureWrappers(value)
       value = withBrokenStructureJoins(value)
@@ -214,6 +222,7 @@ export function cleanOfficialPyqKnownLeftovers(q, ocr = '') {
       set(key, value)
     }
   }
+  next = withMissingSolutionMatrixRow(next)
   if (Array.isArray(next.options)) {
     const split = splitLabelledOptions(next) || gluedOptionsSplit(next)
     if (split) set('options', split)
@@ -223,9 +232,53 @@ export function cleanOfficialPyqKnownLeftovers(q, ocr = '') {
       out = withoutBookletAdvertisements(out, ocr) || out
       out = plainPercentOutsideMath(out)
       out = normalizeMatchingSeparators(out)
+      // "B, C only" then a lone "NTA" / "Ans." line is the answer header, not the choice.
+      out = out.replace(/\s+(?:NTA|Allen)\s*(?:Ans(?:wer)?\.?)?\s*$/i, '').replace(/\s+Ans(?:wer)?\.?\s*$/i, '')
       return out
     })
     if (options.some((o, i) => o !== next.options[i])) set('options', options)
+  }
+  return next
+}
+
+const MATRIX_BLOCK_RE = /\\begin\{(array|bmatrix|pmatrix)\}(?:\{[^}]*\})?[\s\S]*?\\end\{\1\}/g
+
+/** @param {string} block */
+function matrixRows(block) {
+  const body = String(block ?? '')
+    .replace(/^\\begin\{(?:array|bmatrix|pmatrix)\}(?:\{[^}]*\})?/, '')
+    .replace(/\\end\{(?:array|bmatrix|pmatrix)\}$/, '')
+  return body.split(/\\\\/).map((row) => row.replace(/\s+/g, ' ').trim())
+}
+
+/**
+ * Mathpix can drop the last entry of a solution column and leave "4 \\ 0 \\" .
+ * Put that entry back only when the question itself prints the same column with one more row.
+ * @param {any} q
+ */
+function withMissingSolutionMatrixRow(q) {
+  const stemBlocks = [...String(q?.text ?? '').matchAll(MATRIX_BLOCK_RE)].map((m) => m[0])
+  if (!stemBlocks.length) return q
+  const restore = (text) =>
+    String(text ?? '').replace(MATRIX_BLOCK_RE, (block) => {
+      const rows = matrixRows(block)
+      if (rows.length < 2 || rows[rows.length - 1] !== '') return block
+      const kept = rows.slice(0, -1)
+      if (!kept.length || kept.some((row) => !row)) return block
+      const matches = stemBlocks.filter((stemBlock) => {
+        const stemRows = matrixRows(stemBlock).filter(Boolean)
+        return stemRows.length === kept.length + 1 && kept.every((row, i) => row === stemRows[i])
+      })
+      if (matches.length !== 1) return block
+      const last = matrixRows(matches[0]).filter(Boolean).at(-1)
+      if (!last) return block
+      return block.replace(/\\\\\s*\\end\{(array|bmatrix|pmatrix)\}$/, `\\\\ ${last} \\end{$1}`)
+    })
+  let next = q
+  for (const key of ['solution', 'solutionInstitute']) {
+    if (typeof next?.[key] !== 'string' || !next[key].includes('\\begin{')) continue
+    const fixed = restore(next[key])
+    if (fixed !== next[key]) next = { ...next, [key]: fixed }
   }
   return next
 }

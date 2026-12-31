@@ -530,17 +530,28 @@ export const OPTION_SOLUTION_TAIL_RE =
   /\s+(?:(?:Ans(?:wer)?s?|ANS(?:WER)?S?)\s*[.:\-=]|(?:Sol(?:ution)?|SOL(?:UTION)?|Explanation|EXPLANATION|Hints?|HINTS?)\s*[.:\-\u2013])\s*\S[\s\S]*$/
 
 function stripKeyLeak(opt) {
-  return String(opt ?? '')
+  let s = String(opt ?? '')
     .replace(/\(\s*key\s*\)/gi, '')
     .replace(OPTION_SOLUTION_TAIL_RE, '')
     .replace(/\s+(?:\\section\*?)?\{?\s*Answer\s*(?:[:\-=]\s*)?\(\s*[A-D]\s*\)(?:\s*(?:,|and|&|or)\s*\(\s*[A-D]\s*\))*[^\n]*$/i, '')
     .replace(/\s+(?:\\section\*?)?\{\s*Answers?\s*$/i, '')
+    .replace(/\s+(?:NTA|Allen)\s*(?:Ans(?:wer)?\.?)?\s*$/i, '')
+    .replace(/\s+Ans(?:wer)?\.?\s*$/i, '')
     .replace(/^\s*&+\s*/g, '')
     .replace(/\s*&+\s*$/g, '')
-    .replace(/\$\$\s*\\?\s*\\hline\s*\$*/gi, ' ')
-    .replace(/\\\$\s*\\+\s*\\hline[\s\S]*$/gi, '')
-    .replace(/\\hline\s*(?:\\end\{tabular\})?[\s\S]*$/gi, '')
-    .replace(/\\end\{tabular\}[\s\S]*$/gi, '')
+  // A truth-table option is the whole tabular. Cutting at the first \hline
+  // leaves only "\begin{tabular}…" and makes every table look the same.
+  const wholeTable = /\\begin\{tabular\}/i.test(s) && /\\end\{tabular\}/i.test(s)
+  if (wholeTable) {
+    s = s.replace(/(\\end\{tabular\})[\s\S]*$/i, '$1')
+  } else {
+    s = s
+      .replace(/\$\$\s*\\?\s*\\hline\s*\$*/gi, ' ')
+      .replace(/\\\$\s*\\+\s*\\hline[\s\S]*$/gi, '')
+      .replace(/\\hline\s*(?:\\end\{tabular\})?[\s\S]*$/gi, '')
+      .replace(/\\end\{tabular\}[\s\S]*$/gi, '')
+  }
+  return s
     // A printed second line "Set - II: …" / "Statement II: …" keeps its own line (2024 P1 Chem Q4).
     .replace(/\s*\n\s*(?=(?:Set|Statement|Column|List)\s*[-–]?\s*(?:I{1,3}|IV|[1-4])\s*:)/g, '\u0000')
     .replace(/\s+/g, ' ')

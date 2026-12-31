@@ -118,7 +118,7 @@ import {
 } from './answerProvenance.js'
 import { restoreDroppedMsOnGivenLine } from './mathpixCleanPipeline.js'
 import { repairSmashedWeightSubscripts } from './wrapBareLatexRuns.js'
-import { assignUniqueOfficialPyqNumbers } from './officialPyqMissingSlots.js'
+import { assignUniqueOfficialPyqNumbers, officialPyqExpectedTotal } from './officialPyqMissingSlots.js'
 import { peelGluedMcqOptions } from './peelGluedMcqOptions.js'
 
 /** OCR often glues "6.if and only if" with no space after the dot — still an option-D tail. */
@@ -3848,16 +3848,24 @@ export function prepareOfficialPyqHealContext(paper, opts = {}) {
     examId === 'jee-advanced' ? 51 : examId === 'jee-main' ? 90 : examId === 'neet' ? 180 : 0
   const markers = countMathpixQuestionMarkers(ocr)
   // Sparse markers on a long OCR must not under-target a full Main sitting (90).
-  const expected =
+  const markerExpected =
     markers >= 8 && !(catalog >= 40 && markers < Math.floor(catalog * 0.35) && ocr.length > 20000)
       ? markers
       : catalog
   const workingQs = Array.isArray(workingPaper?.questions) ? workingPaper.questions : []
+  const storedFilled = workingQs.filter((q) => String(q?.text ?? q?.stem ?? '').trim()).length
+  const confirmedExpected = officialPyqExpectedTotal(paper)
+  // A confirmed full paper stays. OCR that missed some markers (45 vs 54) must not
+  // re-split the stored cards down to the shorter marker count.
+  const storedMatchesConfirmed =
+    confirmedExpected >= 8 && existingCount === confirmedExpected && storedFilled === confirmedExpected
+  const expected = storedMatchesConfirmed ? confirmedExpected : markerExpected
   const leaked = officialPyqQuestionsHaveMistakenPassages(workingQs, ocr)
   const canRebuildFromOcr =
     looksLikeMathpixLatexPaper(ocr) && markers >= Math.max(8, expected >= 40 ? 40 : 8)
   const rebuilt =
     !skipOcrRebuild &&
+    !storedMatchesConfirmed &&
     (shouldRebuildFromMathpixOcr(ocr, existingCount, expected) || (leaked && canRebuildFromOcr))
       ? copyAnswersOntoCanonical(
           paperItemsFromMathpixOcr(ocr, {

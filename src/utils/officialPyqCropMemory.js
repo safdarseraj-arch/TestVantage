@@ -5,7 +5,7 @@
 
 const STORE_KEY = 'testvantage-official-pyq-crop-memory'
 /** Raise this when the fitting rules change, so every picture is checked once more. */
-const REVISION = 1
+const REVISION = 4
 const MAX_ENTRIES = 2500
 const CUT = 1
 const LOCKED = 2

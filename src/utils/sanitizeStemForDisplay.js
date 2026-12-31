@@ -212,8 +212,8 @@ function sanitizeNow(text, options) {
     if (/\bGiven\s*:/i.test(t)) {
       t = t.replace(/([.?!])[ \t]+(\$[^$\n]{1,16}\$\s+is the\s)/g, '$1\n$2')
     }
-    // Pandemic count lists / Box-I…IV inventory rows: restore paper line breaks so
-    // upload, storage, and quality heal keep the same layout as preview (MathText).
+    // Pandemic count lists / Box-I…IV inventory rows / Statement-I rows: restore paper
+    // line breaks so upload, storage, and quality heal keep the same layout as preview.
     t = restoreVerticalStatisticListLines(t)
     if (keepStructuredQuestionLines(t)) {
       t = t.replace(/[^\S\n]+/g, ' ').replace(/\n{3,}/g, '\n\n')

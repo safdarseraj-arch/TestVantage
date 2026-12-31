@@ -980,8 +980,8 @@ function jeeMainExpectedCount(paper) {
 
 /**
  * Stem without the leading number and without the option block / trailing chrome.
- * Assertion (A) / Reason (R) / Statement (I)/(II) stay in one flowing paragraph (no forced
- * line breaks before each label — that looked like an alignment bug in review).
+ * Assertion (A) / Reason (R) stay in one flowing paragraph. Statement (I)/(II) rows
+ * stay on their own lines, the same way the printed question shows them.
  * @param {unknown} questionText @param {string[] | null} options
  */
 /** Drawings printed with the question, before the labelled options (2020 P1 Physics Q11). */
@@ -1099,12 +1099,10 @@ function instituteStemOnlyText(questionText, options) {
     .replace(/\\begin\{(?:itemize|enumerate)\}/gi, ' ')
     .replace(/(?:\n|^)[ \t]*Options\.?[ \t]*$/i, '')
     .trim()
-  // One flowing stem: "… Reason (R). Assertion (A): … Reason (R): … In the light…"
+  // Assertion / Reason labels stay in the flowing stem. Statement rows stay on their own lines.
   text = text
     .replace(/\n+[ \t]*(Assertion\s*\(\s*A\s*\)\s*:)/gi, ' $1')
     .replace(/\n+[ \t]*(Reason\s*\(\s*R\s*\)\s*:)/gi, ' $1')
-    .replace(/\n+[ \t]*(Statement\s*\(\s*[IVX]+\s*\)\s*:)/gi, ' $1')
-    .replace(/\n+[ \t]*(In the light of the above statements)/gi, ' $1')
     .replace(/[ \t]+\n/g, '\n')
     .replace(/\n{2,}/g, '\n')
     .replace(/[ \t]{2,}/g, ' ')

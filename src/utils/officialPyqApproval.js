@@ -392,10 +392,19 @@ function officialPyqApproveCheck(paper, preHealed) {
           // Institute solutions OCR (FIITJEE etc.) re-heals into Sol. fragments and overshoots
           // the confirmed paper size — keep the curated stored cards instead.
           const liveOvershoot = expectedCap >= 40 && live.length > expectedCap + 1
+          const storedFilled = stored.filter(
+            (q) => !isOfficialPyqPlaceholder(q) && String(q?.text ?? q?.stem ?? '').trim(),
+          ).length
+          const liveFilled = live.filter(
+            (q) => !isOfficialPyqPlaceholder(q) && String(q?.text ?? q?.stem ?? '').trim(),
+          ).length
           const storedCloser =
             stored.length > 0 &&
             Math.abs(stored.length - expectedCap) < Math.abs(live.length - expectedCap)
-          if (liveOvershoot && storedCloser) {
+          // Heal that drops a confirmed full paper (54 stored, 45 after OCR rebuild) keeps the stored cards.
+          const healDroppedConfirmed =
+            expectedCap >= 8 && storedFilled === expectedCap && liveFilled < storedFilled
+          if ((liveOvershoot && storedCloser) || healDroppedConfirmed) {
             healed = stored
           } else {
             healed = live

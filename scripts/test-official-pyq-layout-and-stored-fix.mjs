@@ -562,6 +562,179 @@ await test('2025 P1 Physics Q1: the Sol. picture printed after "Ans. A" and \\en
   assert.match(String(healCardSolutionFigures(card, src).solution), /13\.jpg\?height=475/)
 })
 
+await test('Statement-I and Statement-II stay on their own lines', async () => {
+  const glued =
+    'Given below are two statements : Statement-I : Element X is nitrogen. Statement-II : Boron chloride is covalent. In the light of the above statements, choose the correct answer from the options given below :'
+  const opts = [
+    'Both Statement-I and Statement-II are true.',
+    'Statement-I is true but Statement-II is false.',
+    'Both Statement-I and Statement-II are false.',
+    'Statement-I is false but Statement-II is true.',
+  ]
+  const shown = sanitizeStemForDisplay(glued, opts)
+  assert.match(shown, /statements :\nStatement-I :/)
+  assert.match(shown, /\nStatement-II :/)
+  assert.match(shown, /\nIn the light of the above statements/)
+  const { stripTrailingOptionMarkerFromStem } = await import('../src/utils/optionStemLeak.js')
+  const kept = stripTrailingOptionMarkerFromStem(shown, opts)
+  assert.match(kept, /\nStatement-I :/)
+  assert.match(kept, /\nStatement-II :/)
+  const stray = sanitizeStemForDisplay(
+    'Given below are two statements :\nStatement-I L: Chromium is lower.\nStatement-II : Manganese is higher.\nIn the light of the above statements, choose the correct answer from the options given below :',
+    opts,
+  )
+  assert.match(stray, /Statement-I : Chromium/)
+  assert.doesNotMatch(stray, /Statement-I L:/)
+  const sLines = sanitizeStemForDisplay(
+    'Among the statements\n(S1) : The orthocentre is the origin.\n(S2) : The three lines are concurrent.',
+    ['(S1) only', '(S2) only', 'Both', 'Neither'],
+  )
+  assert.match(stripTrailingOptionMarkerFromStem(sLines, ['(S1) only', '(S2) only', 'Both', 'Neither']), /\n\(S1\) :/)
+  assert.match(sLines, /\n\(S2\) :/)
+  const s3 = sanitizeStemForDisplay(
+    'Among the statements S1 : The first claim is true. S2 : The second claim is true. S3 : The third claim is false.',
+    ['S1 only', 'S2 only', 'S3 only', 'All'],
+  )
+  assert.match(s3, /\nS1 :/)
+  assert.match(s3, /\nS2 :/)
+  assert.match(s3, /\nS3 :/)
+  const roman = sanitizeStemForDisplay(
+    'Consider the following two statements : (I) g is increasing. (II) g is decreasing. Then,',
+    ['Neither', 'Only II', 'Only I', 'Both'],
+  )
+  assert.match(roman, /\n\(I\) /)
+  assert.match(roman, /\n\(II\) /)
+  const letters = sanitizeStemForDisplay(
+    'Identify the correct statements. A. First claim. B. Second claim. C. Third claim. Choose the correct answer from the options given below :',
+    ['A and B', 'B and C', 'A and C', 'All'],
+  )
+  assert.match(letters, /\nA\. /)
+  assert.match(letters, /\nB\. /)
+  assert.match(letters, /\nC\. /)
+  const third = sanitizeStemForDisplay(
+    'Given below are three statements : Statement I : One. Statement II : Two. Statement III : Three. In the light of the above statements, choose the correct answer.',
+    ['All', 'I and II', 'II and III', 'None'],
+  )
+  assert.match(third, /\nStatement II :/)
+  assert.match(third, /\nStatement III :/)
+  const { prepareTextForMathTextDisplay } = await import('../src/utils/prepareMathForRender.js')
+  const beforeFigure = prepareTextForMathTextDisplay(
+    'Given below are two statements :\nStatement I : Benzene is nitrated.\n$\\mathrm{CH}_{3}\\mathrm{COCl}$ will give\n',
+  )
+  assert.match(beforeFigure, /statements :\nStatement I :/)
+})
+
+await test('A solution matrix gets back the last row printed in the question', async () => {
+  const { restoreMissingSolutionMatrixRow } = await import('../src/utils/repairMatrixStem.js')
+  const stem =
+    'Let A be a 3 × 3 matrix. If $A\\left[\\begin{array}{c}1 \\\\ -1 \\\\ 0\\end{array}\\right]=\\left[\\begin{array}{l}3 \\\\ 3 \\\\ 2\\end{array}\\right]$'
+  const broken =
+    '$$A\\left[\\begin{array}{l}\n1 \\\\\n-1 \\\\\n\\end{array}\\right]=\\left[\\begin{array}{l}\n3 \\\\\n3 \\\\ 2 \\end{array}\\right]$$'
+  const fixed = restoreMissingSolutionMatrixRow(broken, stem)
+  assert.match(fixed, /-1 \\\\\n0\n\\end\{array\}/)
+  assert.doesNotMatch(fixed, /-1 \\\\\n\\end\{array\}/)
+  const untouched = restoreMissingSolutionMatrixRow(
+    '$$\\left[\\begin{array}{l}\n4 \\\\\n5 \\\\\n\\end{array}\\right]$$',
+    stem,
+  )
+  assert.match(untouched, /5 \\\\\n\\end\{array\}/)
+})
+
+await test('Booklet Statement-II keeps the closing line on its own row', async () => {
+  const { repairOfficialPyqUntilQuality } = await import('../src/utils/officialPyqLocalQuality.js')
+  const stem =
+    'Given below are two statements :\nStatement I : Kinetic energy adds.\nStatement II : The centre of mass split is valid. In the light of the above statements, choose the correct answer from the options given below :'
+  const ocr = [
+    'Physics',
+    '*1. Given below are two statements :',
+    'Statement I : Kinetic energy adds.',
+    'Statement II : The centre of mass split is valid.',
+    'In the light of the above statements, choose the correct answer from the options given below :',
+    '(1) Both Statement I and Statement II are true',
+    '(2) Statement I is true but Statement II is false',
+    '(3) Statement I is false but Statement II is true',
+    '(4) Both Statement I and Statement II are false',
+    'Ans. (1)',
+    'Sol. Fact based.',
+  ].join('\n')
+  const out = repairOfficialPyqUntilQuality({
+    id: 'opyq-statement-lines',
+    status: 'pending_review',
+    exam: 'jee-main',
+    preparedText: ocr,
+    questions: [
+      {
+        printedNumber: 1,
+        subject: 'physics',
+        questionType: 'single_correct',
+        text: stem,
+        options: [
+          'Both Statement I and Statement II are true',
+          'Statement I is true but Statement II is false',
+          'Statement I is false but Statement II is true',
+          'Both Statement I and Statement II are false',
+        ],
+        correctIndex: 0,
+        answerSource: 'institute',
+        solution: 'Fact based.',
+        solutionSource: 'institute',
+      },
+    ],
+  })
+  const text = String(out.paper.questions[0].text)
+  assert.match(text, /\nStatement II :/)
+  assert.match(text, /\nIn the light of the above statements/)
+  assert.doesNotMatch(out.quality.lines.join(' '), /Statement-I \/ Statement-II rows/)
+})
+
+await test('2019 P2 gold-process option keeps the printed chemical name R', async () => {
+  const { healPaperItemCards } = await import('../src/utils/mathpixQuestionSplit.js')
+  const { rewriteLatexItemLabels } = await import('../src/utils/parseMatchingListDisplay.js')
+  const option = '$\\mathrm{R}$ is $\\left[\\mathrm{Au}(\\mathrm{CN})_{4}\\right]^{-}$'
+  assert.equal(rewriteLatexItemLabels(option), option)
+  assert.match(rewriteLatexItemLabels('$\\mathrm{P} \\rightarrow 2$'), /(?:^|\$)P\s*\\rightarrow/)
+  assert.match(rewriteLatexItemLabels('$\\mathrm{Q}=(\\Delta \\mathrm{M})$'), /\$Q=/)
+  const healed = healPaperItemCards([
+    {
+      text: 'The cyanide process of gold extraction involves leaching out gold from its ore with CN. Choose the correct option(s).',
+      options: [
+        '$\\mathrm{Z}$ is $\\left[\\mathrm{Zn}(\\mathrm{CN})_{4}\\right]^{2-}$',
+        '$\\mathrm{T}$ is $\\mathrm{Zn}$',
+        option,
+        '$\\mathrm{Q}$ is $\\mathrm{O}_{2}$',
+      ],
+      questionNumber: 24,
+    },
+  ])
+  assert.equal(healed[0].options[2], option)
+  assert.match(String(healed[0].options[3]), /\\mathrm\{Q\}/)
+})
+
+await test('A confirmed full paper is not rebuilt down to a shorter OCR marker count', async () => {
+  const { prepareOfficialPyqHealContext } = await import('../src/utils/extendTruncatedStem.js')
+  const questions = Array.from({ length: 12 }, (_, i) => ({
+    printedNumber: i + 1,
+    questionNumber: i + 1,
+    pyqSlot: i + 1,
+    text: `Confirmed question ${i + 1} asks for a value that is printed on the paper.`,
+    options: ['one', 'two', 'three', 'four'],
+    questionType: 'single_correct',
+  }))
+  const ocr = Array.from({ length: 9 }, (_, i) => `\\item[Q.] ${i + 1} OCR marker ${i + 1} is shorter than the stored paper.`).join('\n')
+  const ctx = prepareOfficialPyqHealContext({
+    id: 'opyq-confirmed-keep',
+    exam: 'jee-advanced',
+    year: 2019,
+    session: 'Paper 2',
+    uploadConfirmedExpected: 12,
+    preparedText: ocr,
+    questions,
+  })
+  assert.equal(ctx.rebuilt, null)
+  assert.equal(ctx.pickTarget, 12)
+  assert.equal(ctx.cards.length, 12)
+})
+
 if (failed) {
   console.error(`\n${failed} layout / stored-fix test(s) failed`)
   process.exit(1)

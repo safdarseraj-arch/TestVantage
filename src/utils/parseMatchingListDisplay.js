@@ -562,7 +562,11 @@ export function unwrapMathrmListLabels(text) {
     .replace(/\$\s*\(\\mathrm\{([A-D1-5PQRS])\}\)\s*\$/g, '($1)')
     .replace(/\(\\mathrm\{([A-D1-5PQRS])\}\)/g, '($1)')
     // 9~\mu\mathrm{C}: a letter glued to the command before it would make the unknown \muC.
-    .replace(/(\\[A-Za-z]+)?\\mathrm\{([A-D1-5PQRS])\}/g, (_, cmd, label) => (cmd ? `${cmd} ${label}` : label))
+    // $\mathrm{R}$ is [Au(CN)4]- is a chemical name, not a match-list letter.
+    .replace(
+      /(\\[A-Za-z]+)?\\mathrm\{([A-D1-5PQRS])\}(?![$\s]*is\b)/g,
+      (_, cmd, label) => (cmd ? `${cmd} ${label}` : label),
+    )
 }
 
 /**
@@ -646,7 +650,7 @@ export function rewriteLatexItemLabels(text) {
     .replace(/\\item\s*\[\s*\(\s*(I{1,3}|IV|VI?)\s*\)\s*\]/g, '\n($1) ')
     .replace(/\\item\s*\[\s*\(\s*(i{1,3}|iv|vi?)\s*\)\s*\]/g, '\n($1) ')
     .replace(
-      /\\item\s*\[\s*(\(\s*[PQRSTUVWABCD1-6]\s*\)|[PQRSTUVWABCD1-6]\s*[.:]?)\s*\]/gi,
+      /\\item\s*\[\s*(\(\s*[PQRSTUVWABCDE1-6]\s*\)|[PQRSTUVWABCDE1-6]\s*[.:]?)\s*\]/gi,
       (_, inner) => {
         const letter = String(inner ?? '')
           .replace(/[().:.\s]/g, '')

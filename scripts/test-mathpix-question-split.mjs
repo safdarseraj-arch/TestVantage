@@ -580,6 +580,28 @@ const mixedBooklet = [
   'SECTION-A',
   ...Array.from({ length: 8 }, (_, i) => `\\item[Q.] ${i + 1} Mathematics question ${i + 1} asks for a value.\n(1) 1\n(2) 2\n(3) 3\n(4) 4`),
 ].join('\n\n')
+const mainNumbered = paperItemsFromMathpixOcr(
+  [
+    'MATHEMATICS',
+    '\\item[Q.] 9 then the sum is equal to :',
+    '(1) 3',
+    '(2) 3/2',
+    '(3) 1',
+    '(4) 2',
+    'Ans. (4)',
+    '\\item[Q.] 10 next question asks for a value.',
+    '(1) 34',
+    '(2) 28',
+    '(3) 40',
+    '(4) 6',
+  ].join('\n'),
+)
+assert.deepEqual(
+  mainNumbered.find((q) => Number(q.printedNumber) === 9)?.options,
+  ['3', '$\\frac{3}{2}$', '1', '2'],
+  'JEE Main (1)-(4) choices must stay in printed order',
+)
+
 assert.equal(countMathpixQuestionMarkers(mixedBooklet), 16, 'mixed Q. and item numbers must both count')
 const mixedItems = paperItemsFromMathpixOcr(mixedBooklet)
 assert.equal(mixedItems.length, 16, `mixed booklet must split into 16, got ${mixedItems.length}`)
@@ -1181,5 +1203,26 @@ assert.equal(laterOpts.filter((o) => o.trim()).length, 4, 'options after the lat
 assert.match(laterOpts[0], /P\s*(?:\\rightarrow|→)\s*2/)
 assert.match(String(laterCard.text), /later-q\.jpg/)
 assert.doesNotMatch(String(laterCard.text), /CC1CCCC2\(C\)C\(=O\)CCCC12O/)
+
+const truthTables = [
+  String.raw`\begin{tabular}[t]{|l|l|l|l|l|} \hline Inputs & Output \\ \hline A & B & C & D & Y \\ \hline 1 & 1 & 0 & 1 & 1 \\ \hline 0 & 0 & 1 & 1 & 0 \\ \hline 1 & 0 & 1 & 0 & 1 \\ \hline 1 & 1 & 1 & 1 & 0 \\ \hline \end{tabular}`,
+  String.raw`\begin{tabular}[t]{|l|l|l|l|l|} \hline Inputs & Output \\ \hline A & B & C & D & Y \\ \hline 1 & 1 & 0 & 1 & 1 \\ \hline 0 & 0 & 1 & 1 & 0 \\ \hline 1 & 0 & 1 & 0 & 0 \\ \hline 1 & 1 & 1 & 1 & 1 \\ \hline \end{tabular}`,
+  String.raw`\begin{tabular}[t]{|l|l|l|l|l|} \hline Inputs & Output \\ \hline A & B & C & D & Y \\ \hline 1 & 1 & 0 & 1 & 0 \\ \hline 0 & 0 & 1 & 1 & 0 \\ \hline 1 & 0 & 1 & 0 & 1 \\ \hline 1 & 1 & 1 & 1 & 1 \\ \hline \end{tabular}`,
+  String.raw`\begin{tabular}[t]{|l|l|l|l|l|} \hline Inputs & Output \\ \hline A & B & C & D & Y \\ \hline 1 & 1 & 0 & 1 & 0 \\ \hline 0 & 0 & 1 & 1 & 1 \\ \hline 1 & 0 & 1 & 0 & 1 \\ \hline 1 & 1 & 1 & 1 & 1 \\ \hline \end{tabular}`,
+]
+const truthStem = 'The correct truth table for the given input data of the following logic gate is :'
+const recoveredTables = recoverOptionsFromStem(truthStem, truthTables)
+assert.equal(recoveredTables.options.filter((o) => String(o).trim()).length, 4)
+assert.equal(new Set(recoveredTables.options.map((o) => String(o))).size, 4, 'truth-table options stay different')
+for (const opt of recoveredTables.options) {
+  assert.match(String(opt), /\\end\{tabular\}/)
+  assert.match(String(opt), /1 & 1 & 1 & 1 & [01]/)
+}
+const healedTables = healPaperItemCards([
+  { text: truthStem, options: truthTables, questionNumber: 35 },
+])
+assert.equal(healedTables.length, 1)
+assert.equal(new Set((healedTables[0].options || []).map((o) => String(o))).size, 4)
+assert.match(String(healedTables[0].options[0]), /\\end\{tabular\}/)
 
 console.log('test-mathpix-question-split: Mathpix dump splits; 1-blob Gemini is failure; Re-parse heals')

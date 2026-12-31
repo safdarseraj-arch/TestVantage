@@ -789,6 +789,18 @@ export function healInstituteSolutionMath(text) {
   if (!s.trim()) return s
   // Next passage heading glued after the last line (`"PARAGRAPH II"`, 2024 P2 Chem Q49).
   s = stripTrailingPassageHead(s)
+  // Mathpix draws a tetrahedral splitting sketch as short `$…$` crumbs with no equals sign.
+  // Drop those crumbs; keep the Ni(II) configuration and the CFSE working.
+  s = s.replace(
+    /(Crystal field splitting\s*:\s*\n)(?:[ \t]*\$[^$\n=]{1,140}\$[ \t]*\n)+(?=\$\$?\\mathrm\{Ni\})/gi,
+    '$1',
+  )
+  // `C.F.S.E $=$$-0.6 \Delta_t(4)+…$ $=-0.8 \Delta_t\left(\right.$ not $\left.-0.8 \Delta_0\right)$`
+  // The extra `$$` and empty `\left(\right.` stop the line drawing.
+  s = s.replace(
+    /C\.F\.S\.E\s*\$=\$\$\s*(-?0\.6\s*\\Delta_\{(?:[^{}]|\{[^{}]*\})+\}\(4\)\s*\+\s*0\.4\s*\\Delta_\{(?:[^{}]|\{[^{}]*\})+\}\(4\))\$\s*\$=(-?0\.8\s*\\Delta_\{(?:[^{}]|\{[^{}]*\})+\})\\left\(\\right\.\$?\s*not\s*\$\\left\.(-?0\.8\s*\\Delta_\{(?:[^{}]|\{[^{}]*\})+\})\\right\)\$/g,
+    (_, sum, cfse, octa) => `C.F.S.E $${sum}=${cfse}$ (not $${octa}$)`,
+  )
   // Nested aligned closed early: `\end{aligned}$$\n$\end{aligned}$` — the outer closer fell
   // outside the display (2024 P2 Chem Q49). A lone `$\end{…}$` never draws on its own.
   for (let pass = 0; pass < 3; pass += 1) {
@@ -822,7 +834,8 @@ export function healInstituteSolutionMath(text) {
   s = s.replace(/(\s|^)(?:\$[ \t]+){2,}\$\$/g, '$1$$')
   // 2020 P1 Math Q23: `probability $=$$ $$\left($$ $$\frac{2}{3}` — empty $$ pairs
   // sit inside one display. Drop the holes; keep the real closer at the end.
-  s = s.replace(/=\$\$\s*\$\$/g, '=')
+  // A following formula (`=$$\n$$-0.6 \Delta`) is the next display, not a hole.
+  s = s.replace(/=\$\$\s+\$\$(?=\s*(?:\$\$|\\left|\\frac|\\mathrm))/g, '=')
   s = s.replace(/\\left\(\$\$\s*\$\$/g, '\\left(')
   s = s.replace(/\$\$\s*\$\$(?=\\left|\\frac|\\mathrm)/g, '')
   // 2020 P2 Chem Q15: `$=$-$ $ $ $$\frac…` (empty dollar hole after `= -`)

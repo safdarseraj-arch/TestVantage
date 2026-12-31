@@ -345,6 +345,7 @@ const ionHtml = katex.renderToString(ionInner, { throwOnError: false, displayMod
 assert.equal(ionHtml.includes('katex-error'), false, 'ion table must render')
 
 assert.match(rewriteLatexItemLabels('\\item[(P)] The number of matrices'), /\(P\)/)
+assert.match(rewriteLatexItemLabels('\\item[(E)] Brightness of central maxima'), /\(E\)\s+Brightness/)
 assert.doesNotMatch(rewriteLatexItemLabels('\\begin{itemize}\\item[(Q)] row'), /itemize/)
 assert.doesNotMatch(rewriteLatexItemLabels('\\item[Q.] 52 Let $x$'), /\\item/)
 

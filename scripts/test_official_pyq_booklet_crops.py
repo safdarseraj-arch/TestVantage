@@ -77,4 +77,50 @@ with tempfile.TemporaryDirectory() as tmp:
     b = sol["boxes"][0]
     assert b["page"] == 1 and b["x0"] > 0.5 and b["y0"] * 842 > 225 and b["y1"] * 842 < 265, b
 
+    # An atom label printed above a choice drawing stays inside that choice.
+    opt_pdf = Path(tmp) / "options.pdf"
+    doc = fitz.open()
+    for p in range(2):
+        page = doc.new_page(width=595, height=842)
+        page.draw_line((297, 60), (297, 780))
+        for side in range(2):
+            x = 35 + side * 270
+            for row in range(2 if side == 0 else 1):
+                i = p * 3 + side * 2 + row
+                y = 90 + row * 340
+                page.insert_text((x, y), f"{i + 1}.", fontsize=10)
+                page.insert_text((x + 25, y), stem(i), fontsize=10)
+                page.insert_text((x + 25, y + 28), "The final product is :", fontsize=10)
+                for k, lab in enumerate(("(1)", "(2)", "(3)", "(4)")):
+                    oy = y + 58 + k * 42
+                    page.insert_text((x, oy), lab, fontsize=10)
+                    page.insert_text((x + 78, oy - 8), "O", fontsize=11)
+                    page.draw_rect(fitz.Rect(x + 48, oy - 2, x + 120, oy + 22), width=1.4)
+                page.insert_text((x, y + 230), "Ans.", fontsize=10)
+                page.insert_text((x + 28, y + 230), "(2)", fontsize=10)
+    doc.save(str(opt_pdf))
+    opc._raw_original_file = lambda _pid: opt_pdf
+    tight = url(1, (0.14, 0.16, 0.28, 0.20))
+    opt_card = {
+        "id": "9",
+        "printedNumber": 1,
+        "text": f"{stem(0)}\nThe final product is :",
+        "options": [f"\\includegraphics{{{tight}}}" for _ in range(4)],
+        "solution": "",
+    }
+    fitted_opts = fit.fit_booklet_crops("t", [opt_card], [])
+    assert fitted_opts["booklet"], fitted_opts
+    grown_opts = fitted_opts["cards"][0]["crops"]
+    assert grown_opts, fitted_opts
+    first = box_of(next(iter(grown_opts.values())))
+    # The printed O sits above the rectangle; the sentence above must stay out.
+    assert first[1] * 842 < 90 + 58 - 8, first
+    assert first[1] * 842 > 90 + 28, first
+    # The whole O word stays inside, not only the bond under it.
+    opened = fitz.open(str(opt_pdf))
+    oxygen = next(w for w in opened[0].get_text("words") if w[4] == "O" and w[0] < 200)
+    opened.close()
+    assert first[1] * 842 <= oxygen[1] + 0.4, (first, oxygen)
+    assert first[3] * 842 >= oxygen[3] - 0.4, (first, oxygen)
+
 print("booklet crop tests passed")

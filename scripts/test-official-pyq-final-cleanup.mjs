@@ -326,3 +326,34 @@ console.log('ok - a later save cannot restore duplicate options, while Undo can 
   assert.equal(clean(caption, '').solution.includes('Iodoform'), false)
   console.log('ok - a leftover caption under a solution picture is removed')
 }
+
+{
+  const card = {
+    text: 'Which of the following are true for a single slit diffraction?',
+    options: ['A, D, E only', 'A, D only', 'B, D only', 'B, C only\n\nNTA'],
+  }
+  assert.deepEqual(clean(card, '').options, ['A, D, E only', 'A, D only', 'B, D only', 'B, C only'])
+  console.log('ok - a lone NTA line under the last option is removed')
+}
+
+{
+  const card = {
+    text: 'Which of the following are true for a single slit diffraction?\n(A) Width grows with wavelength.\n\\item[(E)] Brightness grows when wavelength falls.',
+    options: ['A, D, E only', 'A, D only', 'B, D only', 'B, C only'],
+    solution: 'Allen Ans. (Bonus)\n\n$\\beta=\\frac{2\\lambda D}{a}$',
+  }
+  const next = clean(card, '')
+  assert.match(next.text, /\(E\)\s+Brightness grows/)
+  assert.doesNotMatch(next.text, /\\item/)
+  assert.equal(next.solution.startsWith('$\\beta='), true)
+  console.log('ok - statement (E) keeps its label and the Allen answer line leaves the solution')
+}
+
+{
+  const card = {
+    text: 'where $\\mathrm{B}=\\left[\\begin{array}{l}4 \\\\ 0 \\\\ 2\\end{array}\\right]$',
+    solution: '$$= \\pm \\frac{1}{10}\\left(\\begin{array}{l}\n4 \\\\\n0 \\\\\n\\end{array}\\right)$$',
+  }
+  assert.match(clean(card, '').solution, /0 \\\\ 2 \\end\{array\}/)
+  console.log('ok - a solution column that lost its last printed entry takes that entry from the question')
+}

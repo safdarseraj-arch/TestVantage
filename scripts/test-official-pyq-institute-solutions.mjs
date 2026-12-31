@@ -1445,7 +1445,8 @@ await test('maybeRebuild fixes mistaken FIITJEE booklet paper upload even at 51 
   assert.equal(officialPyqQuestionsHaveCrossSubjectReprints(saved?.questions || []), false)
 })
 
-await test('2023 P1 smash heals: $$…$=…$, Delta_z after aligned, orbital hline boxes', () => {
+await test('2023 P1 smash heals: $$…$=…$, Delta_z after aligned, orbital hline boxes', async () => {
+  const { wrapBareLatexRuns } = await import('../src/utils/wrapBareLatexRuns.js')
   const equalsSmash = [
     '$$\\frac{281(7+6 i \\sin \\theta)}{7-3 i \\cos \\theta} \\times \\frac{7+3 i \\cos \\theta}{7+3 i \\cos \\theta}$=\\frac{281(49-9 \\sin 2 \\theta)}{49+9 \\cos ^{2} \\theta}$',
     'for it to be real',
@@ -1457,6 +1458,20 @@ await test('2023 P1 smash heals: $$…$=…$, Delta_z after aligned, orbital hli
   const hEq = healInstituteSolutionMath(equalsSmash)
   assert.match(hEq, /\$\$\\frac\{281[\s\S]*?\$\$\n\$\$=\\frac\{281/)
   assert.equal(mathDrawFailure(hEq), '')
+
+  const cfse = [
+    'Crystal field splitting :',
+    '$11_{1} 1 \\mathrm{t}_{2}^{4}$',
+    '${ }^{\\uparrow} \\Delta_{\\mathrm{t}} \\quad \\mathbb{1} \\quad \\mathbb{1} \\mathrm{e}^{4}$',
+    '$$\\mathrm{Ni}^{+2}=(\\mathrm{Ar}) 3 \\mathrm{~d}^{8}$$',
+    '(D) C.F.S.E $=$$-0.6 \\Delta_{\\mathrm{t}}(4)+0.4 \\Delta_{\\mathrm{t}}(4)$ $=-0.8 \\Delta_{\\mathrm{t}}\\left(\\right.$ not $\\left.-0.8 \\Delta_{0}\\right)$',
+    'Hence only A, B, D correct.$$',
+  ].join('\n')
+  const hCfse = healInstituteSolutionMath(wrapBareLatexRuns(healInstituteSolutionMath(cfse)))
+  assert.match(hCfse, /\\mathrm\{Ni\}\^\{\+2\}/)
+  assert.match(hCfse, /-0\.6 \\Delta_\{\\mathrm\{t\}\}/)
+  assert.doesNotMatch(hCfse, /\\mathbb\{1\}|\\uparrow/)
+  assert.equal((hCfse.match(/(?<!\\)\$/g) || []).length % 2, 0, hCfse)
 
   const delta = [
     '$$\\begin{aligned}',

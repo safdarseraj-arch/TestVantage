@@ -601,7 +601,9 @@ export default function OfficialPyqPending({ kind = 'official', embedded = false
   }, [tick, kind])
 
   const [mainDates, setMainDates] = useState(/** @type {string[]} */ ([]))
-  const [formatPyqDate, setFormatPyqDate] = useState(/** @type {(d: string) => string} */ ((d) => d))
+  const [formatPyqDate, setFormatPyqDate] = useState(
+    /** @type {(d: string) => string} */ (() => (d) => d),
+  )
 
   useEffect(() => {
     let cancelled = false
@@ -627,6 +629,18 @@ export default function OfficialPyqPending({ kind = 'official', embedded = false
       : selectedId
         ? { id: selectedId, paperLabel: 'Paper', status: 'pending_review', exam: 'jee-advanced', questionCount: 0 }
         : null
+
+  useEffect(() => {
+    if (!selectedId) return
+    const paper =
+      getOfficialPyqPendingPreviewPaper(selectedId) ||
+      getOfficialPyqPendingPaper(selectedId) ||
+      lookupSavedPaperSummary(selectedId)
+    if (paper?.exam !== 'jee-main') return
+    const date = String(paper.pyqDate || '').trim()
+    if (/^\d{4}-\d{2}-\d{2}$/.test(date)) setPyqDate(date)
+    if (paper.pyqShift === 1 || paper.pyqShift === 2) setPyqShift(paper.pyqShift)
+  }, [selectedId])
 
   const [approveBlockers, setApproveBlockers] = useState(/** @type {string[]} */ ([]))
   const [approveBusy, setApproveBusy] = useState(false)

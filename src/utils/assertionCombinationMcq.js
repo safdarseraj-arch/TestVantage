@@ -9,15 +9,19 @@ export function optionLooksLikeAssertionCombination(option) {
   const s = String(option ?? '').replace(/\s+/g, ' ').trim()
   if (!s) return false
   // "(A), (B) and (C) only" / "(B), (C) and (D) only"
-  if (/^\(\s*[A-D]\s*\)\s*,\s*\(\s*[A-D]\s*\)/i.test(s) && /\bonly\b/i.test(s)) return true
+  if (/^\(\s*[A-E]\s*\)\s*,\s*\(\s*[A-E]\s*\)/i.test(s) && /\bonly\b/i.test(s)) return true
   if (
-    /^\(\s*[A-D]\s*\)\s*,\s*\(\s*[A-D]\s*\)\s*(?:and|&)\s*\(\s*[A-D]\s*\)/i.test(s)
+    /^\(\s*[A-E]\s*\)\s*,\s*\(\s*[A-E]\s*\)\s*(?:and|&)\s*\(\s*[A-E]\s*\)/i.test(s)
   ) {
     return true
   }
   // "(B) and (C) only" / "(A) and (B) only" / "(B) only" (FIITJEE S_N1 halide MCQ)
-  if (/^\(\s*[A-D]\s*\)\s+(?:and|or)\s+\(\s*[A-D]\s*\)/i.test(s) && /\bonly\b/i.test(s)) return true
-  if (/^\(\s*[A-D]\s*\)\s+only\b/i.test(s)) return true
+  if (/^\(\s*[A-E]\s*\)\s+(?:and|or)\s+\(\s*[A-E]\s*\)/i.test(s) && /\bonly\b/i.test(s)) return true
+  if (/^\(\s*[A-E]\s*\)\s+only\b/i.test(s)) return true
+  // JEE Main 2026 prints the same choices without brackets: "A, D, E only" / "B and D only".
+  if (/^[A-E](?:\s*,\s*[A-E])+(?:\s*,?\s*(?:and|&)\s*[A-E])?\s+only\b/i.test(s)) return true
+  if (/^[A-E]\s+(?:and|or)\s+[A-E](?:\s+(?:and|or)\s+[A-E])?\s+only\b/i.test(s)) return true
+  if (/^[A-E]\s+only\b/i.test(s)) return true
   return false
 }
 

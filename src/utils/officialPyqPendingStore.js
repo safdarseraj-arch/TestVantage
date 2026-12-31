@@ -719,6 +719,8 @@ function paperToSummary(paper) {
     year: Number(paper.year) || 0,
     exam: paper.exam,
     session: paper.session,
+    pyqDate: paper.pyqDate,
+    pyqShift: paper.pyqShift,
     sourceLabel: paper.sourceLabel,
     sourceSlotId: paper.sourceSlotId,
     questionCount: officialPyqPaperQuestionCount(paper),

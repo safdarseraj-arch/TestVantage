@@ -54,4 +54,19 @@ const marked = normalizeOptionMarkersInText('value is (A) 1 (B) 2 (C) 3 (D) 4')
 assert.ok(findOptionsBlockStart(marked) >= 0, 'marked text finds option block')
 assert.equal(parseQuestionText(marked).optionsFound, 4, 'marked "is (A)" parses 4')
 
+// JEE Main choices stay in printed order. "(4)" is the fourth choice, not a misread "(A)".
+const mainChoices = 'then |x + y + z| is equal to :\n(1) 3\n(2) 3/2\n(3) 1\n(4) 2'
+const mainNorm = normalizeOptionMarkersInText(mainChoices)
+assert.match(mainNorm, /\(A\)\s*3/)
+assert.match(mainNorm, /\(D\)\s*2/)
+assert.doesNotMatch(mainNorm, /\(A\)\s*2/)
+const mainParsed = parseQuestionText(mainChoices)
+assert.deepEqual(mainParsed.options, ['3', '$\\frac{3}{2}$', '1', '2'])
+
+// OCR that misread (A) as (4) and has no (1)(2)(3) still becomes (A).
+const misreadA = normalizeOptionMarkersInText(
+  'Which is true?\n(4) first claim\n(8) second claim\n(C) third claim\n(D) fourth claim',
+)
+assert.match(misreadA, /\(A\)\s*first claim/)
+
 console.log('test-mcq-option-markers: ok')

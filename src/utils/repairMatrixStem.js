@@ -195,13 +195,86 @@ export function restoreBoxInventoryLines(text) {
   return t.replace(/\n{3,}/g, '\n\n')
 }
 
+const STATEMENT_LABEL = String.raw`(?:Statement\s*(?:\(\s*)?[-–—]?\s*(?:I{1,3}|IV|V|[1-9])(?:\s*\))?|\(\s*S[1-9]\s*\)|\bS[1-9]\b)`
+const STATEMENT_HEAD = new RegExp(String.raw`(?:^|\n)\s*${STATEMENT_LABEL}(?=\s*:)`, 'gi')
+const ROMAN_STATEMENT_ROW = String.raw`\(\s*(?:I{1,3}|IV|V)\s*\)`
+const LETTER_STATEMENT_ROW = String.raw`(?:\(\s*[A-E]\s*\)|[A-E]\.)`
+
+function statementRomanHeads(text) {
+  return String(text ?? '').match(new RegExp(String.raw`(?:^|\n)\s*${ROMAN_STATEMENT_ROW}(?=\s)`, 'g')) || []
+}
+
+function statementLetterHeads(text) {
+  return String(text ?? '').match(new RegExp(String.raw`(?:^|\n)\s*${LETTER_STATEMENT_ROW}\s+\S`, 'g')) || []
+}
+
+/**
+ * Printed Statement-I / Statement-II, S1 / S2, (I) / (II), and A. / B. statement
+ * rows are separate lines. A preview that joins them into one paragraph hides
+ * where each statement starts.
+ */
+export function restoreStatementQuestionLines(text) {
+  let t = String(text ?? '')
+  if (!t.trim()) return t
+  const hasLabel = new RegExp(STATEMENT_LABEL, 'i').test(t)
+  const talksStatements = /statements?\b/i.test(t)
+  const romanCount = (t.match(new RegExp(ROMAN_STATEMENT_ROW, 'gi')) || []).length
+  const letterCount = (t.match(new RegExp(String.raw`(?:^|[\s:])${LETTER_STATEMENT_ROW}\s+\S`, 'g')) || []).length
+  if (!hasLabel && !(talksStatements && (romanCount >= 2 || letterCount >= 2))) return t
+  // Allen sometimes prints a stray L between the label and the colon.
+  if (hasLabel) {
+    t = t.replace(new RegExp(String.raw`(${STATEMENT_LABEL})\s+L\s*:`, 'gi'), '$1 :')
+  }
+  t = t.replace(
+    /((?:Given below are|Consider the following|Among the)\s+(?:two\s+|some of the\s+)?statements\s*:)\s+/gi,
+    '$1\n',
+  )
+  t = t.replace(
+    /((?:Identify|The)\s+(?:the\s+)?(?:correct|incorrect)\s+statements?(?:\s+from the following)?\s*[:.])\s+/gi,
+    '$1\n',
+  )
+  if (hasLabel) {
+    t = t.replace(new RegExp(String.raw`([^\n])[ \t]+(${STATEMENT_LABEL}\s*:)`, 'gi'), '$1\n$2')
+    // (S1) / (S2) rows on a statement card, even when the colon was dropped.
+    if (talksStatements) {
+      t = t.replace(new RegExp(String.raw`([^\n])[ \t]+(\(\s*S[1-9]\s*\)\s+)`, 'gi'), '$1\n$2')
+    }
+  }
+  if (talksStatements && romanCount >= 2) {
+    t = t.replace(new RegExp(String.raw`([^\n])[ \t]+(${ROMAN_STATEMENT_ROW}\s+)`, 'gi'), '$1\n$2')
+  }
+  if (talksStatements && letterCount >= 2) {
+    t = t.replace(new RegExp(String.raw`([^\n])[ \t]+(${LETTER_STATEMENT_ROW}\s+)`, 'g'), '$1\n$2')
+  }
+  t = t.replace(/([^\n])[ \t]+(In the light of the above statements?\b)/gi, '$1\n$2')
+  return t.replace(/\n{3,}/g, '\n\n')
+}
+
+/**
+ * Printed statement labels stay on their own lines.
+ * A figure can split the card so only one label is in this piece; that piece
+ * still keeps the line break after "two statements".
+ */
+export function keepStatementQuestionLines(text) {
+  const t = restoreStatementQuestionLines(text)
+  if (!/\n/.test(t)) return false
+  const heads = t.match(STATEMENT_HEAD) || []
+  if (heads.length >= 2) return true
+  if (!/statements?\b/i.test(t)) return false
+  const roman = statementRomanHeads(t).length
+  const letters = statementLetterHeads(t).length
+  if (roman >= 2 || letters >= 2) return true
+  // One label is enough when the printed statement line is already broken off.
+  return heads.length >= 1 || roman >= 1 || letters >= 1
+}
+
 /**
  * OCR / tidy sometimes glues a vertical count list into one running sentence.
  * Put each "N persons/students/…" back on its own line when the paper pattern is clear.
  * Does not invent words — only inserts newlines before existing count phrases.
  */
 export function restoreVerticalStatisticListLines(text) {
-  let t = restoreBoxInventoryLines(text)
+  let t = restoreStatementQuestionLines(restoreBoxInventoryLines(text))
   if (!t.trim()) return t
   const hits = t.match(COUNT_PHRASE) || []
   if (hits.length < 3) return t
@@ -227,6 +300,7 @@ export function keepStructuredQuestionLines(text) {
   const restored = restoreVerticalStatisticListLines(text)
   if (keepNumberedReactionStepLines(restored)) return true
   if (keepVerticalListLines(restored)) return true
+  if (keepStatementQuestionLines(restored)) return true
   const t = String(restored ?? '')
   if (/(?:^|\n)\s*\$\$[^\n]*\\(?:frac|dfrac|xrightarrow|longrightarrow)\b[^\n]*\$\$\s*(?:\n|$)/.test(t)) {
     return true
@@ -449,6 +523,44 @@ export function repairArrayBodiesMissingRowBreaks(text) {
         rows.push(tokens.slice(i, i + cols).join(' & '))
       }
       return `\\begin{array}${spec}${rows.join(' \\\\ ')}\\end{array}`
+    },
+  )
+}
+
+function oneColumnNumberRows(inner) {
+  return String(inner ?? '')
+    .split(/\\\\/)
+    .map((row) => row.replace(/\s+/g, ' ').trim())
+    .filter(Boolean)
+}
+
+/**
+ * A solution copied a printed column vector and dropped the last row, leaving
+ * `\\` just before `\end{array}`. Put that row back only when the question
+ * prints the same leading rows and one more number.
+ * @param {unknown} solution
+ * @param {unknown} questionText
+ */
+export function restoreMissingSolutionMatrixRow(solution, questionText) {
+  const sol = String(solution ?? '')
+  const stem = String(questionText ?? '')
+  if (!/\\\\\s*\\end\{array\}/.test(sol) || !/\\begin\{array\}/.test(stem)) return sol
+  const stemRows = [...stem.matchAll(/\\begin\{array\}\{[lcr|]\}([\s\S]*?)\\end\{array\}/gi)]
+    .map((m) => oneColumnNumberRows(m[1]))
+    .filter((rows) => rows.length >= 3 && rows.every((row) => /^[-+]?\d+$/.test(row)))
+  if (!stemRows.length) return sol
+  return sol.replace(
+    /\\begin\{array\}(\{[lcr|]\})([\s\S]*?)\\end\{array\}/gi,
+    (full, spec, inner) => {
+      if (!/\\\\\s*$/.test(String(inner).trim())) return full
+      const rows = oneColumnNumberRows(inner)
+      if (rows.length < 2 || !rows.every((row) => /^[-+]?\d+$/.test(row))) return full
+      const hit = stemRows.find(
+        (printed) => printed.length === rows.length + 1 && rows.every((row, i) => row === printed[i]),
+      )
+      if (!hit) return full
+      const body = String(inner).replace(/\s*$/, '')
+      return `\\begin{array}${spec}${body}\n${hit[hit.length - 1]}\n\\end{array}`
     },
   )
 }

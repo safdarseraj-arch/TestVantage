@@ -1069,6 +1069,29 @@ function instituteStemOnlyText(questionText, options) {
     .trim()
   const itemLists = bookletItemListStem(text)
   if (itemLists) return itemLists.replace(/[ \t]+\n/g, '\n').replace(/\n{3,}/g, '\n\n').trim()
+  // Statements or a short given list sit in the first itemize. The choices are the later (1)–(4).
+  const choiceMarks = [...text.matchAll(/(?:^|\n)[ \t]*(?:\\item\s*\[\s*)?\(\s*([1-4])\s*\)(?:\s*\])?/g)]
+  let choiceAt = -1
+  for (let i = 0; i < choiceMarks.length; i += 1) {
+    if (choiceMarks[i][1] !== '1') continue
+    const rest = choiceMarks.slice(i + 1).map((m) => m[1]).join('')
+    if (rest.startsWith('234') || (rest.includes('2') && rest.includes('3') && rest.includes('4'))) {
+      choiceAt = choiceMarks[i].index ?? -1
+    }
+  }
+  const beforeChoices = choiceAt > 0 ? text.slice(0, choiceAt) : ''
+  const statementsBeforeChoices =
+    choiceAt > 0 && /(?:^|\n)[ \t]*(?:\\item\s*\[\s*)?\(?\s*[A-E]\s*[.):\]]/im.test(beforeChoices)
+  if (statementsBeforeChoices) {
+    text = beforeChoices
+      .replace(/\\(?:begin|end)\{(?:itemize|enumerate)\}/gi, '\n')
+      .replace(/\\item\s*\[\s*\(?\s*([A-E])\s*[.)]?\s*\)?\s*\]/gi, '\n$1. ')
+      .replace(/(?:^|\n)[ \t]*\\item\s*\[\s*\]\s*Choose the correct answer from the options given below\s*:?\s*/gi, '\n')
+      .replace(/[ \t]+\n/g, '\n')
+      .replace(/\n{3,}/g, '\n\n')
+      .trim()
+    return text
+  }
   // Cut option blocks even when peel failed — still drop bare "Options." / (1)–(4) / itemize tails.
   let cutAt = -1
   const cutCandidates = [
@@ -1302,7 +1325,7 @@ function cardFromInstituteEntry(rawEntry, n, paper, key = '', slot = 0) {
       ? 'numerical'
       : /[A-D]\s*,\s*[A-D]/i.test(ans)
         ? 'multiple_correct'
-        : filledOpts >= 2 || /^[A-D]$/i.test(ans)
+        : filledOpts >= 2 || /^[A-D]$/i.test(ans) || /^dropped$/i.test(ans)
           ? 'single_correct'
           : 'numerical',
     typeSource: 'institute_ocr',

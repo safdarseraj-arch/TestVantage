@@ -390,7 +390,23 @@ export function normalizeInstituteAnswer(raw) {
     .replace(/[.;,]+$/, '')
     .trim()
   if (/^(?:bonus|marks?\s+to\s+all)\b/i.test(s)) return 'Bonus'
-  if (!s || /^(?:zero\s+marks|dropped|no\s+option)/i.test(s)) return ''
+  const bareKey = s.replace(/^\((.*)\)$/, '$1').trim()
+  // Allen prints "Ans. (Dropped)". Keep the question and mark it dropped.
+  if (/^(?:dropped|zero\s+marks(?:\s+to\s+all)?)\b/i.test(bareKey)) return 'Dropped'
+  if (!s || /^(?:no\s+option)/i.test(s)) return ''
+  // Allen prints a one-or-more-correct key as option numbers: "Ans. (1, 2, 4)".
+  // Three or more of those numbers are not a numeric range ("1, 2" stays a range).
+  const optionDigits = bareKey.replace(/\band\b/gi, ',').split(',').map((part) => part.trim()).filter(Boolean)
+  if (
+    optionDigits.length >= 3 &&
+    optionDigits.every((part) => /^[1-4]$/.test(part)) &&
+    new Set(optionDigits).size === optionDigits.length
+  ) {
+    return optionDigits
+      .map((part) => 'ABCD'[Number(part) - 1])
+      .sort()
+      .join(', ')
+  }
   const letters = s.replace(/\band\b/gi, ',')
   if (/^[\s(),&;A-Da-d]+$/.test(letters) && /[A-Da-d]/.test(letters)) {
     return [...new Set(letters.toUpperCase().match(/[A-D]/g))].sort().join(', ')
@@ -452,7 +468,7 @@ function answerFromNextLine(lines, k) {
 function instituteKeyLooksSaved(asAns) {
   const s = String(asAns || '').trim()
   if (!s) return false
-  if (s === 'Bonus') return true
+  if (s === 'Bonus' || s === 'Dropped') return true
   return s.split(/\s+OR\s+/i).every((part) =>
     /^(?:[A-H](?:, [A-H])*|-?\d+(?:\.\d+)?|\[\s*-?\d+(?:\.\d+)?\s+to\s+-?\d+(?:\.\d+)?\s*\])$/i.test(part.trim()),
   )
@@ -471,7 +487,31 @@ function takePrintedKeyFromSolution(read) {
     if (value && instituteKeyLooksSaved(value)) return { ...read, answer: value }
     break
   }
+  const nearest = nearestIntegerAnswerFromSolution(read?.question, read?.solution)
+  if (nearest) return { ...read, answer: nearest }
   return read
+}
+
+/**
+ * A numerical question that asks for the nearest integer, and whose booklet printed no "Ans."
+ * line, still prints the worked value ("= 10.19 %"). Save that value rounded.
+ * Picture links hold their own numbers, so they are removed before the last equality is read.
+ * @param {unknown} question
+ * @param {unknown} solution
+ */
+function nearestIntegerAnswerFromSolution(question, solution) {
+  if (!/\bnearest\s+integer\b/i.test(String(question ?? ''))) return ''
+  const body = String(solution ?? '')
+    .replace(/https?:\/\/[^\s)\]}]+/g, ' ')
+    .replace(/\\includegraphics(?:\[[^\]]*\])?\{[^}]*\}/g, ' ')
+    .replace(/!\[[^\]]*\]\([^)]*\)/g, ' ')
+  const hits = [...body.matchAll(/=\s*(-?\d+(?:\.\d+)?)\s*(\\?%|\\mathrm\s*\{\s*%\s*\})?/g)]
+  const last = hits.at(-1)
+  if (!last) return ''
+  const raw = Number(last[1])
+  if (!Number.isFinite(raw)) return ''
+  if (!last[2] && !String(last[1]).includes('.')) return ''
+  return String(Math.round(raw))
 }
 
 /** The part before "Ans." / "Sol." is the repeated question; the answer and the working follow. */
@@ -956,7 +996,8 @@ export function healInstituteSolutionMath(text) {
   s = s.replace(/\$=\s+\$\\/g, '$=\\')
   // `$$\frac{…}$=\frac{…}$` — display closed with one `$` then `=` continues as fake inline
   // (2023 P1 Math Q11 institute Sol.). Restore two displays like the OCR itemize split.
-  s = s.replace(/\$\$([^$]*?)\$=([^$\n]*?)\$/g, (_, a, b) => `$$${a}$$\n$$=${b}$$`)
+  // Stay on one line: a later prose line can start its own `$=…$` (2026 Main 23 Jan Q6).
+  s = s.replace(/\$\$([^$\n]*?)\$=([^$\n]*?)\$/g, (_, a, b) => `$$${a}$$\n$$=${b}$$`)
   // `\end{aligned}$$\Delta_{\mathrm{z}}=$$\left|…\right|$$=expr$$` — determinant after
   // aligned lost its opening $$ (2023 P1 Math Q14). Nested `\mathrm{z}` needs brace-safe sub.
   s = s.replace(
@@ -1043,6 +1084,21 @@ export function healInstituteSolutionMath(text) {
   // 2020 P1 Physics Q12: a closed display glued to the next `$$=` after empty holes were removed.
   s = s.replace(/\$\$([^\n$]{1,220})\$\$=(\\[^\n$]+?)\$\$/g, (_, a, b) => `$$${a}$$\n$$=${b}$$`)
   s = s.replace(/(\\includegraphics(?:\[[^\]]*\])?\{[^}]+\})\$\$\s*$/g, '$1')
+  // A graph sketch read as an empty aligned block with \hdashline (2026 Main 23 Jan Q22).
+  s = s.replace(/\$\$\\begin\{aligned\}([\s\S]*?)\\end\{aligned\}\$\$\s*/g, (block, inner) => {
+    if (!/\\hdashline\b/.test(inner)) return block
+    const leftover = String(inner)
+      .replace(/\\hdashline\b/g, '')
+      .replace(/\\\\/g, '')
+      .replace(/&/g, '')
+      .replace(/\\(?:pi|alpha|beta|theta)\b/g, '')
+      .replace(/[\d\s./]/g, '')
+    return leftover.trim() ? block : ''
+  })
+  // Truncated `\text {` at the end of an aligned block.
+  s = s.replace(/\\text\s*\{\s*(?=\\end\{aligned\})/g, '')
+  // `$=$\\mathrm{m}=4` left the command outside math. Use a function so `$$` is not collapsed.
+  s = s.replace(/\$=\$(\\(?:mathrm|mathbf|ell)\{[A-Za-z]+\})/g, (_, cmd) => `$=${cmd}`)
   return s
 }
 

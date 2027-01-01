@@ -12,7 +12,7 @@ import { cleanOfficialPyqKnownLeftovers, officialPyqCleanupProtected, officialPy
 import { bookletMatchListFix, bookletPictureIsAdvertisement } from './officialPyqBookletCleanup.js'
 import { readMainMatchLists } from './mainMatchLists.js'
 import { withoutBookletAdvertisements } from './officialPyqBookletCleanup.js'
-import { officialPyqCardHasWrongPageCrop, officialPyqFieldRepeatsPicture, scanPictureMatchesCrop } from './officialPyqCombinedPages.js'
+import { officialPyqCardHasWrongPageCrop, officialPyqCropUrls, officialPyqFieldRepeatsPicture, scanPictureMatchesCrop } from './officialPyqCombinedPages.js'
 import {
   officialPyqCardHasPublisherLeftover,
   officialPyqSolutionRepeatsPictureCaption,
@@ -73,6 +73,7 @@ import {
   givenLineDroppedUnit,
   inlineSingleSymbolDisplayMath,
   restoreDroppedMsOnGivenLine,
+  restoreQuantumAzimuthalL,
 } from './mathpixCleanPipeline.js'
 import { officialPyqContentReviewMessages, officialPyqMissingListMessage } from './officialPyqReviewFlags.js'
 import { reviewOfficialPyqCards } from './officialPyqUnifiedCheck.js'
@@ -341,7 +342,7 @@ function hasScrapOption(q) {
   return scrapOpt || leftovers || blank || repeats || cut
 }
 
-export const LOCAL_QUALITY_REVISION = 97
+export const LOCAL_QUALITY_REVISION = 100
 
 /**
  * Layout slips that draw without errors but look wrong (2024 P1 Math Q14/Q15/Q17, Chem Q4):
@@ -921,13 +922,17 @@ function stemMissingScanFigures(card, fresh, ocr = '') {
   const have = String(card?.text ?? '')
   if (ORIGINAL_CROP_IN_TEXT_RE.test(have)) return ''
   const parts = [have, card?.passageText, ...(Array.isArray(card?.options) ? card.options : [])].map((p) => String(p ?? ''))
+  // A scheme printed under "Sol." is often left inside the split question text. The card
+  // already shows that drawing on the solution, so it is not a lost stem figure
+  // (JEE Main 23 Jan 2026 Shift 2 Q66).
+  const solutionParts = [card?.solution, card?.solutionInstitute].map((p) => String(p ?? ''))
   const scanText = freshStemWithoutSolutionFigures(fresh?.text, have, card)
   const mine = stemProse(have)
   const theirs = stemProse(scanText)
   if (mine.length < 30 || theirs.length < 30) return ''
   const probe = Math.min(60, mine.length, theirs.length)
   if (mine.slice(0, probe) !== theirs.slice(0, probe)) return ''
-  const owned = new Set(parts.flatMap((p) => extractMathpixImageUrls(p)))
+  const owned = new Set([...parts, ...solutionParts].flatMap((p) => [...extractMathpixImageUrls(p), ...officialPyqCropUrls(p)]))
   const ownedUrls = [...owned]
   const pictureAlreadyOnCard = (url) =>
     owned.has(url) || ownedUrls.some((have) => scanPictureMatchesCrop(url, have))
@@ -2640,8 +2645,8 @@ const ANSWER_FIELDS = [
 ]
 
 function answerKeyOf(q) {
-  if (q?.bonusMarksToAll === true) return { letters: null, number: null, tol: null, alternatives: [], bonus: true, has: true }
-  if (q?.zeroMarksToAll === true) return { letters: null, number: null, tol: null, alternatives: [], dropped: true, has: true }
+  if (q?.bonusMarksToAll === true) return { letters: null, number: null, tol: null, alternatives: [], letterAlts: [], bonus: true, has: true }
+  if (q?.zeroMarksToAll === true) return { letters: null, number: null, tol: null, alternatives: [], letterAlts: [], dropped: true, has: true }
   const letters = Array.isArray(q?.correctIndices) && q.correctIndices.length
     ? [...q.correctIndices].map(Number).sort((a, b) => a - b)
     : q?.correctIndex != null && q.correctIndex !== ''
@@ -2732,8 +2737,8 @@ function bookletKeyFix(q, ocr) {
     return { fields, printed, reason: `The saved answer ${saved.number} lost the sign the booklet prints (${printed}); it is put back` }
   }
   const setKey = (set) => (Array.isArray(set) ? set.join(',') : '')
-  const savedSets = [saved.letters, ...saved.letterAlts].map(setKey).filter(Boolean)
-  const bookSets = [book.letters, ...book.letterAlts].map(setKey).filter(Boolean)
+  const savedSets = [saved.letters, ...(saved.letterAlts || [])].map(setKey).filter(Boolean)
+  const bookSets = [book.letters, ...(book.letterAlts || [])].map(setKey).filter(Boolean)
   if (
     bookSets.length > 1 &&
     savedSets.length &&
@@ -3847,8 +3852,12 @@ function adoptKnownFixesBody(q, shown, ocr) {
   let next = q
   const unwrapped = String(q?.text ?? '').replace(/\$\$\s*(?=\\includegraphics\b)/g, '')
   if (unwrapped !== String(q?.text ?? '')) next = { ...next, text: unwrapped }
-  const text = withAnswerBlankWord(inlineSingleSymbolDisplayMath(restoreDroppedMsOnGivenLine(String(next.text ?? ''))))
-  const passage = withAnswerBlankWord(inlineSingleSymbolDisplayMath(restoreDroppedMsOnGivenLine(String(next.passageText ?? ''))))
+  const text = withAnswerBlankWord(
+    inlineSingleSymbolDisplayMath(restoreQuantumAzimuthalL(restoreDroppedMsOnGivenLine(String(next.text ?? '')))),
+  )
+  const passage = withAnswerBlankWord(
+    inlineSingleSymbolDisplayMath(restoreQuantumAzimuthalL(restoreDroppedMsOnGivenLine(String(next.passageText ?? '')))),
+  )
   if (text !== String(next.text ?? '')) next = { ...next, text }
   if (next.passageText != null && passage !== String(next.passageText)) {
     next = { ...next, passageText: passage }
@@ -4035,7 +4044,7 @@ export function repairOfficialPyqUntilQuality(paper) {
     }
     // Restoring from the scan can put back a printed number or repeated options.
     if (
-      (!paper?.status || String(paper.status) === 'pending_review') &&
+      (!paper?.status || String(paper.status) === 'pending_review' || String(paper.status) === 'approved') &&
       questions[index] &&
       !isOfficialPyqPlaceholder(questions[index])
     ) {

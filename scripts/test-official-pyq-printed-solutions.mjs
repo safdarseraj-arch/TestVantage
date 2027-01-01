@@ -699,6 +699,53 @@ await test('quality: a printed solution replaced by another one is put back; an 
   assert.equal(repairOfficialPyqUntilQuality(edited).paper.questions[4].solution, 'Admin wording.')
 })
 
+await test('an ad that prints Answer Key in the middle of the booklet is not the end answer section', () => {
+  const raw = String.raw`\section*{JEE-MAIN EXAMINATION - JANUARY 2026}
+MATHEMATICS
+\section*{SECTION-A}
+\item[Q.] 1 The first mathematics question asks for the domain of the function.
+(1) 5
+(2) 11
+(3) 9
+(4) 7
+Ans. (4)
+\item[Q.] 2 The second mathematics question asks for the value of the integral.
+(1) 1
+(2) 2
+(3) 3
+(4) 4
+Ans. (1)
+\section*{SECTION-B}
+\item[Q.] 21 The numerical mathematics question asks for the number of words.
+Ans. 12
+Detailed
+Answer Key
+ALLEN ONLINE
+Get REAL exam practice for JEE Main 2026
+PHYSICS
+\section*{SECTION-A}
+\item[26.] A thin prism with a small angle is combined with another prism of a different index.
+(1) 4.5
+(2) 6
+(3) 4
+(4) 5
+Ans. (3)
+CHEMISTRY
+\section*{SECTION-A}
+\item[75.] The last chemistry question asks which statement is correct about the complex.
+(1) one
+(2) two
+(3) three
+(4) four
+Ans. (2)`
+  assert.equal(readEndAnswerSection(raw), null)
+  assert.match(stripEndAnswerSection(raw), /thin prism/)
+  assert.match(stripEndAnswerSection(raw), /last chemistry question/)
+  const facts = buildPaperFacts(raw)
+  assert.equal(facts.known, true, facts.notes?.join(' ') || 'facts unknown')
+  assert.equal(facts.expectedQuestionCount, 75)
+})
+
 await test('quality: an overlong option that reads like a solution is flagged; an AI answer that disagrees is noted', () => {
   const items = paperItemsFromMathpixOcr(inline)
   const longOption = `Carbon dioxide reacts with calcium hydroxide. ${'The lime water turns milky because a white solid forms in it. '.repeat(6)}Hence the gas is carbon dioxide.`

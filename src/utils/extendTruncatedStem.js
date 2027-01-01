@@ -116,7 +116,7 @@ import {
   peelMatchingSolutionProseFromStem,
   peelPrintedAnswerFromStem,
 } from './answerProvenance.js'
-import { restoreDroppedMsOnGivenLine } from './mathpixCleanPipeline.js'
+import { restoreDroppedMsOnGivenLine, restoreQuantumAzimuthalL } from './mathpixCleanPipeline.js'
 import { repairSmashedWeightSubscripts } from './wrapBareLatexRuns.js'
 import { assignUniqueOfficialPyqNumbers, officialPyqExpectedTotal } from './officialPyqMissingSlots.js'
 import { peelGluedMcqOptions } from './peelGluedMcqOptions.js'
@@ -1677,6 +1677,7 @@ function spliceListIIntoStem(stem, listIBlock) {
     if (pRow && qAt >= 0) return `${t.slice(0, qAt)}${pRow[0]}\n${t.slice(qAt)}`
   }
   if (hasListIEntries(t) && countListMarkers(t, ['P']) >= 1) return t
+  if (hasListIEntries(t) && countListMarkers(t, ['A', 'B', 'C', 'D']) >= 3) return t
   const ii = standaloneListTwoIndex(t)
   const iAt = standaloneListIIndex(t)
   if (iAt >= 0) {
@@ -1789,9 +1790,11 @@ export function restoreMissingListIFromSource(stem, options, source) {
   // P–S drawings): the OCR search pasted another question's lists over it.
   const listIHead = text.search(/(?:List|Column)\s*[-–]?\s*I(?!I)\b/i)
   if (listIHead >= 0 && hasOriginalPageCrop(text.slice(listIHead))) return text
+  // A complete Main List-I already has (A)–(D). A List-I heading alone is not a
+  // missing (P) row — that search copied Q28's physics rows onto 23 Jan S1 Q66.
+  if (hasListIEntries(text, options) && countListMarkers(text, ['A', 'B', 'C', 'D']) >= 3) return text
   const missingPRow =
-    countListMarkers(text, ['P']) < 1 &&
-    (countListMarkers(text, ['Q', 'R', 'S']) >= 2 || standaloneListIIndex(text) >= 0)
+    countListMarkers(text, ['P']) < 1 && countListMarkers(text, ['Q', 'R', 'S']) >= 2
   if (!matchQuestionMissingListI({ text, options }) && !missingPRow) return text
   // Already has the List-I drawings — only label (P). Never splice a figure
   // from another page (that stole Q50’s scheme).
@@ -3002,10 +3005,10 @@ export function healUploadQuestionCard(q, source, map) {
     const withoutOpts = stemWithoutOptionPanelFigures(q)
     if (withoutOpts) q = { ...q, text: withoutOpts }
   }
-  const textFixed = repairScanStructureCodes(restoreDroppedMsOnGivenLine(String(q.text ?? '')))
+  const textFixed = repairScanStructureCodes(restoreQuantumAzimuthalL(restoreDroppedMsOnGivenLine(String(q.text ?? ''))))
     .replace(/\n[ \t]*\}[ \t]*\n/g, ' ')
     .replace(/(?:^|\n)[ \t]*\}[ \t]*(?=\n|$)/g, '\n')
-  const passageFixed = restoreDroppedMsOnGivenLine(String(q.passageText ?? ''))
+  const passageFixed = restoreQuantumAzimuthalL(restoreDroppedMsOnGivenLine(String(q.passageText ?? '')))
   if (textFixed !== String(q.text ?? '') || (q.passageText != null && passageFixed !== String(q.passageText))) {
     q = {
       ...q,

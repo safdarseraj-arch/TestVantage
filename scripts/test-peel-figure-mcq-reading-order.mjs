@@ -27,6 +27,17 @@ const ordered = orderFigureOptionsReadingOrder(swapped)
 assert.deepEqual(ordered, [TL, TR, BL, BR], 'column-major B/C swap becomes reading order')
 assert.equal(orderFigureOptionsReadingOrder([TL, TR, BL, BR]), null, 'already ordered stays null')
 
+const colFig = (h, y, x) => `![](${base}?height=${h}&width=400&top_left_y=${y}&top_left_x=${x})`
+const colLeft1 = colFig(413, 1571, 310)
+const colLeft2 = colFig(440, 2042, 310)
+const colRight3 = colFig(415, 484, 1245)
+const colRight4 = colFig(451, 953, 1244)
+assert.equal(
+  orderFigureOptionsReadingOrder([colLeft1, colLeft2, colRight3, colRight4]),
+  null,
+  'two columns that do not share rows stay in printed (1)(2) then (3)(4) order',
+)
+
 const body = `The correct molecular orbital diagram for $\\mathrm{F}_{2}$ molecule in the ground state is
 \\begin{itemize}
 \\item[(A)]

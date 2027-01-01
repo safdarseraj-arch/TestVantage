@@ -1063,3 +1063,130 @@ def _seed_between_text(fitter: _Fitter, q, ci, value, url, field, lim):
         return None
     r = crops[0][1]
     return r if r.height < 260 else None
+
+
+_WORK_MARK = ("=", "∫", "", "")
+
+
+def _solution_lead_graph(fitter: _Fitter, q) -> tuple[int, fitz.Rect] | None:
+    """A graph printed under Sol. and above the working, or None when the solution starts with maths."""
+    span = fitter.solution_span(q)
+    if span is None or q.get("sol") is None:
+        return None
+    ci = span[0][0]
+    reg = fitter.region(ci, *span)
+    if reg is None:
+        return None
+    page = fitter.doc[fitter.book.cols[ci]["page"]]
+    sol_y = float(q["sol"][1][1])
+    col_w = reg.width
+    drawings: list[fitz.Rect] = []
+    for drawing in page.get_drawings():
+        rect = drawing.get("rect")
+        if not rect:
+            continue
+        rr = fitz.Rect(rect)
+        if rr.y1 < sol_y - 18 or rr.y0 > reg.y1:
+            continue
+        if rr.x1 < reg.x0 or rr.x0 > reg.x1:
+            continue
+        if rr.width > col_w * 0.9:
+            continue
+        if rr.width < 1 and rr.height < 1:
+            continue
+        drawings.append(rr)
+    if len(drawings) < 8:
+        return None
+    rows: dict[int, list] = {}
+    for word in page.get_text("words"):
+        if word[1] < sol_y + 4 or word[0] < reg.x0 - 2 or word[2] > reg.x1 + 2:
+            continue
+        rows.setdefault(round(word[1] / 4), []).append(word)
+    work_y = None
+    for key in sorted(rows):
+        words = rows[key]
+        text = " ".join(str(w[4]) for w in words)
+        if any(mark in text for mark in _WORK_MARK):
+            work_y = min(float(w[1]) for w in words)
+            break
+        if all(len(str(w[4])) <= 6 for w in words):
+            continue
+        if len(text) >= 12:
+            work_y = min(float(w[1]) for w in words)
+            break
+    band = [r for r in drawings if work_y is None or r.y0 < work_y - 2]
+    if len(band) < 8:
+        return None
+    axis = any(r.width >= 80 and r.height <= 2.5 for r in band)
+    upright = any(r.height >= 28 and r.width <= 2.5 for r in band)
+    if not axis or not upright:
+        return None
+    box = fitz.Rect(band[0])
+    for rect in band[1:]:
+        box |= rect
+    if box.height < 32 or box.width < 70:
+        return None
+    for word in page.get_text("words"):
+        wr = fitz.Rect(word[:4])
+        if work_y is not None and wr.y0 >= work_y - 4:
+            continue
+        if wr.y1 < box.y0 - 8 or wr.y0 > box.y1 + 8:
+            continue
+        if wr.x1 < box.x0 - 12 or wr.x0 > box.x1 + 16:
+            continue
+        if len(str(word[4])) <= 8:
+            box |= wr
+    box.x0 = max(reg.x0, box.x0 - 4)
+    box.x1 = min(reg.x1, box.x1 + 4)
+    box.y0 = max(reg.y0, box.y0 - 3)
+    if work_y is not None:
+        box.y1 = min(box.y1 + 2, work_y - 6)
+    else:
+        box.y1 = min(reg.y1, box.y1 + 2)
+    if box.height < 32 or box.width < 70 or box.y1 <= box.y0:
+        return None
+    return ci, box
+
+
+def crop_booklet_solution_lead_figures(paper_id: str, cards: list[dict[str, Any]]) -> dict[str, Any]:
+    """Cut a solution graph that the scan read as maths and then dropped. Pixels only."""
+    path = _open(paper_id)
+    if path.suffix.lower() != ".pdf":
+        return {"booklet": False, "figures": []}
+    figures: list[dict[str, Any]] = []
+    with _LOCK, fitz.open(str(path)) as doc:
+        if not _looks_like_booklet(path, doc):
+            return {"booklet": False, "figures": []}
+        fitter = _Fitter(doc)
+        if not fitter.usable:
+            return {"booklet": False, "figures": []}
+        save = _saver(fitter, paper_id)
+        for card in cards[:100]:
+            sol = str(card.get("solution") or "")
+            if _PIC.search(sol) or "cdn.mathpix.com" in sol:
+                continue
+            q = fitter.question(card, [])
+            if q is None:
+                try:
+                    n = int(card.get("printedNumber") or 0)
+                except (TypeError, ValueError):
+                    n = 0
+                span = fitter.book.locate_by_page(n, []) if n > 0 else None
+                q = fitter.layout(span) if span else None
+            if q is None:
+                continue
+            found = _solution_lead_graph(fitter, q)
+            if not found:
+                continue
+            ci, box = found
+            url = save(ci, box)
+            if url:
+                figures.append(
+                    {
+                        "id": str(card.get("id") or ""),
+                        "printedNumber": int(card.get("printedNumber") or 0),
+                        "url": url,
+                        "page": fitter.book.cols[ci]["page"] + 1,
+                    }
+                )
+    return {"booklet": True, "figures": figures}

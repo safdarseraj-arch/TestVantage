@@ -495,7 +495,7 @@ function officialPyqApproveCheck(paper, preHealed) {
       storedReviewIndex(paper.questions, q, i),
     )
     if (missingList) errors.push(missingList)
-    errors.push(...paperWideQualityBlockers(paper, filled))
+    errors.push(...paperWideQualityBlockers({ ...ready, questions: healed, preparedText: ocr || ready.preparedText }, filled))
     if (paper.exam === 'jee-advanced' && !isOtherPaper(paper)) {
       const min = pyqExtractLowCountThreshold('jee-advanced')
       const ocrExpected = expectedPyqPaperQuestionTarget(paper.exam, paper.session, paper.preparedText)
@@ -690,43 +690,58 @@ export function validateOfficialPyqForPublish(paper) {
 const FACTS_UNKNOWN_LINE = /facts card is unknown/i
 /** Soft notes that must not stop Publish once cards themselves are clean (failedGoTo empty). */
 const SOFT_PUBLISH_QUALITY_LINE =
-  /institute(?:'s)? options could not be matched|looks like official Q|text differs from the institute|Hybrid AI got a different answer|its answer and solution were not used/i
+  /institute(?:'s)? options could not be matched|looks like official Q|text differs from the institute|Institute says .+ official key says|Hybrid AI got a different answer|its answer and solution were not used/i
 
 /**
- * The quality check failed (re-run when the saved mark is from an older check), or the card count is not the count the admin confirmed
+ * Turn one quality mark into an Approve / Publish error, or '' when the mark
+ * is only a facts-unknown / soft note that confirmed facts already cover.
+ * @param {OfficialPyqPendingPaper} paper
+ * @param {{ passed?: boolean, failedGoTo?: number[], lines?: string[] } | null | undefined} quality
+ */
+function qualityMarkBlockMessage(paper, quality) {
+  if (quality?.passed !== false) return ''
+  const failed = Array.isArray(quality.failedGoTo) ? quality.failedGoTo : []
+  // Confirmed facts stand in for a scan whose instructions give no section counts.
+  // Soft institute / Hybrid AI notes alone must not freeze Publish when no card failed.
+  const lines = (Array.isArray(quality.lines) ? quality.lines : []).filter((line) => {
+    const text = String(line)
+    if (paper.adminFacts?.confirmedAt && FACTS_UNKNOWN_LINE.test(text)) return false
+    if (!failed.length && SOFT_PUBLISH_QUALITY_LINE.test(text)) return false
+    if (!failed.length && FACTS_UNKNOWN_LINE.test(text) && paper.adminFacts?.confirmedAt) return false
+    return true
+  })
+  if (!(failed.length || lines.length)) return ''
+  const nums = failed.slice(0, 24).join(', ')
+  const tip = FACTS_UNKNOWN_LINE.test(String(lines[0] || ''))
+    ? ' Open “Paper facts”, check every row, and press Confirm — then Publish again.'
+    : ' Fix it before continuing.'
+  return `The quality check has not passed.${nums ? ` Go to Q ${nums}.` : ` ${lines[0] || ''}`}${tip}`
+}
+
+/**
+ * The quality check failed (always re-run on the current cards), or the card count is not the count the admin confirmed
  * (a question lost by the split renumbers the rest, so no slot looks empty — 2025 P2 Q5).
+ * A saved pass is not trusted on its own: a later edit, or a missing mark, must not let Approve through.
  * @param {OfficialPyqPendingPaper} paper
  * @param {number} filled
  */
 function paperWideQualityBlockers(paper, filled) {
   const errors = []
-  let quality = paper?.localQuality
-  if (quality && quality.revision !== LOCAL_QUALITY_REVISION) {
-    try {
-      const ocr = String(paper.preparedText ?? '').trim() || getOfficialPyqPendingOcrText(paper.id)
-      quality = localOfficialPyqQualityCheck({ ...paper, preparedText: ocr })
-    } catch {
-      quality = null
-    }
+  const saved = paper?.localQuality
+  const savedCurrent = saved && saved.revision === LOCAL_QUALITY_REVISION ? saved : null
+  let live = null
+  try {
+    const ocr = String(paper.preparedText ?? '').trim() || getOfficialPyqPendingOcrText(paper.id)
+    live = localOfficialPyqQualityCheck({ ...paper, preparedText: ocr })
+  } catch {
+    live = null
   }
-  if (quality?.passed === false) {
-    const failed = Array.isArray(quality.failedGoTo) ? quality.failedGoTo : []
-    // Confirmed facts stand in for a scan whose instructions give no section counts.
-    // Soft institute / Hybrid AI notes alone must not freeze Publish when no card failed.
-    const lines = (Array.isArray(quality.lines) ? quality.lines : []).filter((line) => {
-      const text = String(line)
-      if (paper.adminFacts?.confirmedAt && FACTS_UNKNOWN_LINE.test(text)) return false
-      if (!failed.length && SOFT_PUBLISH_QUALITY_LINE.test(text)) return false
-      if (!failed.length && FACTS_UNKNOWN_LINE.test(text) && paper.adminFacts?.confirmedAt) return false
-      return true
-    })
-    if (failed.length || lines.length) {
-      const nums = failed.slice(0, 24).join(', ')
-      const tip = FACTS_UNKNOWN_LINE.test(String(lines[0] || ''))
-        ? ' Open “Paper facts”, check every row, and press Confirm — then Publish again.'
-        : ' Fix it before continuing.'
-      errors.push(`The quality check has not passed.${nums ? ` Go to Q ${nums}.` : ` ${lines[0] || ''}`}${tip}`)
-    }
+  const savedBlock = qualityMarkBlockMessage(paper, savedCurrent)
+  const liveBlock = live ? qualityMarkBlockMessage(paper, live) : ''
+  if (savedBlock) errors.push(savedBlock)
+  else if (liveBlock) errors.push(liveBlock)
+  else if (!live && !savedCurrent) {
+    errors.push('The quality check has not passed. Run the quality check again. Fix it before continuing.')
   }
   const facts = paper?.adminFacts?.confirmedAt ? factsForPaper(paper) : null
   const expected = facts?.known && facts.source === 'admin' ? Number(facts.expectedQuestionCount) || 0 : 0

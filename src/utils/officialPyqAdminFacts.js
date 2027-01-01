@@ -975,12 +975,16 @@ export function enforceAdminFactsOnQuestions(questions, admin, ocr) {
     const slot = slots[i]
     const heading = subjectFromHeading(q, slot.subject) ? subjectHeadingOf(q) : ''
     const { subjectHeading: _h, ...plain } = q
+    // A section can be confirmed as one correct option, while the booklet prints
+    // several correct options for one question ("Ans. (1, 2, 4)"). Keep that key's type.
+    const printedMulti =
+      slot.type === 'single_correct' && Array.isArray(plain.correctIndices) && plain.correctIndices.length > 1
     let next = {
-      ...withFactType(plain, slot.type),
+      ...withFactType(plain, printedMulti ? 'multiple_correct' : slot.type),
       ...(heading ? { subjectHeading: heading } : {}),
       subject: slot.subject,
       subjectSource: 'admin_facts',
-      typeSource: 'admin_facts',
+      typeSource: printedMulti ? 'institute_ocr' : 'admin_facts',
       paperPart: slot.part,
       printedNumber: slot.printed,
     }

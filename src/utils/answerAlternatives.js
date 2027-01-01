@@ -13,13 +13,15 @@ const PART_RE = new RegExp(String.raw`^\[?\s*(${NUM})\s*(?:(?:to|–|—)\s*(${N
 export const BONUS_MARKS_TO_ALL_RE =
   /(?:^|\n)[ \t]*(?:\\section\*?\{\s*)?(?:(?:FULL\s+)?MARKS\s+(?:AWARDED\s+)?TO\s+ALL|BONUS(?:\s+QUESTION)?)[ \t]*\}?[ \t]*(?=\n|$)/i
 
-/** "Zero Marks to all" printed where the key would be (JEE Advanced 2012 P2 Q23, Q60). */
+/** "Zero Marks to all" or Allen "Ans. (Dropped)" printed where the key would be. */
 export const ZERO_MARKS_TO_ALL_RE =
-  /(?:^|\n)[ \t]*(?:\\section\*?\{\s*)?(?:(?:Official\s+)?Ans(?:wer)?s?\.?\s*[:.\-=]?\s*)?(?:ZERO|NO|0)\s+MARKS?\s+(?:AWARDED\s+)?TO\s+ALL[ \t.]*\}?[ \t]*(?=\n|$)/i
+  /(?:^|\n)[ \t]*(?:\\section\*?\{\s*)?(?:(?:Official\s+)?Ans(?:wer)?s?\.?\s*[:.\-=]?\s*)?(?:(?:ZERO|NO|0)\s+MARKS?\s+(?:AWARDED\s+)?TO\s+ALL|\(?\s*DROPPED\s*\)?)[ \t.]*\}?[ \t]*(?=\n|$)/i
 
 /** Printed key text (Compare's printed answer, an edit box) saying no one scores. @param {unknown} raw */
 export function isZeroMarksToAllKey(raw) {
-  return /^\s*(?:(?:Official\s+)?Ans(?:wer)?s?\.?\s*[:.\-=]?\s*)?(?:zero|no|0)\s+marks?\s+(?:awarded\s+)?to\s+all\b/i.test(String(raw ?? ''))
+  return /^\s*(?:(?:Official\s+)?Ans(?:wer)?s?\.?\s*[:.\-=]?\s*)?(?:(?:zero|no|0)\s+marks?\s+(?:awarded\s+)?to\s+all|dropped)\b/i.test(
+    String(raw ?? '').replace(/^\s*\((.*)\)\s*$/, '$1'),
+  )
 }
 
 /**

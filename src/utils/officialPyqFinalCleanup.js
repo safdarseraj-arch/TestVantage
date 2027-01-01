@@ -198,6 +198,9 @@ export function cleanOfficialPyqKnownLeftovers(q, ocr = '') {
     text = withoutTrailingDuplicateOptions({ ...next, text })
     text = stemWithoutScanPlaceholders(text) || text
     text = withoutPublisherLines(text)
+    // A lone "NTA" under the question is the start of the printed key line, not the question
+    // (JEE Main 23 Jan 2026 Shift 1 Q74).
+    text = text.replace(/\n[ \t]*NTA[ \t]*$/i, '').trimEnd() || text
     if (text.includes('/original/crops/')) text = withoutRepeatedPictures(text)
     text = withoutBookletAdvertisements(text, ocr) || text
     if (Array.isArray(next.options) && next.options.length >= 2 && next.options.every((o) => String(o ?? '').trim())) {
@@ -214,6 +217,10 @@ export function cleanOfficialPyqKnownLeftovers(q, ocr = '') {
     if (typeof next[key] === 'string' && next[key]) {
       let value = key === 'solutionInstitute' ? next[key] : withoutPublisherLines(next[key])
       if (key === 'solution' || key === 'solutionInstitute') value = withoutPrintedAnswerHeaders(value)
+      // Allen prints this under a solution when the calculated value is not one of the choices.
+      if (key === 'solution' || key === 'solutionInstitute') {
+        value = value.replace(/(?:^|\n)[ \t]*No options matching[ \t]*(?=\n|$)/gi, '\n').replace(/\n{3,}/g, '\n\n').trim() || value
+      }
       value = withoutBookletAdvertisements(value, ocr)
       value = withoutFigureWrappers(value)
       value = withBrokenStructureJoins(value)

@@ -358,10 +358,77 @@ export function lineLabelledLetterOptions(question) {
   return { start: /** @type {number} */ (run[0].index) + (run[0][0].startsWith('\n') ? 1 : 0), options: out }
 }
 
+/**
+ * JEE Main choices printed as (1)–(4) after statements or a short given list.
+ * Those earlier (A)/(B) lines are part of the question, not the choices.
+ * @param {string} text
+ * @returns {string[] | null}
+ */
+function numberedChoicesAfterGivenList(text) {
+  const src = String(text ?? '')
+  const re = /(?:^|\n)[ \t]*(?:\\item\s*\[\s*)?\(\s*([1-4])\s*\)(?:\s*\])?[ \t]*/g
+  const hits = [...src.matchAll(re)]
+  /** @type {RegExpMatchArray[] | null} */
+  let run = null
+  for (let i = 0; i < hits.length; i += 1) {
+    if (hits[i][1] !== '1') continue
+    const got = [hits[i]]
+    let expect = 2
+    for (let j = i + 1; j < hits.length && expect <= 4; j += 1) {
+      if (Number(hits[j][1]) === expect) {
+        got.push(hits[j])
+        expect += 1
+      }
+    }
+    if (got.length === 4) run = got
+  }
+  if (!run) return null
+  const start = /** @type {number} */ (run[0].index)
+  const before = src.slice(0, start)
+  const givenOrStatements = /(?:^|\n)[ \t]*(?:\\item\s*\[\s*)?\(?\s*[A-E]\s*[.):\]]/im.test(before)
+  if (!givenOrStatements) return null
+  const after = src.slice(/** @type {number} */ (run[3].index) + run[3][0].length)
+  if (/(?:^|\n)[ \t]*(?:\\item\s*\[\s*)?\(\s*A\s*\)/.test(after) && /\(\s*D\s*\)/.test(after)) return null
+  const options = run.map((m, k) => {
+    const from = /** @type {number} */ (m.index) + m[0].length
+    const to = k < 3 ? /** @type {number} */ (run[k + 1].index) : src.length
+    return src
+      .slice(from, to)
+      .replace(/\\end\{(?:itemize|enumerate)\}[\s\S]*$/i, '')
+      .replace(/\\begin\{(?:itemize|enumerate)\}[\s\S]*$/i, '')
+      .trim()
+  })
+  return options.every(Boolean) ? options : null
+}
+
+/** `\item[(1)]` … `\item[(4)]` even when Mathpix dropped the `\begin{itemize}`. */
+function looseNumberedItemOptions(text) {
+  const src = String(text ?? '')
+  if (/\\item\s*\[\s*\(\s*[A-D]\s*\)\s*\]/i.test(src)) return null
+  const byLabel = ['', '', '', '']
+  let labelled = 0
+  for (const m of src.matchAll(
+    /\\item\s*\[\s*\(\s*([1-4])\s*\)\s*\]\s*([\s\S]*?)(?=\\item\b|\\end\{(?:itemize|enumerate)\}|$)/g,
+  )) {
+    const idx = Number(m[1]) - 1
+    const body = String(m[2] ?? '')
+      .replace(/\\end\{(?:itemize|enumerate)\}\s*$/i, '')
+      .trim()
+    if (!body || byLabel[idx]) continue
+    byLabel[idx] = body
+    labelled += 1
+  }
+  return labelled === 4 && byLabel.every(Boolean) ? byLabel : null
+}
+
 export function instituteOptionsOf(question) {
   const text = String(question ?? '')
+  const numbered = numberedChoicesAfterGivenList(text)
+  if (numbered) return numbered
   const lettered = lineLabelledLetterOptions(text)
   if (lettered) return lettered.options
+  const loose = looseNumberedItemOptions(text)
+  if (loose) return loose
   const env = text.match(/\\begin\{(?:enumerate|itemize)\}([\s\S]*?)\\end\{(?:enumerate|itemize)\}/)
   if (env) {
     // Prefer labelled items "\item[(1)] …" / "\item[(A)] …" so a missing (1) still lands in the right slot.
@@ -625,7 +692,11 @@ export function repairInstituteCardOptions(options) {
       const compactOther = other.replace(/\s+/g, ' ').trim()
       if (compactBody.endsWith(compactOther) && compactBody !== compactOther) {
         const cut = body.toLowerCase().lastIndexOf(other.toLowerCase())
-        body = (cut > 0 ? body.slice(0, cut) : body.slice(0, body.length - other.length)).trim()
+        const leftover = (cut > 0 ? body.slice(0, cut) : body.slice(0, body.length - other.length)).trim()
+        // "B, C and E only" ends with the shorter choice "C and E only". That is the printed
+        // option, not a glued copy of the other choice.
+        if (leftover.length < 12 || /[,;]$/.test(leftover) || /\b(?:and|or)$/i.test(leftover)) continue
+        body = leftover
         next[i] = body
         changed = true
       }

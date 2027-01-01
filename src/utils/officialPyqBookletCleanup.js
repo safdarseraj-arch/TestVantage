@@ -400,7 +400,12 @@ export function bookletMatchListFix(q, ocr = '') {
   if (!/^\s*Match\b/i.test(text) || hasPicture(text) || /<smiles/i.test(text)) return ''
   const own = readMainMatchLists(text)
   const scan = ocr ? bookletMatchLists(q, ocr) : ''
-  if (!scan) return own && text.includes('\\item') ? mainMatchListsText(text) : ''
+  if (!scan) {
+    // A List-II table that already reads as complete lists is written out, so the card
+    // does not keep raw tabular source (2026 Main 23 Jan Q66).
+    if (own && (text.includes('\\item') || /\\begin\{tabular\}/.test(text))) return mainMatchListsText(text)
+    return ''
+  }
   if (!own) return /(?:List|Column)\s*[-–]?\s*I/i.test(text) ? scan : ''
   const printed = readMainMatchLists(scan)
   if (!printed) return mainMatchListsText(text)
@@ -414,12 +419,56 @@ export function bookletMatchListFix(q, ocr = '') {
   return mainMatchListsText(text)
 }
 
+/** Question text between this printed number and the next, even when the booklet printed no Ans. line. */
+function bookletQuestionText(ocr, n) {
+  if (!(n > 0)) return ''
+  const src = String(ocr ?? '')
+  const markers = [...src.matchAll(QUESTION_MARKER)]
+  const at = markers.findIndex((m) => Number(m[1] || m[2] || m[3]) === n)
+  if (at < 0) return ''
+  const start = /** @type {number} */ (markers[at].index) + markers[at][0].length
+  const end = at + 1 < markers.length ? /** @type {number} */ (markers[at + 1].index) : src.length
+  return src.slice(start, end)
+}
+
+/**
+ * A page crop kept the first line of a printed reaction and dropped the next arrow
+ * (JEE Main 23 Jan 2026 Shift 2 Q75: aq. NaOH / Δ → (Q)).
+ * @returns {string} the stem with that printed arrow put back, or ''
+ */
+function stemWithDroppedReactionStep(text, scanQuestion) {
+  const have = String(text ?? '')
+  if (!/\\includegraphics|\/original\/crops\//.test(have) || /\\xrightarrow\b/.test(have)) return ''
+  const scan = String(scanQuestion ?? '')
+  const figAt = scan.search(/\\includegraphics|!\[[^\]]*\]\(|cdn\.mathpix\.com\/cropped\//)
+  if (figAt < 0) return ''
+  const after = scan.slice(figAt)
+  const arrow = after.match(/\$\$?\\xrightarrow[\s\S]{0,220}?\$\$?/)
+  if (!arrow) return ''
+  const line = arrow[0].trim()
+  const ask = have
+    .replace(/\\includegraphics(?:\[[^\]]*\])?\{[^}]+\}/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+  const probe = ask.slice(0, 24)
+  if (probe.length < 16) return ''
+  const scanAsk = scan.replace(/\s+/g, ' ')
+  if (!scanAsk.includes(probe.slice(0, 16))) return ''
+  const arrowAt = scanAsk.indexOf(line.replace(/\s+/g, ' '))
+  const askAt = scanAsk.indexOf(probe.slice(0, 16))
+  if (arrowAt < 0 || askAt < 0 || arrowAt > askAt) return ''
+  return have.replace(/(\\includegraphics(?:\[[^\]]*\])?\{[^}]+\})/, `$1\n${line}`)
+}
+
 /** Restore missing opening quantities and broken numbered options from the booklet scan. */
 export function restoreBookletCardFromScan(q, ocr = '') {
   if (!q || !ocr) return q
   const lists = bookletMatchListFix(q, ocr)
   if (lists && lists !== q.text) q = { ...q, text: lists }
   const block = bookletBlockForCard(q, ocr)
+  const scanQuestion = block?.question || bookletQuestionText(ocr, Number(q.printedNumber || q.questionNumber))
+  const continued = stemWithDroppedReactionStep(q.text, scanQuestion)
+  if (continued) q = { ...q, text: continued }
   if (!block) return q
   let next = q
   if (String(next.questionType ?? '') === 'single_correct' && Array.isArray(next.options) && next.options.length === 4) {

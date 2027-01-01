@@ -3368,38 +3368,67 @@ def _is_marking_scheme_word(
     return False
 
 
-def _scheme_window_on_page(
-    page: fitz.Page, printed_number: int = 0, card_text: str = ""
-) -> tuple[float, float] | None:
-    """(y_after_lead, y_before_options) for a reaction-scheme stem, or None if unsure."""
-    words = _page_words_frac(page)
-    if not words:
-        return None
-    q_starts: list[tuple[float, int]] = []
+def _scheme_question_starts(
+    words: list[tuple[float, float, float, float, str]],
+) -> list[tuple[float, int, float]]:
+    """(y, number, x) for printed question markers, including two-column booklets."""
+    q_starts: list[tuple[float, int, float]] = []
     for x0, y0, _x1, _y1, text in words:
+        if y0 > 0.92:
+            continue
         n = 0
         m = _QUESTION_MARKER_RE.match(text)
         if m and (x0 < 0.3 or 0.5 <= x0 < 0.8):
             n = int(m.group(1))
         else:
             alt = re.match(r"^\*{0,2}(\d{1,3})\.?$", text)
-            if alt and x0 < 0.3:
+            # Allen booklets print "62." at the left of each column, including the right column.
+            if alt and (x0 < 0.22 or 0.48 <= x0 < 0.66):
                 n = int(alt.group(1))
         if n > 0:
-            q_starts.append((y0, n))
+            q_starts.append((y0, n, x0))
     q_starts.sort()
+    return q_starts
+
+
+def _scheme_column_bounds(q_starts: list[tuple[float, int, float]], printed_number: int) -> tuple[float, float]:
+    """Full width on a one-column page; the question's own column on a two-column booklet."""
+    two_col = any(x >= 0.45 for _y, _n, x in q_starts) and any(x < 0.45 for _y, _n, x in q_starts)
+    if not two_col:
+        return 0.0, 1.0
+    hit = next((x for _y, n, x in q_starts if n == printed_number), 0.0)
+    if hit >= 0.45:
+        return 0.50, 0.98
+    return 0.02, 0.50
+
+
+def _scheme_window_on_page(
+    page: fitz.Page, printed_number: int = 0, card_text: str = ""
+) -> tuple[float, float, float, float] | None:
+    """(y_after_lead, y_before_options, x0, x1) for a reaction-scheme stem, or None if unsure."""
+    words = _page_words_frac(page)
+    if not words:
+        return None
+    q_starts = _scheme_question_starts(words)
+    col_x0, col_x1 = _scheme_column_bounds(q_starts, int(printed_number or 0))
 
     def region_for_number(num: int) -> tuple[float, float] | None:
-        hits = [i for i, (_y, n) in enumerate(q_starts) if n == num]
+        hits = [i for i, (_y, n, _x) in enumerate(q_starts) if n == num]
         if not hits and num >= 10:
             # FIITJEE text layer sometimes splits Q.37 → "Q.3" (seen on 2023 P1 p29).
             prefix = num // 10
-            hits = [i for i, (_y, n) in enumerate(q_starts) if n == prefix]
+            hits = [i for i, (_y, n, _x) in enumerate(q_starts) if n == prefix]
         if not hits:
             return None
         i = hits[0]
         y0 = q_starts[i][0]
-        y1 = q_starts[i + 1][0] if i + 1 < len(q_starts) else 0.95
+        # The next question in the other column can sit above this one. Stay in this column.
+        later = [
+            y
+            for y, _n, x in q_starts
+            if y > y0 + 0.01 and ((col_x1 - col_x0) >= 0.9 or col_x0 <= x < col_x1)
+        ]
+        y1 = later[0] if later else 0.95
         return y0, y1
 
     region = region_for_number(int(printed_number)) if printed_number > 0 else None
@@ -3420,8 +3449,8 @@ def _scheme_window_on_page(
                     cue_y = y1
                     break
         if cue_y is not None:
-            above = [y for y, _n in q_starts if y <= cue_y + 0.01]
-            below = [y for y, _n in q_starts if y > cue_y + 0.02]
+            above = [y for y, _n, x in q_starts if y <= cue_y + 0.01 and col_x0 <= x < col_x1]
+            below = [y for y, _n, x in q_starts if y > cue_y + 0.02 and col_x0 <= x < col_x1]
             region = (above[-1] if above else max(0.02, cue_y - 0.08), below[0] if below else 0.95)
 
     if region is None:
@@ -3429,8 +3458,10 @@ def _scheme_window_on_page(
     ry0, ry1 = region
 
     lead_y = None
-    for i, (_x0, y0, _x1, y1, text) in enumerate(words):
+    for i, (x0, y0, _x1, y1, text) in enumerate(words):
         if y0 < ry0 - 0.005 or y0 > min(ry1, ry0 + 0.22):
+            continue
+        if not (col_x0 <= x0 < col_x1):
             continue
         if _SCHEME_WORD_RE.match(text) and not _is_marking_scheme_word(words, i):
             lead_y = max(lead_y or 0.0, y1)
@@ -3438,20 +3469,36 @@ def _scheme_window_on_page(
             lead_y = max(lead_y or 0.0, y1)
     if lead_y is None:
         # Lead line is often the first text row after the Q marker.
-        first_rows = [y1 for _x0, y0, _x1, y1, _t in words if ry0 - 0.005 <= y0 <= ry0 + 0.06]
+        first_rows = [
+            y1
+            for x0, y0, _x1, y1, _t in words
+            if ry0 - 0.005 <= y0 <= ry0 + 0.06 and col_x0 <= x0 < col_x1
+        ]
         lead_y = max(first_rows) if first_rows else ry0 + 0.02
 
     opt_y = None
-    for _x0, y0, _x1, _y1, text in words:
+    numbered_y = None
+    letter_y = None
+    for x0, y0, _x1, _y1, text in words:
         if y0 <= lead_y + 0.015 or y0 >= ry1:
             continue
-        if _OPTION_WORD_RE.match(text):
-            opt_y = y0 if opt_y is None else min(opt_y, y0)
+        if not (col_x0 <= x0 < col_x1):
+            continue
+        # JEE Main booklets print (1)–(4). (A)–(D) under a drawing are structure labels,
+        # not the choices (2026 Main 23 Jan Q64). Advanced still ends at (A)–(D).
+        if re.match(r"^\([1-4]\)$", text):
+            numbered_y = y0 if numbered_y is None else min(numbered_y, y0)
+        elif _OPTION_WORD_RE.match(text):
+            letter_y = y0 if letter_y is None else min(letter_y, y0)
+    if numbered_y is not None:
+        opt_y = numbered_y
+    elif letter_y is not None:
+        opt_y = letter_y
     if opt_y is None:
         opt_y = min(ry1, lead_y + 0.22)
     if opt_y - lead_y < 0.045:
         return None
-    return float(lead_y), float(opt_y)
+    return float(lead_y), float(opt_y), float(col_x0), float(col_x1)
 
 
 def _ink_row_clusters(
@@ -3502,6 +3549,8 @@ def find_reaction_scheme_box(
     labels: list[Box] | None = None,
     *,
     bottom_pad: float = _SCHEME_BOTTOM_PAD,
+    x0: float = 0.06,
+    x1: float = 0.94,
 ) -> Box | None:
     """Ink-box the printed scheme between the lead sentence and the options.
 
@@ -3512,6 +3561,19 @@ def find_reaction_scheme_box(
     y1 = min(1.0, float(y_options) - 0.006)
     if y1 - y0 < _SCHEME_MIN_H:
         return None
+    col_x0 = max(0.0, min(0.9, float(x0)))
+    col_x1 = max(col_x0 + 0.2, min(1.0, float(x1)))
+    # A two-column booklet prints the next question beside this one. Ignore that ink.
+    if col_x1 - col_x0 < 0.9:
+        try:
+            import numpy as np
+
+            ink = np.array(ink, copy=True)
+            cols = int(ink.shape[1])
+            ink[:, : max(0, int(round(col_x0 * cols)))] = False
+            ink[:, min(cols, int(round(col_x1 * cols))) :] = False
+        except Exception:
+            pass
     clusters = _ink_row_clusters(ink, y0, y1)
     scored: list[tuple[float, float, float, float]] = []
     for a, b in clusters:
@@ -3522,7 +3584,7 @@ def find_reaction_scheme_box(
         scored.append((dist, -h, a, b))
     if not scored:
         # Soft fallback: whole window ink trim (still refuses blank / page slabs).
-        seed = (_SCHEME_SIDE_INSET, y0, 1.0 - _SCHEME_SIDE_INSET, min(1.0, y1 + bottom_pad))
+        seed = (max(_SCHEME_SIDE_INSET, col_x0), y0, min(1.0 - _SCHEME_SIDE_INSET, col_x1), min(1.0, y1 + bottom_pad))
         snapped = snap_box_to_ink(ink, seed, labels, place="text")
         if snapped is None:
             return None
@@ -3540,7 +3602,7 @@ def find_reaction_scheme_box(
     # Hard ceiling: never grow into option drawings under the scheme (snap reach is 0.05).
     cap_y1 = min(float(y_options) - 0.010, b + max(0.0, float(bottom_pad)))
     box_y0 = max(y0, a - 0.008)
-    seed = (0.06, box_y0, 0.94, cap_y1)
+    seed = (col_x0, box_y0, col_x1, cap_y1)
     # Mask ink below the scheme so snap cannot expand into A–D structure plates.
     rows = int(getattr(ink, "shape", (0, 0))[0] or 0)
     ink_for_snap = ink
@@ -3562,8 +3624,8 @@ def find_reaction_scheme_box(
     if snapped is None:
         return None
     # Keep a generous left margin for lead words / boxed schemes; clamp bottom hard.
-    x0 = min(float(snapped[0]), 0.12)
-    x1 = max(float(snapped[2]), x0 + _SCHEME_MIN_W)
+    x0 = min(float(snapped[0]), max(col_x0, 0.12 if col_x1 - col_x0 >= 0.9 else col_x0 + 0.04))
+    x1 = min(col_x1, max(float(snapped[2]), x0 + min(_SCHEME_MIN_W, col_x1 - col_x0 - 0.02)))
     y_top = max(float(y_lead) + 0.001, min(float(snapped[1]), box_y0))
     y_bot = min(cap_y1, max(float(snapped[3]), b + bottom_pad * 0.65))
     padded = (max(0.0, x0), max(0.0, y_top), min(1.0, x1), min(1.0, y_bot))
@@ -3630,16 +3692,20 @@ def auto_crop_reaction_scheme(
         if window is None:
             last_reason = "no_scheme_window"
             continue
-        y_lead, y_options = window
+        y_lead, y_options, col_x0, col_x1 = window
         ink, labels = _page_ink_and_labels(path, pno)
-        box = find_reaction_scheme_box(ink, y_lead, y_options, labels)
+        box = find_reaction_scheme_box(ink, y_lead, y_options, labels, x0=col_x0, x1=col_x1)
         if box is None:
             last_reason = "no_scheme_ink"
             continue
         try:
             # Top/bottom stay inside the lead line and the option drawings.
+            # Two-column crops must not grow across the divider into the other question.
             crop = crop_original_page(
-                paper_id, pno, {"x0": box[0], "y0": box[1], "x1": box[2], "y1": box[3]}, grow="lr"
+                paper_id,
+                pno,
+                {"x0": box[0], "y0": box[1], "x1": box[2], "y1": box[3]},
+                grow="" if box[2] - box[0] < 0.7 else "lr",
             )
         except (ValueError, OriginalMissingError) as exc:
             last_reason = str(exc)[:120]

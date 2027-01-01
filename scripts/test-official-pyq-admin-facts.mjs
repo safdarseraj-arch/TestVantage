@@ -1070,6 +1070,29 @@ test('FIITJEE \\\\item[] *13. markers cut the chemistry paragraph (2021 P2)', ()
   assert.match(String(cut.get(slots[0].passage) || ''), /bond dissociation energy/)
 })
 
+test('a healed stem that dropped \\mathrm still matches its own scan line, not a similar earlier question', () => {
+  const ocr = [
+    'Q. 19 The equilibrium constant for the reaction $\\mathrm{A}_{19}(g)+\\mathrm{B}(g) \\rightleftharpoons 2 \\mathrm{C}(g)$ is $K_{p}=19.0$ at $T=368 \\mathrm{~K}$. Starting from equimolar amounts the partial pressure is',
+    '(A) $19$',
+    '(B) $20$',
+    '(C) $\\frac{19}{2}$',
+    '(D) $19 \\sqrt{2}$',
+    'Q. 23 The equilibrium constant for the reaction $\\mathrm{A}_{23}(g)+\\mathrm{B}(g) \\rightleftharpoons 2 \\mathrm{C}(g)$ is $K_{p}=23.0$ at $T=388 \\mathrm{~K}$. Starting from equimolar amounts the partial pressure is',
+    '(A) $23$',
+    '(B) $24$',
+    '(C) $\\frac{23}{2}$',
+    '(D) $23 \\sqrt{2}$',
+  ].join('\n')
+  const card = {
+    text: 'The equilibrium constant for the reaction $A_{23}(g)+B(g) \\rightleftharpoons 2 C(g)$ is $K_{p}=23.0$ at $T=388 \\mathrm{~K}$. Starting from equimolar amounts the partial pressure is',
+    options: ['$23$', '$24$', '$\\frac{23}{2}$', '$23 \\sqrt{2}$'],
+    questionType: 'single_correct',
+  }
+  const messages = reviewOfficialPyqCards([card], ocr, null, { cardsOnly: true }).messages.join('\n')
+  assert.doesNotMatch(messages, /OCR text is missing/)
+  assert.doesNotMatch(messages, /19\.0/)
+})
+
 test('solution numbers after Sol.: are not flagged as missing from the card (2021 P2 Q22)', () => {
   const ocr =
     'For the following reaction 2 X + Y the rate of reaction is k[X]. Two moles of X are mixed with one mole of Y. The correct statement(s) about the reaction is(are)\n(A) k is 13.86\n(B) half-life is 50s\n(C) rate at 50 s\n(D) rate at 100 s\n\\item[] Sol.: B,C,D\n2 K = 0.653 / 50\nK = 0.6932 / 100 = 6.332'
@@ -1080,6 +1103,25 @@ test('solution numbers after Sol.: are not flagged as missing from the card (202
   }
   const messages = reviewOfficialPyqCards([card], ocr, null, { cardsOnly: true }).messages.join('\n')
   assert.doesNotMatch(messages, /OCR text is missing/)
+})
+
+test('a booklet key with several correct options stays one-or-more correct inside a single-correct section', () => {
+  const admin = { ...small, confirmedAt: 1 }
+  const multi = {
+    id: 'a',
+    text: 'A prism is coated on the back face. The incident angle must be',
+    options: opts,
+    printedNumber: 1,
+    questionType: 'multiple_correct',
+    correctIndices: [0, 1, 3],
+    subject: 'physics',
+  }
+  const out = enforceAdminFactsOnQuestions([multi, cards[1], cards[3], cards[4]], admin, '')
+  assert.equal(out[0].questionType, 'multiple_correct')
+  assert.deepEqual(out[0].correctIndices, [0, 1, 3])
+  const messages = reviewOfficialPyqCards(out, '', { known: true, slots: validateAdminFacts(admin).slots }, { cardsOnly: true }).messages.join('\n')
+  assert.doesNotMatch(messages, /more than one correct option/)
+  assert.doesNotMatch(messages, /does not match the paper facts/)
 })
 
 test('a printed reaction equation is the scheme, so Quality does not ask for a figure (2021 P2 Q32)', () => {

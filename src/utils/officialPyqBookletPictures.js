@@ -179,6 +179,67 @@ async function repairOriginalPagePictures(paperId) {
   )
 }
 
+/**
+ * Put back a solution graph the scan read as maths and then dropped
+ * (2026 Main 23 Jan Q22). Only when the solution has no picture yet.
+ * @param {string} paperId
+ */
+async function repairBookletSolutionLeadFigures(paperId) {
+  const paper = getOfficialPyqPendingPaper(paperId)
+  if (!paper || paper.status !== 'pending_review') return false
+  const cards = []
+  for (const q of paper.questions || []) {
+    if (!q?.id || officialPyqCleanupProtected(q) || separateInstituteSolution(paper, q)) continue
+    const solution = String(q.solution ?? '')
+    if (!solution.trim() || PIC.test(solution) || /cdn\.mathpix\.com/i.test(solution)) continue
+    PIC.lastIndex = 0
+    cards.push({
+      id: String(q.id),
+      printedNumber: q.printedNumber || q.questionNumber,
+      text: String(q.text ?? ''),
+      solution,
+    })
+  }
+  if (!cards.length) return false
+  let figures = []
+  try {
+    const res = await fetch(`/api/official-pyq/original/${encodeURIComponent(paperId)}/booklet-solution-lead-figures`, {
+      method: 'POST',
+      ...timed(),
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ cards: cards.slice(0, 100) }),
+    })
+    if (!res.ok) return false
+    figures = (await res.json()).figures || []
+  } catch {
+    return false
+  }
+  if (!figures.length) return false
+  const current = getOfficialPyqPendingPaper(paperId)
+  if (!current || current.status !== 'pending_review') return false
+  const byId = new Map(figures.map((f) => [String(f.id), String(f.url || '')]))
+  const changed = []
+  const questions = (current.questions || []).map((q, index) => {
+    const url = byId.get(String(q?.id || ''))
+    if (!url || officialPyqCleanupProtected(q)) return q
+    const solution = String(q.solution ?? '')
+    if (PIC.test(solution)) {
+      PIC.lastIndex = 0
+      return q
+    }
+    PIC.lastIndex = 0
+    const nextSol = `${image(url)}\n${solution}`.trim()
+    changed.push(index)
+    return {
+      ...q,
+      solution: nextSol,
+      ...(q.solutionInstitute === q.solution ? { solutionInstitute: nextSol } : {}),
+    }
+  })
+  if (!changed.length) return false
+  return Boolean(updateOfficialPyqPendingPaper(paperId, { questions, releaseAdminEditIndexes: changed }))
+}
+
 /** @param {string} paperId */
 export async function repairOfficialPyqBookletPictures(paperId) {
   const paper = getOfficialPyqPendingPaper(paperId)
@@ -193,6 +254,13 @@ export async function repairOfficialPyqBookletPictures(paperId) {
   const ocr = getOfficialPyqPendingOcrText(paperId) || String(live.preparedText ?? '')
   const booklet = officialPyqOcrLooksLikeAllenBooklet(ocr)
   if (!booklet) return pictures
+  let leadFigures = false
+  try {
+    leadFigures = await repairBookletSolutionLeadFigures(paperId)
+  } catch {
+    leadFigures = false
+  }
+  pictures = pictures || leadFigures
 
   const sent = new Map()
   for (const q of live.questions || []) {

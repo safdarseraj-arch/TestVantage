@@ -146,7 +146,23 @@ export function placeReactionSchemeCropOnStem(stem, cropUrl) {
   if (!lead) lead = text.split('\n').find((ln) => ln.trim())?.trim() || text.slice(0, 160)
 
   const include = `\\includegraphics{${url}}`
-  return `${lead}\n${include}`
+  // The ask often sits under the printed structures (2026 Main 23 Jan Q62).
+  const cutAt = cutters.length ? Math.min(...cutters) : -1
+  const tail = cutAt >= 0 ? text.slice(cutAt) : ''
+  const ask = tail
+    .split('\n')
+    .map((line) => line.trim())
+    .filter(
+      (line) =>
+        line.length >= 18 &&
+        /^(?:Arrange|Assuming|Identify|Which|What|How|Find|The correct|The value)\b/i.test(line) &&
+        !/\(\s*i{1,3}\s*\)|\\xrightarrow|\\rightarrow/i.test(line) &&
+        !/^<smiles\b/i.test(line) &&
+        !/^\\includegraphics\b/.test(line) &&
+        !/^\(\s*[1-4]\s*\)/.test(line),
+    )
+    .pop()
+  return ask && !lead.includes(ask) ? `${lead}\n${include}\n${ask}` : `${lead}\n${include}`
 }
 
 /**

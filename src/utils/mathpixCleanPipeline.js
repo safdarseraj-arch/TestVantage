@@ -327,6 +327,21 @@ export function restoreDroppedMsOnGivenLine(text) {
 }
 
 /**
+ * Italic l in quantum numbers is often read as the digit 1
+ * (`n = 3, 1 = 2` for printed `n = 3, l = 2`, 2026 Main 23 Jan Q61).
+ * Only when the same line also names m_l or m_s.
+ * @param {unknown} text
+ */
+export function restoreQuantumAzimuthalL(text) {
+  const raw = String(text ?? '')
+  if (!/quantum|m_\{|m\}_/i.test(raw)) return raw
+  return raw.replace(
+    /((?:\\mathrm\{\s*n\s*\}|\bn)\s*=\s*\d)\s*,\s*1\s*=\s*([0-6])\b/g,
+    '$1, l = $2',
+  )
+}
+
+/**
  * The bracketed [Given: ...] line from this question's scan, when the card dropped it.
  * Empty when the card already has that line, or the scan window has none.
  * @param {unknown} stem
@@ -698,7 +713,7 @@ export function cleanMathpixCardText(text) {
   )
   t = foldStyreneSchemeToTwoLines(foldOrphanedReactionIiiSteps(splitGluedChemDisplayEquations(t)))
   t = inlineSingleSymbolDisplayMath(t)
-  t = restoreDroppedMsOnGivenLine(t)
+  t = restoreQuantumAzimuthalL(restoreDroppedMsOnGivenLine(t))
   t = t.replace(/\$\$\s*(?=\\includegraphics\b)/g, (full, offset, whole) => {
     const opensBefore = (String(whole).slice(0, offset).match(/\$\$/g) || []).length
     return opensBefore % 2 === 1 ? full : ''

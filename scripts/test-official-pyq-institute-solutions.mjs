@@ -228,7 +228,9 @@ await test('answer values as institutes print them', () => {
     ['bonus', 'Bonus'],
     ['Sol. Bonus marks to all students', 'Bonus'],
     ['Marks to all', 'Bonus'],
-    ['Zero marks to all', ''],
+    ['Zero marks to all', 'Dropped'],
+    ['(Dropped)', 'Dropped'],
+    ['Dropped', 'Dropped'],
     ['-5246.50', '-5246.50'],
     ['Sol. -5246.50', '-5246.50'],
     ['\u22122.5', '-2.5'],
@@ -239,6 +241,9 @@ await test('answer values as institutes print them', () => {
     ['- 4', '4'],
     ['- (B)', 'B'],
     ['(A) → (P, Q); (B) → (R)', ''],
+    ['(1, 2, 4)', 'A, B, D'],
+    ['1, 2, 4', 'A, B, D'],
+    ['1, 2', '[1 to 2]'],
   ]
   for (const [raw, want] of cases) assert.equal(normalizeInstituteAnswer(raw), want, raw)
 })
@@ -845,6 +850,17 @@ await test('the matcher on its own: entries without text follow the numbers only
     'delta e lies between 1.0 and 1.6 milliradians delta e is proportional to delta n',
   ])
   assert.equal(unglued?.[3], 'delta e lies between 1.0 and 1.6 milliradians')
+  const combination = repairInstituteCardOptions([
+    'C and E only',
+    'A, D and B only',
+    'B, C and E only',
+    'C and D only',
+  ])
+  assert.equal(combination, null, 'a combination choice that ends with another choice stays whole')
+  const givenThenNumbered = instituteOptionsOf(
+    'Given,\n\\begin{itemize}\n\\item[(A)] n = 5, m = -1\n\\item[(B)] n = 3, l = 2\n\\end{itemize}\nThe maximum number of electrons are :\n(1) 26 and 1\n(2) 4 and 1\n(3) 2 and 4\n(4) 8 and 1',
+  )
+  assert.deepEqual(givenThenNumbered, ['26 and 1', '4 and 1', '2 and 4', '8 and 1'])
   const smashed = repairInstituteCardOptions([
     'The equation f(x)-3 cos 3x = 0 has at least one solution',
     'The equation f(x)-3 sin 3x = -6/pi has at least one solution',
@@ -2702,6 +2718,185 @@ await test('2024 P1 booklet match lists: \\item rows and a one-page tabular beco
   }
   assert.ok(String(circle.text).indexOf('(S)') < String(circle.text).indexOf('\nList-II\n'), String(circle.text))
   assert.doesNotMatch(String(lines.text), /\(1\)[^\n]*\n\(Q\)/, 'List-I and List-II rows are not interleaved')
+})
+
+await test('Allen Ans. (Dropped) keeps the question, and a given list is not saved as the choices', async () => {
+  const { instituteOptionsOf, repairInstituteCardOptions } = await import('../src/utils/instituteSolutionsMatch.js')
+  const ocr = `\\section*{JEE-MAIN}
+PHYSICS
+\\item[36.] Consider light travelling from one medium to another and find the critical angle.
+(1) one
+(2) two
+(3) three
+(4) four
+Ans. (3)
+Sol. The critical angle follows from the two speeds of light.
+\\item[37.] The following diagram shows a Zener diode as a voltage regulator. The resistor should be
+(1) 4000
+(2) 10
+(3) 100
+(4) 1000
+Ans. (Dropped)
+\\item[38.] In hydrogen atom spectrum the statements are
+\\begin{itemize}
+\\item[A.] the maximum wavelength of Lyman series
+\\item[B.] the Balmer series lies in the visible region
+\\item[C.] the minimum wavelength of Paschen series
+\\item[D.] the minimum wavelength of Lyman series
+\\end{itemize}
+\\item[] Choose the correct answer from the options given below :
+(1) B, D Only
+(2) A, B and C Only
+(3) A, B and D Only
+(4) A, B Only
+Ans. (2)
+Sol. Lyman and Balmer follow from the printed wavelengths.
+CHEMISTRY
+\\item[61.] Given,
+\\begin{itemize}
+\\item[(A)] n = 5, m = -1
+\\item[(B)] n = 3, l = 2, m = -1
+\\end{itemize}
+The maximum number of electrons with those quantum numbers are :
+(1) 26 and 1
+(2) 4 and 1
+(3) 2 and 4
+(4) 8 and 1
+Ans. (4)
+Sol. Eight electrons fit the first set and one electron fits the second.
+\\item[63.] The statements that are incorrect about the complex are
+A. It is red
+B. It dissolves in water
+C. The ion has unpaired electrons
+D. The bond angle is close to 90
+Choose the correct answer from the options given below :
+\\begin{itemize}
+\\item[(1)] C and E only
+\\item[(2)] A, D and B only
+\\item[(3)] B, C and E only
+\\item[(4)] C and D only
+\\end{itemize}
+Ans. (3)
+Sol. The printed complex is square planar and diamagnetic.`
+  const read = readInstituteSolutions(ocr, { institute: 'Allen' })
+  assert.equal(read?.entries?.get('physics:37')?.answer, 'Dropped')
+  assert.match(String(read?.entries?.get('physics:37')?.question || ''), /Zener diode/)
+  const q61 = read.entries.get('chemistry:61')
+  assert.deepEqual(instituteOptionsOf(q61.question), ['26 and 1', '4 and 1', '2 and 4', '8 and 1'])
+  const q63 = read.entries.get('chemistry:63')
+  const opts63 = instituteOptionsOf(q63.question)
+  assert.equal(opts63?.[2], 'B, C and E only')
+  assert.equal(repairInstituteCardOptions(opts63), null)
+})
+
+await test('23 Jan graph sketch, broken equals, List-II table smash, and quantum l', async () => {
+  const { mainMatchListsText } = await import('../src/utils/mainMatchLists.js')
+  const { cleanMathpixCardText, restoreQuantumAzimuthalL } = await import('../src/utils/mathpixCleanPipeline.js')
+  const graph = healInstituteSolutionMath(
+    '$$\\begin{aligned}\n& \\\\\n& \\hdashline \\pi / 4 \\\\\n& \\hdashline\n\\end{aligned}$$\n$$A=3$$',
+  )
+  assert.equal(/hdashline/.test(graph), false, graph)
+  assert.match(graph, /A=3/)
+  assert.equal(mathDrawFailure(graph), '')
+
+  const reflexive = healInstituteSolutionMath(
+    '$$=7+7+5+3+1=23=\\ell$$\nMinimum number of element to be added to make it reflexive $=$\\mathrm{m}=4 \\Rightarrow\\{(1,1),(2,2),(3,3),(4,4)\\}$ minimum number of element to be added to make it symmetric $=\\mathrm{n}=6$',
+  )
+  assert.equal(/\$=\$\\mathrm/.test(reflexive), false, reflexive)
+  assert.equal(mathDrawFailure(reflexive), '', reflexive)
+  assert.equal(visibleLatexSourceHits(reflexive).length, 0, reflexive)
+
+  const smashed = `Match List-I with List-II.
+List-I
+Functional group (detection)
+
+A. Unsaturation (Baeyer's test)
+
+B. Alcoholic group
+
+C. Aldehyde group
+
+D. Phenolic group
+
+\\begin{tabular}[t]{|l|l|}
+\\hline & List-II \\\\
+\\hline & Change observed during detection \\\\
+\\hline (I) &
+\\begin{tabular}[t]{l}
+Red colour \\\\
+Appears
+\\end{tabular} \\$\\\\
+\\hline (II) &$ Silver mirror appears \\$\\\\
+\\hline ($III) & Violet colour appears \\$\\\\
+\\hline (IV) &$ Discharge of pink colour \\$\\\\
+\\hline
+\\end{tabular}$
+
+Choose the correct answer from the options given below :`
+  const lists = mainMatchListsText(smashed)
+  assert.match(lists, /\(I\) Red colour Appears/)
+  assert.match(lists, /\(III\) Violet colour appears/)
+  assert.equal(/\\begin\{tabular\}/.test(lists), false, lists)
+  const liveSmash = smashed.replace(/\\\$\\\\/g, '$\\\n')
+  assert.match(mainMatchListsText(liveSmash), /\(II\) Silver mirror appears\n/)
+  assert.equal(/appears \\/.test(mainMatchListsText(liveSmash)), false)
+
+  const fourCol = String.raw`Match List-I with List-II.
+\begin{tabular}[t]{|l|l|l|l|}
+\hline List-I (Relation) & List-II (Law) \\
+\hline A. & $\oint \overrightarrow{\mathrm{E}} \cdot \overrightarrow{\mathrm{d}} \mathrm{l}=-\frac{\mathrm{d}}{\mathrm{dt}} \oint \overrightarrow{\mathrm{B}} \cdot \overrightarrow{\mathrm{da}}$ & I. & Ampere's circuital law. \\
+\hline B. & $\oint \mathrm{B} \cdot \overrightarrow{\mathrm{d}} \mathrm{l}=\mu_{0}(1+\epsilon_{0} \frac{\mathrm{~d} \phi_{\mathrm{E}}}{\mathrm{dt}})$ & II. & Faraday's laws of electromagnetic induction. \\
+\hline (C) & $\oint \overrightarrow{\mathrm{E}} \cdot \overrightarrow{\mathrm{da}}=\frac{1}{\in_{0}} \int \rho \mathrm{dv}$ & III. & Ampere-Maxwell law \\
+\hline (D) & $\oint \overrightarrow{\mathrm{B}} \cdot \overrightarrow{\mathrm{d}} \mathrm{l}=\mu_{0} \mathrm{I}$ & IV. & Gauss's law of electrostatics \\
+\hline
+\end{tabular}
+Choose the correct answer from the options given below :`
+  const four = mainMatchListsText(fourCol)
+  assert.match(four, /\(B\) \$\\oint \\mathrm\{B\}/)
+  assert.match(four, /\(I\+\\epsilon_\{0\}/)
+  assert.match(
+    mainMatchListsText(fourCol.replace('(1+', '\\left(1+').replace('{\\mathrm{dt}})$', '{\\mathrm{dt}}\\right)$')),
+    /\\left\(I\+\\epsilon_\{0\}/,
+  )
+  assert.match(four, /\\epsilon_\{0\}/)
+  assert.equal(/\\in_\{0\}/.test(four), false, four)
+  assert.equal(/\\begin\{tabular\}/.test(four), false, four)
+
+  const quantum = restoreQuantumAzimuthalL(
+    'B. $\\mathrm{n}=3,1=2, \\mathrm{~m}_{1}=-1, \\mathrm{~m}_{\\mathrm{s}}=+\\frac{1}{2}$',
+  )
+  assert.match(quantum, /n\}=3, l = 2/)
+  assert.match(cleanMathpixCardText('B. $\\mathrm{n}=3,1=2, \\mathrm{~m}_{1}=-1$'), /l = 2/)
+})
+
+await test('Allen prints a multi-option key as numbers, and a missing Ans. uses the nearest integer in the solution', () => {
+  const multi = readInstituteSolutions(
+    [
+      'PHYSICS',
+      'Q. 15 A prism is coated on the back face. The incident angle must be',
+      '(1) between 15 and 20',
+      '(2) 15',
+      '(3) more than 25',
+      '(4) less than 15',
+      'Ans. (1, 2, 4)',
+      'Sol. Total internal reflection at the back face needs the angle of incidence at most 15 degrees, so options 1, 2 and 4 all work.',
+    ].join('\n'),
+    { institute: 'Allen' },
+  )
+  assert.equal(multi.entries.get('physics:15')?.answer, 'A, B, D')
+
+  const nearest = readInstituteSolutions(
+    [
+      'CHEMISTRY',
+      'Q. 25 In compound (Q), the percentage of oxygen is ____ %. (Nearest integer)',
+      'Sol.',
+      '![](https://cdn.mathpix.com/cropped/demo-24.jpg?height=170&width=631&top_left_y=601&top_left_x=1167)',
+      'Molecular mass of Q is = 157',
+      "% of oxygen in product 'Q' is = 16/157 x 100 = 10.19 %",
+    ].join('\n'),
+    { institute: 'Allen' },
+  )
+  assert.equal(nearest.entries.get('chemistry:25')?.answer, '10')
 })
 
 resetAll()

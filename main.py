@@ -1587,6 +1587,23 @@ class OfficialPyqBookletCropsRequest(BaseModel):
     scan: list[str] = Field(default_factory=list, max_length=800)
 
 
+@app.post("/api/official-pyq/original/{paper_id}/booklet-solution-lead-figures", tags=["Official PYQ"])
+async def official_pyq_booklet_solution_lead_figures(
+    paper_id: str, body: OfficialPyqBookletStructuresRequest
+) -> dict[str, Any]:
+    """Cut a solution graph that sits under Sol. and was dropped from the card. Pixels only."""
+    import asyncio
+
+    import official_pyq_compare as opc
+    from official_pyq_booklet_crops import crop_booklet_solution_lead_figures
+
+    try:
+        result = await asyncio.to_thread(crop_booklet_solution_lead_figures, paper_id, body.cards)
+    except (opc.OriginalMissingError, ValueError) as exc:
+        raise _compare_http_error(exc) from exc
+    return {"ok": True, **result}
+
+
 @app.post("/api/official-pyq/original/{paper_id}/booklet-crops", tags=["Official PYQ"])
 async def official_pyq_booklet_crops(paper_id: str, body: OfficialPyqBookletCropsRequest) -> dict[str, Any]:
     """Fit every picture of a two-column solutions booklet in one pass. Pixels only; no Gemini."""

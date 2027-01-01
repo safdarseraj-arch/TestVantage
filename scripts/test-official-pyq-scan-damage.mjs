@@ -33,7 +33,8 @@ const { paperItemsFromMathpixOcr, restoreGluedQuestionNumbers } = await import('
 const { LOCAL_QUALITY_REVISION, localOfficialPyqQualityCheck, repairOfficialPyqUntilQuality } = await import(
   '../src/utils/officialPyqLocalQuality.js'
 )
-const { importQuestionsToOfficialPyqPending, validateOfficialPyqForPublish } = await import('../src/utils/officialPyqApproval.js')
+const { approveOfficialPyqPaper, importQuestionsToOfficialPyqPending, validateOfficialPyqForApprove, validateOfficialPyqForPublish } = await import('../src/utils/officialPyqApproval.js')
+const { healUploadQuestionCard, restoreMissingListIFromSource } = await import('../src/utils/extendTruncatedStem.js')
 const { getOfficialPyqPendingPaper, updateOfficialPyqPendingPaper } = await import('../src/utils/officialPyqPendingStore.js')
 const { recheckOfficialPyqCardQuality } = await import('../src/utils/officialPyqCardEdit.js')
 const { buildPaperFacts } = await import('../src/utils/officialPyqPaperFacts.js')
@@ -205,6 +206,105 @@ test('Approve and Publish trust only a current quality mark; confirmed facts sta
   assert.match(validateOfficialPyqForPublish(current).errors.join(' '), /quality check has not passed\. Go to Q 1/)
   const stale = { ...base, localQuality: { revision: 1, passed: true, failedGoTo: [] }, questions: [{ ...answered, correctIndex: undefined }] }
   assert.match(validateOfficialPyqForPublish(stale).errors.join(' '), /quality check has not passed\. Go to Q 1/, 'an old pass is checked again')
+})
+
+test('Approve refuses a remaining quality error even when the saved mark is missing or still says pass', () => {
+  const answered = {
+    id: 'a1',
+    subject: 'physics',
+    questionType: 'single_correct',
+    text: 'A block of mass 2 kg is pushed by a force of 10 N on a smooth floor. Its acceleration is',
+    options: ['2', '5', '10', '20'],
+    correctIndex: 1,
+    answerSource: 'from_paper',
+    solution: 'a = F/m = 5',
+  }
+  const pending = {
+    id: 'approve-gate',
+    status: 'pending_review',
+    year: 2024,
+    exam: 'jee-main',
+    sourceLabel: 'Official NTA',
+    paperLabel: 'Approve gate fixture',
+    adminFacts: { confirmedAt: 1, confirmedBy: 'test' },
+    questions: [answered],
+  }
+  const missingAnswer = { ...answered, correctIndex: undefined }
+  const noMark = { ...pending, questions: [missingAnswer] }
+  assert.match(
+    validateOfficialPyqForApprove(noMark).errors.join(' '),
+    /quality check has not passed\. Go to Q 1/,
+    'Approve must re-run the quality check when no mark is saved',
+  )
+  const stalePass = {
+    ...pending,
+    questions: [missingAnswer],
+    localQuality: { revision: LOCAL_QUALITY_REVISION, passed: true, failedGoTo: [], lines: [] },
+  }
+  assert.match(
+    validateOfficialPyqForApprove(stalePass).errors.join(' '),
+    /quality check has not passed\. Go to Q 1/,
+    'Approve must not trust a saved pass after the card lost its answer',
+  )
+  assert.equal(validateOfficialPyqForApprove({ ...pending, localQuality: { revision: LOCAL_QUALITY_REVISION, passed: true, failedGoTo: [], lines: [] } }).ok, true)
+
+  const stored = importQuestionsToOfficialPyqPending({
+    exam: 'jee-main',
+    year: 2024,
+    sourceLabel: 'Official NTA (approve gate)',
+    questions: [answered],
+  })
+  const imported = getOfficialPyqPendingPaper(stored.id)
+  updateOfficialPyqPendingPaper(stored.id, {
+    adminFacts: { confirmedAt: Date.now(), confirmedBy: 'test' },
+    questions: [{ ...imported.questions[0], answerSource: 'from_paper', correctIndex: undefined }],
+    localQuality: { revision: LOCAL_QUALITY_REVISION, passed: true, failedGoTo: [], lines: [] },
+  })
+  const refused = approveOfficialPyqPaper(stored.id)
+  assert.equal(refused.ok, false, 'Approve itself must refuse a remaining quality error')
+  assert.match((refused.errors || []).join(' '), /quality check has not passed/)
+  assert.equal(getOfficialPyqPendingPaper(stored.id).status, 'pending_review')
+})
+
+test('heal must not copy another Match List-I onto a complete Main card (23 Jan S1 Q66)', () => {
+  const ocr = [
+    '\\item[28.] Match List-I with List-II.',
+    'List-I',
+    'Relation',
+    '\\item[(A)] Faraday law relation',
+    '\\item[(B)] Ampere Maxwell relation',
+    '\\item[(C)] Gauss electrostatics relation',
+    '\\item[(D)] Ampere circuital relation',
+    'List-II',
+    '\\item[(I)] Ampere circuital law',
+    '\\item[(II)] Faraday law',
+    '\\item[(III)] Ampere-Maxwell law',
+    '\\item[(IV)] Gauss law',
+    'Ans. (2)',
+    '\\item[66.] Match List-I with List-II.',
+    'List-I',
+    'Functional group (detection)',
+    '\\item[(A)] Unsaturation (Baeyer test)',
+    '\\item[(B)] Alcoholic group (Ceric ammonium nitrate test)',
+    '\\item[(C)] Aldehyde group (Tollen reagent)',
+    '\\item[(D)] Phenolic group (FeCl3 test)',
+    'List-II',
+    '\\item[(I)] Red colour Appears',
+    '\\item[(II)] Silver mirror appears',
+    '\\item[(III)] Violet colour appears',
+    '\\item[(IV)] Discharge of pink colour',
+    'Ans. (3)',
+  ].join('\n')
+  const text =
+    'Match List-I with List-II.\n\nList-I\nFunctional group (detection)\n(A) Unsaturation (Baeyer test)\n(B) Alcoholic group (Ceric ammonium nitrate test)\n(C) Aldehyde group (Tollen reagent)\n(D) Phenolic group (FeCl3 test)\n\nList-II\nChange observed during detection\n(I) Red colour Appears\n(II) Silver mirror appears\n(III) Violet colour appears\n(IV) Discharge of pink colour\n\nChoose the correct answer from the options given below :'
+  const options = ['A-III, B-IV, C-II, D-I', 'A-III, B-IV, C-I, D-II', 'A-IV, B-I, C-II, D-III', 'A-IV, B-III, C-II, D-I']
+  assert.equal(restoreMissingListIFromSource(text, options, ocr), text)
+  const healed = healUploadQuestionCard(
+    { text, options, questionType: 'single_correct', printedNumber: 66, questionNumber: 66 },
+    ocr,
+  )
+  assert.match(String(healed?.text ?? ''), /Unsaturation/)
+  assert.doesNotMatch(String(healed?.text ?? ''), /Faraday/)
 })
 
 test('paper facts are unknown when the scan prints question numbers above its section instructions total', () => {

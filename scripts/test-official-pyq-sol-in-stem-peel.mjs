@@ -94,4 +94,15 @@ assert.ok(livePeel, 'overlap peel tolerates mathrm vs bare C drift')
 assert.equal(/General term/i.test(livePeel), false)
 assert.match(livePeel, /value of 2b is\s*$/i)
 
+const ansInWorking = cleanMathpixCardText(
+  '$$\\begin{aligned}\n& \\text { Ans. }=\\frac{10}{3 \\sqrt{38}}\n\\end{aligned}$$',
+)
+assert.match(ansInWorking, /Ans\./, 'working line \\text { Ans. } is not peeled as a printed key')
+assert.match(ansInWorking, /\\frac\{10\}/, 'the fraction after \\text { Ans. } stays')
+assert.equal(
+  /Ans\./.test(peelPrintedAnswerFromStem('The value of x is\nAns. 4')),
+  false,
+  'a real printed Ans. line is still removed',
+)
+
 console.log('ok — sol-in-stem peel (2023 P1 Q13 case)')

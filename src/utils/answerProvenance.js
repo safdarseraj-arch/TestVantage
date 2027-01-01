@@ -77,6 +77,9 @@ function printedAnswerTailIsAskWording(fullMatch, value, before) {
   ) {
     return true
   }
+  // `\text { Ans. }=\frac{10}{3\sqrt{38}}` is the last line of the working, not a printed key
+  // (2026 Main 23 Jan Q20). Peeling it leaves `\text {` and the solution does not draw.
+  if (/\\text\s*\{[^}]*$/i.test(String(before ?? ''))) return true
   return false
 }
 

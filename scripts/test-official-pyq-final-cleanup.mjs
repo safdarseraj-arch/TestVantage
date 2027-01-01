@@ -357,3 +357,69 @@ console.log('ok - a later save cannot restore duplicate options, while Undo can 
   assert.match(clean(card, '').solution, /0 \\\\ 2 \\end\{array\}/)
   console.log('ok - a solution column that lost its last printed entry takes that entry from the question')
 }
+
+{
+  const card = {
+    text: 'The number of products which can exhibit optical isomerism from these is ____.\nNTA',
+    printedNumber: 74,
+    questionType: 'numerical',
+    options: [],
+    solution: 'Count the chiral products.',
+  }
+  assert.equal(clean(card, '').text.includes('NTA'), false)
+  console.log('ok - a lone NTA line under the question is removed')
+}
+
+{
+  const card = {
+    text: 'The percentage error in the ratio of EMFs is ____',
+    options: ['1.45', '1.65', '1.75', '1.55'],
+    solution: '$=1.16\\%$\nNo options matching',
+  }
+  assert.equal(/No options matching/i.test(clean(card, '').solution), false)
+  assert.match(clean(card, '').solution, /1\.16/)
+  console.log('ok - the booklet note "No options matching" leaves the solution')
+}
+
+{
+  const ocr = [
+    '\\item[Q.] 75',
+    '![](https://cdn.mathpix.com/cropped/demo-24.jpg?height=138&width=802&top_left_y=225&top_left_x=1149)',
+    '$\\xrightarrow[\\Delta]{\\text { aq. } \\mathrm{NaOH}}(\\mathrm{Q})$',
+    'In compound (Q) , the percentage of oxygen is ____ %. (Nearest integer)',
+    'Sol. Molecular mass of Q is 157.',
+    '\\item[Q.] 76 Next question starts here and is long enough to close the previous one.',
+    'Ans. (1)',
+  ].join('\n')
+  const card = {
+    text: '\\includegraphics{/api/official-pyq/original/crops/q75.png?page=24&x0=0.55&y0=0.07&x1=0.94&y1=0.12}\nIn compound (Q) , the percentage of oxygen is ____ %. (Nearest integer)',
+    printedNumber: 75,
+    questionType: 'numerical',
+    options: [],
+    solution: 'Molecular mass of Q is 157.',
+  }
+  const next = clean(card, ocr)
+  assert.match(next.text, /\\xrightarrow/)
+  assert.match(next.text, /NaOH/)
+  assert.match(next.text, /percentage of oxygen/)
+  console.log('ok - a cropped reaction keeps the next printed arrow from the scan')
+}
+
+{
+  const card = {
+    text: 'The number of products which can exhibit optical isomerism from these is ____.\nNTA',
+    printedNumber: 74,
+    questionType: 'numerical',
+    options: [],
+    solution: 'Count the chiral products.',
+    correctNumerical: 3,
+  }
+  const out = quality.repairOfficialPyqUntilQuality({
+    id: 'opyq-approved-leftover',
+    status: 'approved',
+    preparedText: '74. The number of products which can exhibit optical isomerism from these is ____.',
+    questions: [card],
+  })
+  assert.equal(String(out.paper.questions[0].text).includes('NTA'), false)
+  console.log('ok - an approved paper still drops a leftover NTA line during repair')
+}

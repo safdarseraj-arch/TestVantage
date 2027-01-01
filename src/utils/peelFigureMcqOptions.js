@@ -188,7 +188,19 @@ export function orderFigureOptionsReadingOrder(options) {
     else rows.push({ y: b.y, items: [b] })
   }
   let ordered = null
-  if (rows.length === 1 && rows[0].items.length === 4) {
+  const xs = [...boxes].sort((a, b) => a.x - b.x)
+  const splitAt = xs.findIndex((b, i) => i > 0 && b.x - xs[i - 1].x > Math.max(180, b.width * 0.6))
+  const leftCol = splitAt === 2 ? xs.slice(0, 2).sort((a, b) => a.y - b.y) : []
+  const rightCol = splitAt === 2 ? xs.slice(2).sort((a, b) => a.y - b.y) : []
+  // A two-column page can print (1)(2) low in the left column and (3)(4) higher in the
+  // right column. Sorting those four by page height puts (3) first and breaks the key.
+  const columnsDoNotShareRows =
+    leftCol.length === 2 &&
+    rightCol.length === 2 &&
+    Math.abs(leftCol[0].y - rightCol[0].y) >= yTol
+  if (columnsDoNotShareRows) {
+    ordered = [...leftCol, ...rightCol].map((it) => it.fig)
+  } else if (rows.length === 1 && rows[0].items.length === 4) {
     ordered = rows[0].items.sort((a, b) => a.x - b.x).map((it) => it.fig)
   } else if (rows.length === 2 && rows.every((r) => r.items.length === 2)) {
     ordered = rows

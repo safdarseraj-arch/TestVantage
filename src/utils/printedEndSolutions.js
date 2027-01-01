@@ -213,12 +213,52 @@ function breakFiitjeeAnswerKeyLines(text) {
   )
 }
 
+/** Printed question numbers, including Allen "\\item[Q.] 25" and "\\item[26.]". */
+const PRINTED_Q_NUM_RE =
+  /\\item\s*\[\s*Q\s*\.?\s*\]\s*(\d{1,3})\b|\\item\s*\[\s*(\d{1,3})\s*\.\s*\]|(?:^|\n)[ \t]*(?:Q\s*\.?\s*)?(\d{1,3})\s*[.)](?=\s+\S)/gi
+
+function printedQuestionNumber(m) {
+  return Number(m[1] || m[2] || m[3])
+}
+
+function highestPrintedQuestionNumber(text) {
+  let max = 0
+  for (const m of String(text ?? '').matchAll(PRINTED_Q_NUM_RE)) {
+    const n = printedQuestionNumber(m)
+    if (n > max) max = n
+  }
+  return max
+}
+
+/**
+ * An advertisement can print "Answer Key" in the middle of an Allen booklet.
+ * The real questions then continue with a higher number and a full stem.
+ * A key printed at the end only repeats numbers already seen, as short key lines.
+ * @param {string} before
+ * @param {string} fromHeading
+ */
+function questionsContinueAfterHeading(before, fromHeading) {
+  const maxBefore = highestPrintedQuestionNumber(before)
+  if (maxBefore < 2) return false
+  const body = String(fromHeading ?? '')
+  for (const m of body.matchAll(PRINTED_Q_NUM_RE)) {
+    const n = printedQuestionNumber(m)
+    if (!(n > maxBefore)) continue
+    const after = body.slice((m.index ?? 0) + m[0].length, (m.index ?? 0) + m[0].length + 180)
+    const words = after.match(/[A-Za-z]{3,}/g) || []
+    if (words.length >= 6) return true
+  }
+  return false
+}
+
 function readEndAnswerSectionOnce(raw) {
   const text = breakFiitjeeAnswerKeyLines(raw.replace(/\r\n?/g, '\n'))
   if (!new RegExp(HEADING_SRC, 'im').test(text)) return null
   for (const m of text.matchAll(headingRe())) {
     const before = text.slice(0, m.index)
     if ((before.match(QUESTION_MARK_RE) || []).length < 2) continue
+    // Mid-booklet "Answer Key" on an ad page is not the end of the paper.
+    if (questionsContinueAfterHeading(before, text.slice(m.index))) continue
     let sectionText = text.slice(m.index)
     const kind = /SOLUTION|EXPLANATION|HINT/i.test(m[1] || '') ? 'solutions' : 'key'
     // FIITJEE: ANSWER KEY then HINTS AND SOLUTIONS. Worked solutions print many "(D)" lines
@@ -317,6 +357,9 @@ export function endKeyAnswerFields(value, q) {
   const v = String(value ?? '').trim().replace(/\band\b/gi, ',')
   if (/^none$/i.test(v) || /^bonus$/i.test(v) || /^marks\s+to\s+all$/i.test(v)) {
     return { bonusMarksToAll: true }
+  }
+  if (/^dropped$/i.test(v) || /^(?:zero|no|0)\s+marks?\s+(?:awarded\s+)?to\s+all$/i.test(v)) {
+    return { zeroMarksToAll: true }
   }
   const letterSets = parseLetterAnswerChoices(v)
   if (letterSets && (q?.questionType === 'multiple_correct' || letterSets.some((set) => set.length > 1))) {

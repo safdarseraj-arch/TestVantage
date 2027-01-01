@@ -341,9 +341,6 @@ export function healAndPersistOfficialPyqPaper(paper, opts = {}) {
   }
   if (
     paper.localQuality?.passed === true &&
-    (paper.localQuality?.sameCheck === 'banner-v1' ||
-      paper.localQuality?.sameCheck === 'banner-v2' ||
-      paper.localQuality?.sameCheck === 'banner-v3') &&
     paper.localQuality?.revision === LOCAL_QUALITY_REVISION
   ) {
     const n = paper.questions?.length ?? 0

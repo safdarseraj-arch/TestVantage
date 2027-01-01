@@ -48,4 +48,10 @@ assert.equal(facts.sections[0].type, 'single_correct')
 assert.equal(facts.sections[1].type, 'numerical')
 assert.equal(facts.sections[1].count, 5)
 assert.equal(buildPaperFacts('JEE Advanced 2026\nSECTION-A\nSECTION-B\n\\item[Q.] 75').known, false)
+const withAdKey = mainBooklet.replace(
+  'PHYSICS',
+  'Answer Key\nALLEN ONLINE\nPHYSICS',
+)
+assert.equal(buildPaperFacts(withAdKey).known, true, 'an ad Answer Key does not hide the rest of the booklet')
+assert.equal(buildPaperFacts(withAdKey).expectedQuestionCount, 75)
 console.log('ok - a JEE Main booklet without section instructions still has known facts')

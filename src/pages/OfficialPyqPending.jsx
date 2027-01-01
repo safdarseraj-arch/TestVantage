@@ -990,9 +990,6 @@ export default function OfficialPyqPending({ kind = 'official', embedded = false
               if (paperIsApprovedOrPublished(paper) || paper.returnedFromPublished === true) return
               if (
                 paper.localQuality?.passed === true &&
-                (paper.localQuality?.sameCheck === 'banner-v1' ||
-                  paper.localQuality?.sameCheck === 'banner-v2' ||
-                  paper.localQuality?.sameCheck === 'banner-v3') &&
                 paper.localQuality?.revision === LOCAL_QUALITY_REVISION
               ) {
                 return

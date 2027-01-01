@@ -192,12 +192,19 @@ function probeOccurrence(flat, stem, probe) {
   return first
 }
 
+/** Heal often unwraps \\mathrm{A} to A. Similar questions must still match their own scan line. */
+function flattenScanText(text) {
+  return String(text ?? '')
+    .replace(/\\mathrm\s*\{([^{}]*)\}/g, '$1')
+    .replace(/\s+/g, ' ')
+}
+
 function nothingLost(q, ocr) {
   const src = String(ocr ?? '')
-  const stem = String(q?.text ?? '').replace(/\s+/g, ' ').trim()
+  const stem = flattenScanText(q?.text).trim()
   if (src.length < 80 || stem.length < 24) return ''
   const probe = stem.slice(0, 40)
-  const flat = src.replace(/\s+/g, ' ')
+  const flat = flattenScanText(src)
   const at = probeOccurrence(flat, stem, probe)
   if (at < 0) return ''
   const next = flat.slice(at + probe.length).search(QUESTION_END)
@@ -293,7 +300,12 @@ function adminFactReasons(q, slot) {
   if (slot.subject && String(q?.subject || '') !== slot.subject) {
     reasons.push('The subject does not match the paper facts')
   }
-  if (slot.type && factTypeOfCard(q) !== slot.type) {
+  const printedMulti =
+    slot.type === 'single_correct' &&
+    factTypeOfCard(q) === 'multiple_correct' &&
+    Array.isArray(q?.correctIndices) &&
+    q.correctIndices.length > 1
+  if (slot.type && factTypeOfCard(q) !== slot.type && !printedMulti) {
     reasons.push('The question type does not match the paper facts')
   }
   if (MCQ_TYPES.has(slot.type) && slot.options > 0 && opts.length !== slot.options) {

@@ -153,8 +153,74 @@ function readLines(text) {
 }
 
 /** @param {unknown} value */
+/**
+ * List-I printed as A–D lines, and List-II alone in a table. A nested tabular inside
+ * one cell ("Red colour / Appears") is joined into that row.
+ * @param {string} text
+ */
+function listTwoTableAsLines(text) {
+  let src = String(text ?? '')
+  // Mathpix can smash a List-II-only table: `\$\\`, `&$`, and `($III)` (2026 Main 23 Jan Q66).
+  if (/\\begin\{tabular\}/.test(src) && /List-II/i.test(src)) {
+    src = src
+      .replace(/\(\s*\$\s*(IV|I{1,3})\s*\)/g, '($1)')
+      // Only a glued `&$` smash. A real math cell is `& $\oint…$` and must keep its dollars
+      // (2026 Main 23 Jan Q28).
+      .replace(/&\$\s*/g, '& ')
+      .replace(/\s*\\\$\s*(?=\\\\)/g, ' ')
+      // Live OCR ends the row with `$\` and a newline, not `\\`.
+      .replace(/[ \t]*(?:\\\$|\$\\)[ \t]*$/gm, ' \\\\')
+      .replace(/\\end\{tabular\}\s*\$/g, '\\end{tabular}')
+  }
+  src = src.replace(
+    /\\begin\{tabular\}(?:\[[^\]]*\])?\s*\{[^{}]*\}((?:(?!\\begin\{tabular\})[\s\S])*?)\\end\{tabular\}/g,
+    (full, body) => (/\\hline|\(I\)/.test(full) && /List-II/i.test(src) ? full : String(body).replace(/\\\\/g, ' ').replace(/\s+/g, ' ').trim()),
+  )
+  const m = src.match(/\\begin\{tabular\}(?:\[[^\]]*\])?\s*\{(?:[^{}]|\{[^{}]*\})*\}([\s\S]*?)\\end\{tabular\}/)
+  if (!m || /\\begin\{tabular\}/.test(m[1])) return src
+  const before = src.slice(0, m.index)
+  if (!/(?:List|Column)\s*[-–]?\s*I\b/i.test(before) || !/\(\s*A\s*\)|(?:^|\n)\s*A\s*[.)]/m.test(before)) return src
+  const rows = m[1]
+    .replace(/\\hline/g, '\n')
+    .split(/\\\\/)
+    .map((r) => r.replace(/\s+/g, ' ').trim())
+    .filter(Boolean)
+  const right = []
+  let sub = ''
+  for (const row of rows) {
+    const cells = row.split(/(?<!\\)&/).map((c) => c.trim())
+    const lab = (cells[0] || cells[1] || '').match(/^\(?\s*(IV|I{1,3})\s*\)?$/)
+    if (!lab) {
+      const head = cells.find((c) => /List-II|Change observed|detection/i.test(c))
+      if (head && !/List-II/i.test(head)) sub = head
+      continue
+    }
+    const body = cells
+      .filter((c) => c && !/^\(?\s*(?:IV|I{1,3})\s*\)?$/.test(c))
+      .join(' ')
+      .replace(/[\s\\$]+$/g, '')
+      .trim()
+    if (lab[1] !== RIGHT[right.length] || !body) return src
+    right.push(`(${lab[1]}) ${body}`)
+  }
+  if (right.length !== 4) return src
+  const after = src.slice(m.index + m[0].length)
+  return `${before.trim()}\n\nList-II\n${sub ? `${sub}\n` : ''}${right.join('\n')}\n${after}`
+}
+
+function healMatchListOcr(text) {
+  let src = String(text ?? '')
+  // Gauss-law OCR reads ε₀ as ∈₀ (2026 Main 23 Jan Q28).
+  src = src.replace(/\\frac\{1\}\{\\in_\{0\}\}/g, '\\frac{1}{\\epsilon_{0}}')
+  // Ampere–Maxwell OCR reads the current I as the digit 1 before ε₀.
+  if (/Ampere-Maxwell|\\phi_\{?\\mathrm\{E\}\}?|\\phi_E/i.test(src)) {
+    src = src.replace(/\\mu_\{0\}(\\left)?\(1\+/g, (_, left) => `\\mu_{0}${left || ''}(I+`)
+  }
+  return src
+}
+
 export function readMainMatchLists(value) {
-  const text = String(value ?? '').replace(/\r\n/g, '\n').trim()
+  const text = listTwoTableAsLines(healMatchListOcr(String(value ?? '').replace(/\r\n/g, '\n').trim()))
   if (!/^Match\b/i.test(text) || text.length > 4000) return null
   if (!/(?:List|Column)\s*[-–]?\s*II/i.test(text) || PICTURE.test(text)) return null
   return text.includes('\\begin{tabular}') ? readTable(text) : readLines(text)

@@ -780,51 +780,10 @@ export default function OfficialPyqPending({ kind = 'official', embedded = false
   ])
 
   useEffect(() => {
-    let cancelled = false
-    let timer = 0
-    const step = () => {
-      if (cancelled) return
-      import('../utils/officialPyqLocalQuality.js')
-        .then(async ({ checkNextPendingPaper, persistOfficialPyqQualityRun }) => {
-          if (cancelled) return 'done'
-          const { anyOfficialPyqUploadRepairActive } = await import('../utils/officialPyqUploadRepair.js')
-          // An upload being repaired already runs these checks. Stay out of its way.
-          if (anyOfficialPyqUploadRepairActive()) return 'wait'
-          let result = checkNextPendingPaper()
-          const { expandPendingOriginalOptionCrops } = await import('../utils/officialPyqCutOptionCrops.js')
-          const expandedId = await expandPendingOriginalOptionCrops({ skip: anyOfficialPyqUploadRepairActive })
-          if (expandedId) {
-            const { getOfficialPyqPendingPaper } = await import('../utils/officialPyqPendingStore.js')
-            const paper = getOfficialPyqPendingPaper(expandedId)
-            if (paper) persistOfficialPyqQualityRun(paper)
-            result = { ...(typeof result === 'object' && result ? result : {}), status: 'more', paperId: expandedId, changed: true }
-          }
-          return result
-        })
-        .then((result) => {
-          if (cancelled || !result) return
-          const status = typeof result === 'string' ? result : result.status
-          if (status === 'wait') {
-            timer = window.setTimeout(step, 5000)
-            return
-          }
-          bump()
-          if (result.paperId && result.paperId === openPreviewIdRef.current) {
-            setPreviewReload((n) => n + 1)
-          }
-          setOpenedPaper((prev) => {
-            if (!prev?.id) return prev
-            return lookupSavedPaperSummary(prev.id) || prev
-          })
-          if (status === 'more') timer = window.setTimeout(step, 400)
-        })
-        .catch(() => {})
-    }
-    timer = window.setTimeout(step, 500)
-    return () => {
-      cancelled = true
-      window.clearTimeout(timer)
-    }
+    // A full paper check on this page thread freezes every button, including the
+    // other pages in this tab. Quality still runs from the Quality button and
+    // during upload repair.
+    return undefined
   }, [bump])
 
   useEffect(() => {

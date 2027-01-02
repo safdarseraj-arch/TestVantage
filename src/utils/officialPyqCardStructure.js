@@ -30,8 +30,11 @@ function plainWords(text) {
 }
 
 function filledOptions(q) {
+  // Keep the whole printed choice. List codes such as "(II), (R)" lose the single
+  // letters if only long words are kept, and two different match questions then look the same
+  // (2019 P2 Q51 and Q53).
   return (Array.isArray(q?.options) ? q.options : [])
-    .map((o) => plainWords(o).join(' ') || String(o ?? '').replace(/\s+/g, '').toLowerCase())
+    .map((o) => String(o ?? '').replace(/\s+/g, ' ').trim().toLowerCase())
     .filter(Boolean)
 }
 
@@ -111,8 +114,14 @@ function duplicateOf(questions, labelled) {
       /correct combination considering/i.test(String(q?.text ?? '')) &&
       /correct combination considering/i.test(String(first?.text ?? '')) &&
       (String(labelled).match(/correct combination considering/gi) || []).length >= before.length + 1
+    // Paragraph pairs reuse "the only CORRECT combination" and differ only in the choices.
+    const pairedCombinationAsk =
+      optionsDiffer &&
+      /only (?:CORRECT|INCORRECT) combination/i.test(String(q?.text ?? '')) &&
+      /only (?:CORRECT|INCORRECT) combination/i.test(String(first?.text ?? ''))
     const distinctMcq =
       sharedMatchAsk ||
+      pairedCombinationAsk ||
       (!exactSameFullStem && (optionsDiffer || distinctFullStem))
     // Only short Match/List template lines may repeat across subjects / far slots.
     // Real stems reprinted under another subject (institute booklet) stay duplicates.

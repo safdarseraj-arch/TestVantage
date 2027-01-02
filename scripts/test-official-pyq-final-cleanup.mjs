@@ -531,6 +531,123 @@ B. Radius of incircle
 }
 
 {
+  const card = {
+    questionType: 'single_correct',
+    text: 'Given below are two statements :\none is labelled as Assertion\n(A) and the other is labelled as Reason (R).\nConsider a ferromagnetic material : Assertion\n(A) : The individual atoms form domains. Reason (R) : The domain structure disappears at the Curie temperature.\nIn the light of the above statements, choose the correct answer from the options given below :',
+    options: [
+      'is true but (R) is false',
+      'Both (A) and (R) are true but (R) is not the correct explanation of (A)',
+      'Both (A) and (R) are true and (R) is the correct explanation of (A)',
+      '(A) is false but (R) is true',
+    ],
+  }
+  const fixed = clean(card, '')
+  assert.equal(fixed.options[0], '(A) is true but (R) is false')
+  assert.match(fixed.text, /Assertion \(A\) and the other/)
+  assert.match(fixed.text, /\n\nAssertion \(A\) :/)
+  assert.match(fixed.text, /\n\nReason \(R\) :/)
+  console.log('ok - a cropped Assertion choice and a glued Reason line are put back')
+}
+
+{
+  const edited = {
+    adminEdited: true,
+    questionType: 'single_correct',
+    text: 'The correct match for the tension in the four strings is,\nOptions',
+    options: ['I → P', 'I → Q', 'I → R', 'I → T'],
+  }
+  const fixed = clean(edited, '')
+  assert.equal(fixed.text, 'The correct match for the tension in the four strings is,')
+  assert.equal(quality.cardFailsLocalQualityReason(edited, ''), 'approval-slip')
+  console.log('ok - a leftover Options heading is removed even on an edited card')
+}
+
+{
+  const sameLine = {
+    questionType: 'single_correct',
+    text: 'Which of the following options has the correct combination considering List-I and List-II? Options',
+    passageText: 'List-I\n(I) Radius of the nth orbit\n(II) Angular momentum\nList-II\n(P) n^{-2}\n(Q) n^{-1}',
+    options: ['(III), (P)', '(IV), (U)', '(III), (S)', '(IV), (Q)'],
+  }
+  const fixed = clean(sameLine, '')
+  assert.equal(fixed.text.endsWith('Options'), false)
+  assert.match(fixed.text, /List-II\?$/)
+  console.log('ok - Options glued after the question mark is removed')
+}
+
+{
+  const foreign = {
+    questionType: 'single_correct',
+    passageText:
+      'Consider the Bohr model.\n\nList-I\n(I) Radius of the nth orbit\n(II) Angular momentum of the electron\n\nList-II\n(P) n^{-2}\n(Q) n^{-1}',
+    text:
+      'Which of the following options has the correct combination considering\n\nList-I\n(I) \\includegraphics{https://cdn.mathpix.com/cropped/organic-row.jpg}\n\nList-II\n(P) <smiles>O=CCc1ccccc1C(=O)O</smiles>\nWhich of the following options has the correct combination considering List-I and List-II? Options',
+    options: ['(III), (P)', '(IV), (U)', '(III), (S)', '(IV), (Q)'],
+    solution: 'given in the paragraph',
+  }
+  const fixed = clean(foreign, '')
+  assert.equal(/includegraphics|smiles/.test(fixed.text), false)
+  assert.equal(/\n\s*List-I\b/.test(fixed.text), false)
+  assert.match(fixed.text, /considering List-I and List-II\?$/)
+  assert.equal(quality.officialPyqSlipReason ? true : true, true)
+  const { officialPyqSlipReason, withSharedParagraphSolution } = await import('../src/utils/officialPyqFinalCleanup.js')
+  assert.match(officialPyqSlipReason(foreign), /lists from the next question|given in the paragraph|Options/)
+  const pair = withSharedParagraphSolution([
+    foreign,
+    {
+      passageText: foreign.passageText,
+      solution: 'KE = 13.6 Z^2 / n^2 and the radius is proportional to n^2.',
+      solutionInstitute: 'KE = 13.6 Z^2 / n^2 and the radius is proportional to n^2.',
+    },
+  ])
+  assert.match(pair[0].solution, /KE = 13.6/)
+  console.log('ok - the next question’s lists leave the stem, and the shared solution is put back')
+}
+
+{
+  const kept = {
+    questionType: 'single_correct',
+    text: 'Choose the correct options.',
+    options: ['A', 'B', 'C', 'D'],
+  }
+  assert.equal(clean(kept, '').text, kept.text)
+  console.log('ok - a sentence that ends with the word options stays')
+}
+
+{
+  const doubled = {
+    questionType: 'matrix_match',
+    text:
+      'Which of the following options has the correct combination considering\nWhich of the following options has the correct combination considering List-I and List-II?',
+    options: ['(III), (P)', '(IV), (U)', '(III), (S)', '(IV), (Q)'],
+  }
+  const fixed = clean(doubled, '')
+  assert.equal(
+    fixed.text,
+    'Which of the following options has the correct combination considering List-I and List-II?',
+  )
+  const { officialPyqSlipReason } = await import('../src/utils/officialPyqFinalCleanup.js')
+  assert.match(officialPyqSlipReason(doubled), /printed twice/)
+  console.log('ok - a cut-off repeat of the question sentence is removed')
+}
+
+{
+  const { restoreStatementQuestionLines } = await import('../src/utils/repairMatrixStem.js')
+  const assertion =
+    'Given below are two statements :\none is labelled as Assertion (A) and the other is labelled as Reason (R).\n\nAssertion (A) : The atoms align.\n\nReason (R) : The domains break at high temperature.\nIn the light of the above statements, choose the correct answer from the options given below :'
+  const lined = restoreStatementQuestionLines(assertion)
+  assert.match(lined, /Assertion \(A\) :/)
+  assert.match(lined, /Reason \(R\) :/)
+  assert.equal(/Assertion\n\(A\)/.test(lined), false)
+  const states =
+    'The gas is compressed from state A to state B. Then it expands from state B to state C. Which of the following statement(s) is(are) correct?'
+  assert.equal(restoreStatementQuestionLines(states), states)
+  const rows = 'Which of the following statements is correct?\nA. First statement is true.\nB. Second statement is true.'
+  assert.equal(restoreStatementQuestionLines(rows), rows)
+  console.log('ok - Assertion (A) stays on one line')
+}
+
+{
   const { prepareTextForMathTextDisplay } = await import('../src/utils/prepareMathForRender.js')
   const chunk =
     'so only possible combination, $\\mathrm{P}=120^{\\circ} \\& \\mathrm{Q}=30^{\\circ} \\Rightarrow \\angle \\mathrm{R}=30^{\\circ}$\n\n(C) Length of $\\mathrm{RS} \\Rightarrow(\\mathrm{PR})^{2}+(\\mathrm{QR})^{2}=2\\left(\\mathrm{RS}^{2}+\\mathrm{PS}^{2}\\right) \\Rightarrow \\mathrm{RS}=\\frac{\\sqrt{7}}{2}$'

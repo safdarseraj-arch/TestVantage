@@ -37,12 +37,19 @@ function findMathDrawFailure(text) {
   // MathText draws each side of a figure on its own. A whole solution that still
   // holds an aligned block can pass while the text after the figure is broken.
   if (hasMathpixMedia(raw)) {
-    for (const seg of splitMathpixMediaSegments(raw)) {
-      if (seg.kind !== 'text') continue
-      const fail = findMathDrawFailure(stripMathpixFigureChrome(String(seg.value ?? '')))
-      if (fail) return fail
+    const segments = splitMathpixMediaSegments(raw)
+    // A broken figure line is still "media" but the split cannot pull the picture out.
+    // Checking that same text again never ends.
+    if (segments.some((seg) => seg.kind !== 'text')) {
+      for (const seg of segments) {
+        if (seg.kind !== 'text') continue
+        const piece = stripMathpixFigureChrome(String(seg.value ?? ''))
+        if (!piece.trim() || piece === raw) continue
+        const fail = findMathDrawFailure(piece)
+        if (fail) return fail
+      }
+      return ''
     }
-    return ''
   }
   // MathText draws its own reaction-align blocks; "2<P<8" in math is not a <p> tag.
   const htmlLeft = raw.replace(/<div class="reaction-align"[\s\S]*?<\/div>/gi, ' ')

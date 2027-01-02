@@ -73,11 +73,18 @@ function preparedLikeCard(text) {
   if (!raw.trim()) return raw
   try {
     if (hasMathpixMedia(raw)) {
-      return splitMathpixMediaSegments(raw)
-        .map((seg) =>
-          seg.kind === 'text' ? preparedLikeCard(stripMathpixFigureChrome(String(seg.value ?? ''))) : '',
-        )
-        .join('\n')
+      const segments = splitMathpixMediaSegments(raw)
+      // A broken figure line is still "media" but the split cannot pull the picture out.
+      // Preparing that same text again never ends.
+      if (segments.some((seg) => seg.kind !== 'text')) {
+        return segments
+          .map((seg) =>
+            seg.kind === 'text'
+              ? preparedLikeCard(stripMathpixFigureChrome(String(seg.value ?? '')))
+              : '[picture]',
+          )
+          .join('\n')
+      }
     }
     return raw
       .split(/(<smiles>[\s\S]*?<\/smiles>)/i)

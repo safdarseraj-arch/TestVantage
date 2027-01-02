@@ -897,6 +897,10 @@ test('another question\'s picture or options on a card are found; a stem the sca
   const right = { printedNumber: 16, text: shared, options: ['(I), (T)', '(II), (R)', '(I), (P)', '(II), (Q)'] }
   const pairScan = `Q. 15 ${shared}\nQ. 16 ${shared}`
   assert.equal(officialPyqStructureDamage([left, right], pairScan).size, 0)
+  const onlyCorrect = 'Which of the following is the only CORRECT combination?'
+  const firstPair = { printedNumber: 51, text: onlyCorrect, options: ['(II), (R), (S)', '(I), (Q), (U)', '(II), (Q), (T)', '(I), (P), (R)'] }
+  const secondPair = { printedNumber: 53, text: onlyCorrect, options: ['(II), (T)', '(II), (Q)', '(I), (U)', '(I), (S)'] }
+  assert.equal(officialPyqStructureDamage([firstPair, secondPair], '').size, 0)
 })
 
 test('upload-confirmed expected count beats OCR for officialPyqExpectedTotal', async () => {

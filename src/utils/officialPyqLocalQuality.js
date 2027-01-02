@@ -8,7 +8,7 @@ import { memoizeText } from './textMemo.js'
 import { solutionDrawingAsTextReason } from './solutionDrawingAsText.js'
 import { jeeMainFollowsPrintedNumbering } from './officialPyqMainPattern.js'
 import { cardHasConfirmedFooterCrop, isPrintedSolutionCrop } from './officialPyqCropIdentity.js'
-import { cleanOfficialPyqKnownLeftovers, officialPyqCleanupProtected, officialPyqKnownLeftoverReason } from './officialPyqFinalCleanup.js'
+import { cleanOfficialPyqKnownLeftovers, officialPyqCleanupProtected, officialPyqKnownLeftoverReason, officialPyqSlipReason, solutionWithoutNextMatchHeading, withSharedParagraphSolution } from './officialPyqFinalCleanup.js'
 import { bookletMatchListFix, bookletPictureIsAdvertisement } from './officialPyqBookletCleanup.js'
 import { readMainMatchLists } from './mainMatchLists.js'
 import { withoutBookletAdvertisements } from './officialPyqBookletCleanup.js'
@@ -342,7 +342,7 @@ function hasScrapOption(q) {
   return scrapOpt || leftovers || blank || repeats || cut
 }
 
-export const LOCAL_QUALITY_REVISION = 103
+export const LOCAL_QUALITY_REVISION = 105
 
 /**
  * Layout slips that draw without errors but look wrong (2024 P1 Math Q14/Q15/Q17, Chem Q4):
@@ -619,7 +619,9 @@ function lostClosingLines(card, fresh) {
   const lost = []
   for (let i = lines.length - 1; i >= 0; i -= 1) {
     if (lines[i].trim() && !lines[i].replace(PAGE_FURNITURE_TAIL_RE, '').trim()) continue
-    const words = proseWords(lines[i])
+    // The booklet prints "Options" after the ask. The card keeps that heading off the stem
+    // once the choices are in the option boxes (2019 P2 Q33, Q34).
+    const words = proseWords(String(lines[i]).replace(/\s+Options\s*:?\s*$/i, ''))
     if (words.length < 2) {
       if (lost.length || !lines[i].trim()) continue
       return []
@@ -1786,10 +1788,15 @@ export function instituteBookletMismatchReason(q, ocr) {
       }
     }
     // "Q. 12 50 mL" read as "Q. 1250 mL" leaves the next questions inside this Sol. (2023 P2 Chem Q11).
-    const bookOwnSol = withoutBookletAdvertisements(
-      String(entry.solution ?? '').split(/\n\s*(?:\*?Q\.\s*\d|Sol\.\s)/)[0],
-      scan,
+    const bookOwnSol = solutionWithoutNextMatchHeading(
+      withoutBookletAdvertisements(
+        String(entry.solution ?? '').split(/\n\s*(?:\*?Q\.\s*\d|Sol\.\s)/)[0],
+        scan,
+      ),
     )
+    // The parser sometimes stores the next paragraph heading as this question's solution
+    // (2019 P2 Chem Q15). That heading is not the printed working.
+    const bookSolIsNextHeading = /^Answer the following by appropriately matching/i.test(String(bookOwnSol).trim())
     const bookFigs = pictureCount(bookOwnSol)
     const haveFigs = pictureCount(q?.solution)
     // One box on the original page can hold drawings the scan cut into several pictures.
@@ -1797,7 +1804,7 @@ export function instituteBookletMismatchReason(q, ocr) {
     if (bookFigs >= 1 && haveFigs < bookFigs && !onlyPageCrops) {
       return 'The solution lost a printed drawing; it is put back from the stored scan'
     }
-    const bookSol = bookOwnSol
+    const bookSol = bookSolIsNextHeading ? '' : bookOwnSol
     const haveSol = String(q?.solution ?? '')
     if (bookSol.trim().length > 40 && haveSol.trim().length > 20) {
       const solWords = (value) =>
@@ -2810,6 +2817,7 @@ export function cardFailsLocalQualityReason(card, ocr) {
   if (/\(\s*P\s*\)\s*\(\s*P\s*\)/.test(text)) return 'double-P'
   if (/Chemical structure\./.test(text)) return 'chemical-structure-label'
   if (storedMatchOptionsAreCutOff(options)) return 'match-options-cutoff'
+  if (officialPyqSlipReason(card)) return 'approval-slip'
   if (storedCardMissesOcrFix(card, ocr)) return 'misses-ocr-fix'
   if (givenLineDroppedUnit(text)) return 'given-unit-text'
   if (givenLineDroppedUnit(passage)) return 'given-unit-passage'
@@ -2880,6 +2888,8 @@ function pageLeftoverReason(q, paper) {
   if (officialPyqSolutionRepeatsPictureCaption(q?.solution) || officialPyqSolutionRepeatsPictureCaption(q?.solutionInstitute)) {
     return 'The solution repeats words that are already printed in the picture'
   }
+  const slip = officialPyqSlipReason(q)
+  if (slip) return slip
   if (/\\\\\s*\\end\{(?:array|bmatrix|pmatrix)\}/.test(String(q?.solution ?? ''))) {
     return 'The solution matrix lost its last printed row'
   }
@@ -2902,7 +2912,7 @@ export function localOfficialPyqQualityCheck(paper) {
   questions.forEach((q, index) => {
     if (!q || isOfficialPyqPlaceholder(q)) return
     if (q.adminApproved === true) {
-      if (!isMatrixGridCard(q) && hasScrapOption(q)) failedGoTo.push(index + 1)
+      if (!isMatrixGridCard(q) && (hasScrapOption(q) || cardFailsLocalQuality(q, ocr))) failedGoTo.push(index + 1)
       return
     }
     if (damage.has(index)) {
@@ -4003,6 +4013,14 @@ export function repairOfficialPyqUntilQuality(paper) {
     questionsChanged = true
   }
 
+  const sharedSolutions = withSharedParagraphSolution(questions)
+  if (sharedSolutions !== questions) {
+    sharedSolutions.forEach((q, i) => {
+      if (q !== questions[i]) questions[i] = q
+    })
+    questionsChanged = true
+  }
+
   function prepare(index) {
     if (cleaned.has(index)) return shown[index]
     const fresh = freshCardFor(questions, index, ocr)
@@ -4071,7 +4089,7 @@ export function repairOfficialPyqUntilQuality(paper) {
       if (!q || isOfficialPyqPlaceholder(q)) return
       if (q.adminApproved === true) {
         if (isMatrixGridCard(q)) return
-        if (hasScrapOption(questions[index])) failed.push(index + 1)
+        if (hasScrapOption(questions[index]) || cardFailsLocalQuality(questions[index], ocr)) failed.push(index + 1)
         return
       }
       if (damage.has(index) || pageLeftoverReason(q, paper)) {
@@ -4777,12 +4795,14 @@ export function officialPyqCountRepairNeeded(paper) {
 }
 
 /**
- * Check the next paper (pending first, then approved and published) that does not yet
- * have this revision, so a new check rule also reaches papers approved before it existed.
+ * Check the next pending paper that does not yet have this revision.
+ * Approved and published papers are not rewritten by this background pass:
+ * a full recheck of every saved paper freezes the page, and a later rule must
+ * not change cards that already passed review.
  * Returns 'more' when another paper is still waiting, 'done' when finished.
  */
 const qualitySaveSkipped = new Set()
-const RECHECK_STATUSES = ['pending_review', 'approved', 'published']
+const RECHECK_STATUSES = ['pending_review']
 
 function papersWaitingForCheck() {
   return RECHECK_STATUSES.flatMap((status) => listOfficialPyqPendingSummaries(status)).filter(

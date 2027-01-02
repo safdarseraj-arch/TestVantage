@@ -211,7 +211,7 @@ function OfficialPyqTabList({
                       </span>
                     ) : p.status === 'pending_review' ? (
                       <span className="cc-sub" data-testid="official-pyq-local-quality">
-                        Quality check by local AI is running
+                        Quality check has not been run yet
                       </span>
                     ) : null}
                     {p.status === 'pending_review' && getOfficialPyqUploadRepair(p.id)?.label ? (

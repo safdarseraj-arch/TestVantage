@@ -219,7 +219,12 @@ export function restoreStatementQuestionLines(text) {
   const hasLabel = new RegExp(STATEMENT_LABEL, 'i').test(t)
   const talksStatements = /statements?\b/i.test(t)
   const romanCount = (t.match(new RegExp(ROMAN_STATEMENT_ROW, 'gi')) || []).length
-  const letterCount = (t.match(new RegExp(String.raw`(?:^|[\s:])${LETTER_STATEMENT_ROW}\s+\S`, 'g')) || []).length
+  // Assertion (A) and Reason (R) are labels, not statement rows (A) (B) (C).
+  const letterSource = t.replace(/(?:Assertion|Reason)\s*\(\s*[AR]\s*\)/gi, ' ')
+  const parenLetters = (letterSource.match(/\(\s*[A-E]\s*\)\s+\S/g) || []).length
+  // "state B." and "to E." are sentences, not statement rows. A bare A.–E. row starts after : ? or !
+  const bareLetters = (letterSource.match(/(?:^|[\n:.?!\]])\s*[A-E]\.\s+\S/g) || []).length
+  const letterCount = parenLetters + bareLetters
   if (!hasLabel && !(talksStatements && (romanCount >= 2 || letterCount >= 2))) return t
   // Allen sometimes prints a stray L between the label and the colon.
   if (hasLabel) {
@@ -244,7 +249,12 @@ export function restoreStatementQuestionLines(text) {
     t = t.replace(new RegExp(String.raw`([^\n])[ \t]+(${ROMAN_STATEMENT_ROW}\s+)`, 'gi'), '$1\n$2')
   }
   if (talksStatements && letterCount >= 2) {
-    t = t.replace(new RegExp(String.raw`([^\n])[ \t]+(${LETTER_STATEMENT_ROW}\s+)`, 'g'), '$1\n$2')
+    t = t.replace(new RegExp(String.raw`([^\n])[ \t]+(${LETTER_STATEMENT_ROW}\s+)`, 'g'), (full, ch, row, offset) => {
+      const before = t.slice(0, offset + 1)
+      if (/(?:Assertion|Reason)\s*$/i.test(before)) return full
+      if (/^[A-E]\./.test(row) && !/[:?!.\]]/.test(ch)) return full
+      return `${ch}\n${row}`
+    })
   }
   t = t.replace(/([^\n])[ \t]+(In the light of the above statements?\b)/gi, '$1\n$2')
   return t.replace(/\n{3,}/g, '\n\n')

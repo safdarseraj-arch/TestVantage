@@ -218,6 +218,11 @@ function mapOutsideMath(text, rewrite) {
         i = end + 1
         continue
       }
+      // A lone trailing $ has no closer. Leaving i on it never ends the scan
+      // (matrix stem split leaves "\\frac{...}$ is").
+      out += '$'
+      i += 1
+      continue
     }
     const next = src.indexOf('$', i)
     const stop = next === -1 ? src.length : next

@@ -24,14 +24,27 @@ function findVisibleLatexSourceHits(text) {
   const raw = String(text ?? '')
   if (!raw.trim()) return []
   if (hasMathpixMedia(raw)) {
-    const hits = []
-    for (const seg of splitMathpixMediaSegments(raw)) {
-      if (seg.kind !== 'text') continue
-      for (const hit of findVisibleLatexSourceHits(stripMathpixFigureChrome(String(seg.value ?? '')))) {
-        if (!hits.includes(hit)) hits.push(hit)
+    const segments = splitMathpixMediaSegments(raw)
+    // A broken figure line is still "media" but the split cannot pull the picture out.
+    // Checking that same text again never ends (cdn.mathpix.com with no image command).
+    if (segments.some((seg) => seg.kind !== 'text')) {
+      const hits = []
+      for (const seg of segments) {
+        if (seg.kind !== 'text') continue
+        // A figure written as $$\includegraphics...$$ leaves the opening $$ on the text.
+        // A finished $$...$$ just before the picture must keep its closing $$.
+        let piece = stripMathpixFigureChrome(String(seg.value ?? ''))
+        if (hasUnclosedDisplayMath(piece)) {
+          const withoutOpener = piece.replace(/\$\$\s*$/g, '')
+          if (withoutOpener !== piece && !hasUnclosedDisplayMath(withoutOpener)) piece = withoutOpener
+        }
+        if (!piece.trim() || piece === raw) continue
+        for (const hit of findVisibleLatexSourceHits(piece)) {
+          if (!hits.includes(hit)) hits.push(hit)
+        }
       }
+      return hits
     }
-    return hits
   }
   const hits = []
   if (CHECKER_NOTE.test(raw)) hits.push('checker-note')

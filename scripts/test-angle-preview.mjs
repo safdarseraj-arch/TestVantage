@@ -37,4 +37,13 @@ if (!wrapped.includes('and the') || !wrapped.includes('$\\angle$') || !wrapped.i
   process.exit(1)
 }
 
+const kept = embedInlineLatexInProse(
+  'so only possible combination, $P=120^{\\circ} \\text{ and } Q=30^{\\circ} \\Rightarrow \\angle R=30^{\\circ}$',
+)
+console.log('kept angle math:', kept)
+if (kept.includes('$\\angle$') || /3\$0\^/.test(kept) || !kept.includes('\\angle R=30^{\\circ}')) {
+  console.error('FAIL angle inside math was split')
+  process.exit(1)
+}
+
 console.log('OK')

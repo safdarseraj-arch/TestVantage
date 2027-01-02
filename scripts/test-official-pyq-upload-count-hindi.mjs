@@ -892,6 +892,11 @@ test('another question\'s picture or options on a card are found; a stem the sca
   ].join('\n')
   assert.equal(officialPyqStructureDamage([q51, q52, q53, q54], scan).size, 0)
   assert.equal(officialPyqStructureDamage([q51, q54, q53, { ...q54, options: ['a', 'b', 'c', 'd'] }], scan).get(3), 'The same question is also on Q 2')
+  const shared = 'Which of the following options has the correct combination considering List-I and List-II?'
+  const left = { printedNumber: 15, text: shared, options: ['(III), (P)', '(IV), (U)', '(III), (S)', '(IV), (Q)'] }
+  const right = { printedNumber: 16, text: shared, options: ['(I), (T)', '(II), (R)', '(I), (P)', '(II), (Q)'] }
+  const pairScan = `Q. 15 ${shared}\nQ. 16 ${shared}`
+  assert.equal(officialPyqStructureDamage([left, right], pairScan).size, 0)
 })
 
 test('upload-confirmed expected count beats OCR for officialPyqExpectedTotal', async () => {

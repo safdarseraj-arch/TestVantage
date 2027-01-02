@@ -423,3 +423,158 @@ console.log('ok - a later save cannot restore duplicate options, while Undo can 
   assert.equal(String(out.paper.questions[0].text).includes('NTA'), false)
   console.log('ok - an approved paper still drops a leftover NTA line during repair')
 }
+
+{
+  const { reviewOfficialPyqCards } = await import('../src/utils/officialPyqUnifiedCheck.js')
+  const ocr = [
+    'Q. 2 Let x in R and let P and Q be matrices and R = PQP inverse.',
+    'Then which of the following options is/are correct?',
+    'C. det R = det \\frac{x}{x} x 4.0+8, for all x',
+    'Q. 3 Next question starts here and is long enough.',
+  ].join('\n')
+  const card = {
+    printedNumber: 2,
+    questionType: 'multiple_correct',
+    text: 'Let $x \\in \\mathbb{R}$ and let\n$$P=\\begin{bmatrix}1 & 1 & 1 \\\\ 0 & 2 & 2 \\\\ 0 & 0 & 3\\end{bmatrix}, Q=\\begin{bmatrix}2 & x & x \\\\ 0 & 4 & 0 \\\\ x & x & 6\\end{bmatrix}$$\nThen which of the following options is/are correct?',
+    options: [
+      'For x = 0, a + b = 5',
+      'A unit vector exists',
+      '$\\det R=\\det \\begin{bmatrix}2 & x & x \\\\ 0 & 4 & 0 \\\\ x & x & 5\\end{bmatrix}+8$',
+      'PQ = QP',
+    ],
+    correctIndices: [0, 2],
+  }
+  const review = reviewOfficialPyqCards([card], ocr)
+  const lines = JSON.stringify(review)
+  assert.equal(/OCR text is missing from the card \(4\.0\)/.test(lines), false)
+  console.log('ok - a matrix the scan read as 4.0 is not missing from the card')
+}
+
+{
+  const ocr = String.raw`\item[] *Q. 2 In a non-right-angled triangle PQR, which of the following options is/are correct?
+\item[A.] length of $\mathrm{OE}=\frac{1}{6}$
+B. Radius of incircle
+\item[] Sol. A, B, C
+(A) One triangle PQR. PE = 1/2 $\Rightarrow$ OE = 1/6`
+  const card = {
+    questionType: 'multiple_correct',
+    text: 'In a non-right-angled triangle PQR, which of the following options is/are correct?\n\n(A) length of $\\mathrm{OE}=\\frac{1}{6}$',
+    options: [
+      'One $\\triangle \\mathrm{PQR}=1 / 2 \\mathrm{PQ}$. $\\mathrm{PR} \\sin 120^{\\circ}=\\frac{\\sqrt{3}}{4} \\Rightarrow \\mathrm{PE}=1 / 2$',
+      'Radius of incircle of $\\Delta \\mathrm{PQR}=\\frac{\\sqrt{3}}{2}(2-\\sqrt{3})$',
+      'Length of $\\mathrm{RS}=\\frac{\\sqrt{7}}{2}$',
+      'Are of $\\triangle \\mathrm{SOE}=\\frac{\\sqrt{3}}{12}$',
+    ],
+  }
+  const fixed = clean(card, ocr)
+  assert.equal(fixed.options[0], 'length of $\\mathrm{OE}=\\frac{1}{6}$')
+  assert.equal(fixed.text.includes('(A) length of'), false)
+  assert.match(fixed.text, /which of the following options/)
+  console.log('ok - a solution line saved as option A is put back from the printed choice')
+}
+
+{
+  const card = {
+    questionType: 'multiple_correct',
+    text: 'Then which of the following options is/are correct?\nC. $\\mathrm{x}_{\\mathrm{n}} \\in 2 \\mathrm{n}, 2 \\mathrm{n}+\\frac{1}{2}$ for every n',
+    options: [
+      '$\\mathrm{x}_{1}<\\mathrm{y}_{1}$',
+      '$\\left|\\mathrm{x}_{\\mathrm{n}}-\\mathrm{y}_{\\mathrm{n}}\\right|>1$ for every $\\mathrm{n}$',
+      '$\\mathrm{x}_{\\mathrm{n}} \\in\\left(2 \\mathrm{n}, 2 \\mathrm{n}+\\frac{1}{2}\\right)$ for every $\\mathrm{n}$',
+      '$\\mathrm{x}_{\\mathrm{n}+1}-\\mathrm{x}_{\\mathrm{n}}>2$ for every $\\mathrm{n}$',
+    ],
+  }
+  const fixed = clean(card, '')
+  assert.equal(fixed.text, 'Then which of the following options is/are correct?')
+  assert.equal(fixed.options[2], card.options[2])
+  console.log('ok - a leftover option line under the question is removed')
+}
+
+{
+  const card = {
+    questionType: 'single_correct',
+    text: 'The cell potential will increase when :\n\nA. Concentration of Fe2+ is increased.\n\nB. Concentration of Fe3+ is decreased\n\nC. Concentration of Fe2+ is decreased\n\nD. Concentration of Fe3+ is increased\n\nD. Concentration of Cl- is increased\n\nChoose the correct answer from the options given below :',
+    options: ['A and B only', 'A and E only', 'B only', 'C, D and E only'],
+  }
+  const fixed = clean(card, '')
+  assert.match(fixed.text, /\nE\. Concentration of Cl- is increased/)
+  assert.equal((fixed.text.match(/\nD\. /g) || []).length, 1)
+  assert.match(fixed.text, /A\. Concentration of Fe2\+/)
+  console.log('ok - a fifth statement printed as a second D is labelled E')
+}
+
+{
+  const card = {
+    questionType: 'single_correct',
+    text: 'The distance travelled by the block before its velocity become zero, is ____.',
+    options: [
+      '$\\frac{\\mathrm{u}^{2}}{4 \\mathrm{~g} \\sin \\theta}$',
+      '$\\frac{2 \\mathrm{u}^{2}}{\\mathrm{~g} \\cos \\theta}$',
+      '$\\frac{\\mathrm{u}^{2}}{\\sqrt{2} \\mathrm{~g} \\cos \\theta}$',
+      '$\\frac{\\mathrm{u}^{2}}{2 \\mathrm{~g} \\cos \\theta}$ $',
+    ],
+  }
+  const fixed = clean(card, '')
+  assert.equal(fixed.options[3], '$\\frac{\\mathrm{u}^{2}}{2 \\mathrm{~g} \\cos \\theta}$')
+  console.log('ok - a spare dollar after a closed option is removed')
+}
+
+{
+  const card = {
+    questionType: 'single_correct',
+    text: 'In hydrogen atom spectrum\n\nA. the maximum wavelength of Lyman series is 4/3R\n\nD. the minimum wavelength of Lyman series is 5/4R',
+    options: ['B, D Only', 'A, B and C Only', 'A, B and D Only', 'A, B Only'],
+  }
+  const fixed = clean(card, '')
+  assert.equal(fixed.text, card.text)
+  console.log('ok - statement lines stay in the question when the choices say Only')
+}
+
+{
+  const { prepareTextForMathTextDisplay } = await import('../src/utils/prepareMathForRender.js')
+  const chunk =
+    'so only possible combination, $\\mathrm{P}=120^{\\circ} \\& \\mathrm{Q}=30^{\\circ} \\Rightarrow \\angle \\mathrm{R}=30^{\\circ}$\n\n(C) Length of $\\mathrm{RS} \\Rightarrow(\\mathrm{PR})^{2}+(\\mathrm{QR})^{2}=2\\left(\\mathrm{RS}^{2}+\\mathrm{PS}^{2}\\right) \\Rightarrow \\mathrm{RS}=\\frac{\\sqrt{7}}{2}$'
+  const prepared = prepareTextForMathTextDisplay(chunk)
+  assert.equal(/3\$0\^/.test(prepared), false)
+  assert.equal(/\$\\angle\$/.test(prepared), false)
+  assert.match(prepared, /\\angle/)
+  assert.match(prepared, /\\mathrm\{RS\}/)
+  console.log('ok - angle math after a solution figure stays inside its dollar signs')
+}
+
+{
+  const { mathDrawFailure } = await import('../src/utils/mathDrawCheck.js')
+  const { prepareTextForMathTextDisplay } = await import('../src/utils/prepareMathForRender.js')
+  const { wrapBareLatexRuns, repairOrphanAlignedBody } = await import('../src/utils/wrapBareLatexRuns.js')
+  const { splitMathpixMediaSegments, stripMathpixFigureChrome } = await import('../src/utils/mathpixMedia.js')
+  const sol = [
+    'By sine rule',
+    '$$\\begin{aligned}',
+    '& \\frac{\\sin P}{P}=\\frac{1}{2 R} \\Rightarrow \\sin P=\\frac{\\sqrt{3}}{2}',
+    '\\end{aligned}$$',
+    '',
+    '\\includegraphics{/api/official-pyq/original/crops/opyq-demo-p24.png?page=24&x0=0.1&y0=0.1&x1=0.2&y1=0.2}',
+    'so only possible combination, $\\mathrm{P}=120^{\\circ} \\& \\mathrm{Q}=30^{\\circ} \\Rightarrow \\angle \\mathrm{R}=30^{\\circ}$',
+    '',
+    '(A) One $\\triangle \\mathrm{PQR}=1 / 2 \\mathrm{PQ}$. $\\mathrm{PR} \\sin 120^{\\circ}=\\frac{\\sqrt{3}}{4} \\Rightarrow \\mathrm{PE}=1 / 2$',
+    '$$\\Rightarrow \\mathrm{OE}=1 / 3 \\mathrm{PE}=1 / 6$$',
+    '',
+    '(B) $\\mathrm{r}=\\frac{\\Delta}{\\mathrm{s}}=\\frac{\\sqrt{3}}{2}(2-\\sqrt{3})$',
+    '',
+    '(D) are of $\\triangle \\mathrm{OSE}=\\frac{1}{2} \\mathrm{SE} . \\mathrm{OE} \\sin \\angle \\mathrm{SEO}$',
+    '$$\\frac{1}{2} \\cdot \\frac{1}{2} \\cdot \\frac{1}{6} \\sin 60^{\\circ}=\\frac{\\sqrt{3}}{48} \\text { unit }^{2}$$',
+  ].join('\n')
+  assert.equal(mathDrawFailure(sol), '')
+  for (const seg of splitMathpixMediaSegments(sol)) {
+    if (seg.kind !== 'text') continue
+    let shown = prepareTextForMathTextDisplay(stripMathpixFigureChrome(seg.value))
+    shown = wrapBareLatexRuns(repairOrphanAlignedBody(shown))
+    assert.equal(/3\$0\^/.test(shown), false)
+    if (shown.includes('unit')) {
+      assert.match(shown, /\\frac\{1\}\{2\} \\cdot \\frac\{1\}\{2\} \\cdot \\frac\{1\}\{6\}/)
+      assert.match(shown, /\(B\)/)
+      assert.equal(/6\$[ \t]*\(B\)/.test(shown), false)
+    }
+  }
+  console.log('ok - solution math after a figure still draws, including the step before (B)')
+}

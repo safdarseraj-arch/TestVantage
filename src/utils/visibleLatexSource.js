@@ -2,6 +2,7 @@ import { memoizeText } from './textMemo.js'
 import { closedChemReactionDisplays, finishedMathReviewView, hasUnclosedDisplayMath } from './healTruncatedLatex.js'
 import { prepareTextForMathTextDisplay, commandLeftOutsideMathSegments } from './prepareMathForRender.js'
 import { stripSheetConfigHtml } from './latexTabularDisplay.js'
+import { hasMathpixMedia, splitMathpixMediaSegments, stripMathpixFigureChrome } from './mathpixMedia.js'
 
 const CHECKER_NOTE =
   /Raw LaTeX is still showing|Not inventing|Math looks cut off|Extraction incomplete|missing List-[I]{1,2}/i
@@ -22,6 +23,16 @@ const rememberedHits = memoizeText((text) => findVisibleLatexSourceHits(text))
 function findVisibleLatexSourceHits(text) {
   const raw = String(text ?? '')
   if (!raw.trim()) return []
+  if (hasMathpixMedia(raw)) {
+    const hits = []
+    for (const seg of splitMathpixMediaSegments(raw)) {
+      if (seg.kind !== 'text') continue
+      for (const hit of findVisibleLatexSourceHits(stripMathpixFigureChrome(String(seg.value ?? '')))) {
+        if (!hits.includes(hit)) hits.push(hit)
+      }
+    }
+    return hits
+  }
   const hits = []
   if (CHECKER_NOTE.test(raw)) hits.push('checker-note')
   if (/!\]\s*\[\s*\(|!\[\s*\]\s*\(\s*\)/.test(raw)) hits.push('empty-image')

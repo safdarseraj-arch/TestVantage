@@ -71,9 +71,11 @@ export function sanitizeMathDelimiters(text) {
   // (A)$$1{86}$ style without backslash-sqrt
   out = out.replace(/\(([A-D])\)\s*\$+(\d)\{(\d{2,3})\}\$+/gi, '($1) $\\sqrt{$3}$')
 
-  // Adjacent math blocks: $\frac{...}$$(C) → $\frac{...}$ (C)
-  out = out.replace(/(\$[^$]+\$)\s*\$+\s*\(([A-D])\)/g, '$1 ($2)')
-  out = out.replace(/\(([A-D])\)\s*(\$[^$]+\$)\s*\$+\s*\(([A-D])\)/g, '($1) $2 ($3)')
+  // Adjacent math blocks on the same line: $\frac{...}$$(C) → $\frac{...}$ (C)
+  // Do not cross a line break. A solution step $$…$$ followed by "(B)" on the
+  // next line is a closed display, not a stray dollar (2019 P1 maths Q2).
+  out = out.replace(/(\$[^$\n]+\$)[ \t]*\$+[ \t]*\(([A-D])\)/g, '$1 ($2)')
+  out = out.replace(/\(([A-D])\)[ \t]*(\$[^$\n]+\$)[ \t]*\$+[ \t]*\(([A-D])\)/g, '($1) $2 ($3)')
 
   // Double-dollar inline (short) → single $…$ — keep display $$ for
   // matrices, chemistry \left…\right lists, and Given “en = …” lines.

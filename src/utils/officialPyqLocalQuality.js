@@ -342,7 +342,7 @@ function hasScrapOption(q) {
   return scrapOpt || leftovers || blank || repeats || cut
 }
 
-export const LOCAL_QUALITY_REVISION = 100
+export const LOCAL_QUALITY_REVISION = 103
 
 /**
  * Layout slips that draw without errors but look wrong (2024 P1 Math Q14/Q15/Q17, Chem Q4):
@@ -4638,6 +4638,21 @@ export function persistOfficialPyqQualityRun(paper) {
       }
     } catch {
       /* keep the repair's mark */
+    }
+  }
+  // Approved repair can rewrite cards in memory and then keep the stored cards.
+  // The mark must describe the cards that stayed saved.
+  if (saved && status === 'approved') {
+    try {
+      const quality = localOfficialPyqQualityCheck({ ...saved, preparedText: ocr || saved.preparedText })
+      if (
+        JSON.stringify(quality.failedGoTo) !== JSON.stringify(saved.localQuality?.failedGoTo) ||
+        quality.passed !== saved.localQuality?.passed
+      ) {
+        saved = updateOfficialPyqPendingPaper(full.id, { localQuality: quality }) || saved
+      }
+    } catch {
+      /* keep the saved mark */
     }
   }
   if (saved && status === 'pending_review' && Array.isArray(saved.questions)) {

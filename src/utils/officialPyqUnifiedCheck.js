@@ -199,6 +199,15 @@ function flattenScanText(text) {
     .replace(/\s+/g, ' ')
 }
 
+/** A decimal the scan invented while reading a matrix is not missing card text. */
+function garbledMatrixDecimal(span, num, card) {
+  if (!/begin\{(?:bmatrix|array|pmatrix)\}/.test(card)) return false
+  const at = String(span).indexOf(num)
+  if (at < 0) return false
+  const near = String(span).slice(Math.max(0, at - 90), at + String(num).length + 24)
+  return /\\frac\b/.test(near) && /det/i.test(near)
+}
+
 function nothingLost(q, ocr) {
   const src = String(ocr ?? '')
   const stem = flattenScanText(q?.text).trim()
@@ -216,6 +225,8 @@ function nothingLost(q, ocr) {
     // "3.1" printed as List-II row 3 with value 1 is "(3) 1" on the card.
     const [row, value] = num.split('.')
     if (/^[1-5]$/.test(row) && (card.includes(`(${row})${value}`) || card.includes(`${row}.${value}`))) continue
+    // Mathpix read a printed matrix as "\frac{x}{x} x 4.0". The card kept the real matrix (2019 P2 maths Q2).
+    if (garbledMatrixDecimal(span, num, card)) continue
     missing.push(num)
   }
   const optionLetters = new Set((span.match(/\(\s*[A-D]\s*\)/g) || []).map((l) => l.replace(/\s+/g, '')))

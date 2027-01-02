@@ -21,6 +21,19 @@ assert.equal(
   'area is $\\sqrt{86}$',
   'unwrapped LaTeX still gets delimiters',
 )
+// A closed display step must stay on its own line when the next line starts with (B).
+{
+  const shown = sanitizeMathDelimiters(
+    '$$\\Rightarrow \\mathrm{OE}=1 / 3 \\mathrm{PE}=1 / 6$$\n\n(B) $\\mathrm{r}=1$',
+  )
+  assert.match(shown, /\n\n\(B\) \$\\mathrm\{r\}=1\$/)
+  assert.equal(/6\$[ \t]*\(B\)/.test(shown), false)
+}
+assert.equal(
+  sanitizeMathDelimiters('$\\frac{1}{2}$$ (C)'),
+  '$\\frac{1}{2}$ (C)',
+  'same-line stray dollar before (C) is still removed',
+)
 
 // A short predicate is the answer, not leaked stem prose.
 assert.equal(trimTrailingProseAfterMath('$C$ is indefinite'), '$C$ is indefinite')

@@ -155,6 +155,79 @@ function withoutFigureWrappers(text) {
   )
 }
 
+/** Letters and digits of a choice, so "(2n, 2n+1/2)" still matches the scan's "2n, 2n+1/2". */
+function choiceKey(text) {
+  return bookletKey(text).replace(/[()[\]]/g, '')
+}
+
+/** Answer choices such as "A and B only" mean the A–E lines in the stem are statements, not choices. */
+function optionsAreStatementChoices(options) {
+  const joined = (Array.isArray(options) ? options : []).map((o) => String(o ?? '')).join('\n')
+  return /\bonly\b/i.test(joined) && /\b[A-E]\b/.test(joined)
+}
+
+const PRINTED_CHOICE_LINE =
+  /^\s*(?:\\item\s*\[\s*\(?\s*([A-D])\s*\.?\s*\]|\(\s*([A-D])\s*\)|([A-D])\s*[.)])\s+(\S.*)$/
+
+/**
+ * A printed choice left under the question. When the option box already has that choice,
+ * the extra line is removed (2019 P2 maths Q5). When the box holds the solution working
+ * instead, the printed choice is put back from that line (2019 P1 maths Q2).
+ */
+function withMisplacedPrintedChoice(q, ocr) {
+  const options = Array.isArray(q?.options) ? q.options.map((o) => String(o ?? '')) : []
+  if (options.length !== 4 || options.some((o) => !o.trim()) || optionsAreStatementChoices(options)) return q
+  const lines = String(q?.text ?? '').split('\n')
+  let end = lines.length
+  while (end > 1 && !lines[end - 1].trim()) end -= 1
+  const match = end > 1 ? lines[end - 1].match(PRINTED_CHOICE_LINE) : null
+  if (!match) return q
+  const label = match[1] || match[2] || match[3]
+  const index = label.charCodeAt(0) - 65
+  const body = match[4].trim()
+  const bodyKey = choiceKey(body)
+  const optKey = choiceKey(options[index])
+  if (bodyKey.length < 8 || !optKey) return q
+  const sameChoice = optKey === bodyKey || optKey.includes(bodyKey) || bodyKey.includes(optKey)
+  const boxHoldsWorking = /\\Rightarrow|⇒/.test(options[index]) || optKey.length > bodyKey.length * 2
+  if (!sameChoice && !boxHoldsWorking) return q
+  if (!sameChoice) {
+    const scan = choiceKey(ocr)
+    if (scan && !scan.includes(bodyKey.slice(0, Math.min(16, bodyKey.length)))) return q
+    options[index] = body
+  }
+  const kept = lines.slice(0, end - 1).join('\n').replace(/\n{3,}/g, '\n\n').trim()
+  if (!kept) return q
+  return { ...q, text: kept, options }
+}
+
+/**
+ * Five statements printed A–D, D, while the choices name E (Allen booklet, 23 Jan 2026 Shift 1 Q55).
+ * The fifth statement is E; the statement text itself stays.
+ */
+function withRepeatedStatementLetter(text, options) {
+  const src = String(text ?? '')
+  const choices = (Array.isArray(options) ? options : []).map((o) => String(o ?? '')).join(' ')
+  if (!/\bE\b/.test(choices)) return src
+  if (/(?:^|\n)\s*\(?E\)?[.)]\s+\S/.test(src)) return src
+  const labels = [...src.matchAll(/(?:^|\n)\s*\(?([A-E])\)?[.)]\s+\S/g)].map((m) => m[1])
+  if (labels.join('') !== 'ABCDD') return src
+  let seenD = 0
+  return src.replace(/(^|\n)([ \t]*)(\(?)D(\)?)([.)])(?=\s+\S)/g, (full, br, sp, open, close, punct) => {
+    seenD += 1
+    if (seenD < 2) return full
+    return `${br}${sp}${open}E${close}${punct}`
+  })
+}
+
+/** A closed option followed by one spare "$" still shows TeX on the card (23 Jan 2026 Shift 2 Q28). */
+function withoutLoneOptionDollar(option) {
+  const s = String(option ?? '')
+  const trimmed = s.trim()
+  if (!/^\$[^$\n]+\$\s+\$$/.test(trimmed)) return s
+  return trimmed.replace(/\s+\$$/, '')
+}
+
 /** Remove an immediately repeated labelled statement ("E. …" twice). */
 function withoutRepeatedStatements(text) {
   const lines = String(text ?? '').split('\n')
@@ -241,9 +314,15 @@ export function cleanOfficialPyqKnownLeftovers(q, ocr = '') {
       out = normalizeMatchingSeparators(out)
       // "B, C only" then a lone "NTA" / "Ans." line is the answer header, not the choice.
       out = out.replace(/\s+(?:NTA|Allen)\s*(?:Ans(?:wer)?\.?)?\s*$/i, '').replace(/\s+Ans(?:wer)?\.?\s*$/i, '')
+      out = withoutLoneOptionDollar(out)
       return out
     })
     if (options.some((o, i) => o !== next.options[i])) set('options', options)
+  }
+  next = withMisplacedPrintedChoice(next, ocr)
+  if (typeof next.text === 'string' && next.text) {
+    const relabelled = withRepeatedStatementLetter(next.text, next.options)
+    if (relabelled !== next.text) next = { ...next, text: relabelled }
   }
   return next
 }

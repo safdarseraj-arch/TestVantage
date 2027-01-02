@@ -2,6 +2,7 @@ import { memoizeText } from './textMemo.js'
 import katex from 'katex'
 import { convertLatexTabularToArray } from './latexTabularDisplay.js'
 import { prepareTextForMathTextDisplay } from './prepareMathForRender.js'
+import { hasMathpixMedia, splitMathpixMediaSegments, stripMathpixFigureChrome } from './mathpixMedia.js'
 
 /**
  * FIITJEE / JEE stems use `[4x]` for greatest-integer inside `$…$`; bare brackets
@@ -33,6 +34,16 @@ const rememberedFailure = memoizeText((text) => findMathDrawFailure(text))
 
 function findMathDrawFailure(text) {
   let raw = text
+  // MathText draws each side of a figure on its own. A whole solution that still
+  // holds an aligned block can pass while the text after the figure is broken.
+  if (hasMathpixMedia(raw)) {
+    for (const seg of splitMathpixMediaSegments(raw)) {
+      if (seg.kind !== 'text') continue
+      const fail = findMathDrawFailure(stripMathpixFigureChrome(String(seg.value ?? '')))
+      if (fail) return fail
+    }
+    return ''
+  }
   // MathText draws its own reaction-align blocks; "2<P<8" in math is not a <p> tag.
   const htmlLeft = raw.replace(/<div class="reaction-align"[\s\S]*?<\/div>/gi, ' ')
   if (/<(?:div|table|span|br|p|td|tr)(?:\s[^<>]*)?\/?>/i.test(htmlLeft)) return 'raw HTML'

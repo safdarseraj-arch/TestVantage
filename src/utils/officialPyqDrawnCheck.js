@@ -8,6 +8,7 @@ import { convertLatexTabularToArray } from './latexTabularDisplay.js'
 import { answerBlanksInMath, prepareTextForMathTextDisplay } from './prepareMathForRender.js'
 import { mathDrawFailure } from './mathDrawCheck.js'
 import { officialPyqMatchListLayoutProblems } from './matchListLayoutCheck.js'
+import { hasMathpixMedia, splitMathpixMediaSegments, stripMathpixFigureChrome } from './mathpixMedia.js'
 
 const HTML_ENTITIES = { '&nbsp;': ' ', '&amp;': '&', '&lt;': '<', '&gt;': '>', '&quot;': '"', '&#x27;': "'" }
 
@@ -71,6 +72,13 @@ function preparedLikeCard(text) {
   const raw = String(text ?? '')
   if (!raw.trim()) return raw
   try {
+    if (hasMathpixMedia(raw)) {
+      return splitMathpixMediaSegments(raw)
+        .map((seg) =>
+          seg.kind === 'text' ? preparedLikeCard(stripMathpixFigureChrome(String(seg.value ?? ''))) : '',
+        )
+        .join('\n')
+    }
     return raw
       .split(/(<smiles>[\s\S]*?<\/smiles>)/i)
       .map((seg) => (/^<smiles>/i.test(seg) ? seg : prepareTextForMathTextDisplay(seg)))

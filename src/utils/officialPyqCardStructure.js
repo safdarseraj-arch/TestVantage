@@ -103,10 +103,17 @@ function duplicateOf(questions, labelled) {
     // Near-twin stems (2022 P1 Q49/Q50 reaction sequences) share a short opening
     // but diverge before 600 chars — never treat those as reprints.
     const distinctFullStem = Boolean(fullA && fullB && fullA !== fullB)
+    const optionsDiffer = a.length >= 2 && b.length >= 2 && optOverlap < Math.min(2, a.length, b.length)
+    // Two match questions can share the whole List-I / List-II stem and differ only in the choices
+    // (2019 P2 chem Q15 and Q16). A reprint with scrambled choices is still a duplicate.
+    const sharedMatchAsk =
+      optionsDiffer &&
+      /correct combination considering/i.test(String(q?.text ?? '')) &&
+      /correct combination considering/i.test(String(first?.text ?? '')) &&
+      (String(labelled).match(/correct combination considering/gi) || []).length >= before.length + 1
     const distinctMcq =
-      !exactSameFullStem &&
-      ((a.length >= 2 && b.length >= 2 && optOverlap < Math.min(2, a.length, b.length)) ||
-        distinctFullStem)
+      sharedMatchAsk ||
+      (!exactSameFullStem && (optionsDiffer || distinctFullStem))
     // Only short Match/List template lines may repeat across subjects / far slots.
     // Real stems reprinted under another subject (institute booklet) stay duplicates.
     const templateOpening = /matchthe(?:entries|lists|following)|colum[ni]|list[-–]?i(?!i)/i.test(key)

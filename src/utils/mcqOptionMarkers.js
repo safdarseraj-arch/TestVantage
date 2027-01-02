@@ -28,6 +28,10 @@ export function normalizeOptionMarkersInText(text) {
 
   const hasAMarker = /\(\s*A\s*\)/i.test(out)
 
+  // JEE Main prints choices as (1)–(4). Do this before the old "(4) means (A)" repair,
+  // which otherwise turns a real fourth choice into the first letter.
+  out = rewriteJeeMainNumberedChoices(out)
+
   if (!hasAMarker && /\(\s*0\s*\)/.test(out) && /\(\s*1\s*\)/.test(out)) {
     out = out
       .replace(/\(\s*3\s*\)/g, '(D)')
@@ -47,7 +51,16 @@ export function normalizeOptionMarkersInText(text) {
     /\(\s*1\s*\)/.test(out) &&
     /\(\s*[235]\s*\)/.test(out)
 
-  if (!hasAMarker && !matrixRowLabels && !listTwoNumber && /\(\s*4\s*\)/i.test(out)) {
+  const numberedMainChoices =
+    /\(\s*1\s*\)/.test(out) && /\(\s*2\s*\)/.test(out) && /\(\s*3\s*\)/.test(out)
+
+  if (
+    !hasAMarker &&
+    !matrixRowLabels &&
+    !listTwoNumber &&
+    !numberedMainChoices &&
+    /\(\s*4\s*\)/i.test(out)
+  ) {
     out = out.replace(/\(\s*4\s*\)/gi, '(A)')
     if (/\(\s*8\s*\)/.test(out)) out = out.replace(/\(\s*8\s*\)/gi, '(B)')
     else if (/\(\s*13\s*\)/.test(out)) out = out.replace(/\(\s*13\s*\)/gi, '(B)')
@@ -147,8 +160,8 @@ export function isFunctionStyleParen(text, index) {
   const prev = text[index - 1]
   // Space / newline / punctuation before "(" → option label like "is (A)"
   if (/\s/.test(prev)) return false
-  // f(A), P(A), g(2), $(A), \left(
-  return /[A-Za-z0-9$\\]/.test(prev)
+  // f(A), P(A), g(2), $(A), \left(, f^{\prime}(1), f'(1), [x](0)
+  return /[A-Za-z0-9$\\}'\]\u2032\u2033]/.test(prev)
 }
 
 /** "Case (a) … Case (b)", "Fig. (a)": a named part of a passage or figure, not an option (2012 P2 Q13). */
@@ -206,6 +219,30 @@ export function isNumberedMcqOptionBlockStart(text, index) {
   if (vals.filter((v) => v.length > 0 && v.length <= 80).length >= 3) return true
   const before = text.slice(Math.max(0, index - 40), index)
   return /(?::|\?)\s*$/.test(before.trimEnd())
+}
+
+/**
+ * Turn a JEE Main choice block "(1) … (2) … (3) … (4) …" into "(A) … (D) …".
+ * Only the choice block is rewritten, so a statement labelled (1) in the stem stays.
+ * @param {string} text
+ */
+function rewriteJeeMainNumberedChoices(text) {
+  const t = String(text ?? '')
+  if (/\(\s*0\s*\)/.test(t)) return t
+  let start = -1
+  const re = /\(\s*1\s*\)/g
+  let m
+  while ((m = re.exec(t))) {
+    if (isNumberedMcqOptionBlockStart(t, m.index)) start = m.index
+  }
+  if (start < 0) return t
+  const tail = t.slice(start)
+  if (!/\(\s*2\s*\)/.test(tail) || !/\(\s*3\s*\)/.test(tail) || !/\(\s*4\s*\)/.test(tail)) return t
+  const letter = { 1: 'A', 2: 'B', 3: 'C', 4: 'D' }
+  return (
+    t.slice(0, start) +
+    tail.replace(/\(\s*([1-4])\s*\)/g, (whole, digit) => `(${letter[digit] || digit})`)
+  )
 }
 
 /** Index of first plausible (A) or misread (4) / zero-based (0) option block. */

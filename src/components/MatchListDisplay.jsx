@@ -9,6 +9,8 @@ import { matchListRowPlan } from '../utils/parseMatchingListDisplay.js'
  * Used by QuestionStem so exam, review, and official PYQ share one layout.
  * @param {{ parsed: import('../utils/parseMatchingListDisplay').MatchingListDisplay }} props
  */
+const withSubtitle = (title, sub) => (sub ? `${title} (${sub})` : title)
+
 export default function MatchListDisplay({ parsed }) {
   if (!parsed?.listI?.length) return null
   const intro = String(parsed.intro ?? '').trim()
@@ -24,8 +26,8 @@ export default function MatchListDisplay({ parsed }) {
         </div>
       ) : null}
       <div className={`match-list-columns${showRight ? '' : ' match-list-columns--single'}`}>
-        <h5 className="match-list-col-title">{parsed.listITitle}</h5>
-        {showRight ? <h5 className="match-list-col-title">{parsed.listIITitle}</h5> : null}
+        <h5 className="match-list-col-title">{withSubtitle(parsed.listITitle, parsed.listISubtitle)}</h5>
+        {showRight ? <h5 className="match-list-col-title">{withSubtitle(parsed.listIITitle, parsed.listIISubtitle)}</h5> : null}
         {rows.map((row, i) => {
           const left = row.left
           const item = row.right

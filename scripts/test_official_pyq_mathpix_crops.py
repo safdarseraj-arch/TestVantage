@@ -53,7 +53,11 @@ with tempfile.TemporaryDirectory() as tmp:
 
     name = result["crops"][LINK].split("?")[0][len(opc.CROP_URL_PREFIX):]
     pix = fitz.Pixmap(opc.read_crop(name))
-    check("crop is the box at 220 DPI", abs(pix.width - 440) <= 2 and abs(pix.height - 220) <= 2)
+    # Crop DPI is 280 (sharper Newman / structure options); the drawing fills the 144×72 pt box, so the
+    # refined crop is the drawing plus the even refine pad on every side.
+    pad_pt = 2 * opc._REFINE_PAD_PT
+    want_w, want_h = (144 + pad_pt) * 280 / 72, (72 + pad_pt) * 280 / 72
+    check("crop is the drawing at crop DPI plus an even pad", abs(pix.width - want_w) <= 6 and abs(pix.height - want_h) <= 6)
     centre = pix.pixel(pix.width // 2, pix.height // 2)
     check("crop covers the drawing on page 2 (1-based)", centre[:3] == (0, 0, 0))
     blank = fitz.Pixmap(opc.read_crop(result["crops"][other_page].split("?")[0][len(opc.CROP_URL_PREFIX):]))
@@ -69,6 +73,38 @@ with tempfile.TemporaryDirectory() as tmp:
         check("paper without original is refused", False)
     except opc.OriginalMissingError:
         check("paper without original is refused", True)
+
+    letter_doc = fitz.open()
+    letter_page = letter_doc.new_page(width=595, height=842)
+    letter_page.insert_text((108, 150), "(A)", fontsize=12, color=(0, 0, 0))
+    letter_page.draw_rect(fitz.Rect(150, 145, 250, 200), color=(0, 0, 0), fill=(0, 0, 0))
+    letter_bytes = letter_doc.tobytes()
+    letter_doc.close()
+    opc.save_original("opyq-letter", "letter.pdf", letter_bytes)
+    # Mathpix 250 DPI: page box covering (A) plus the structure.
+    letter_link = (
+        "https://cdn.mathpix.com/cropped/aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee-01.jpg"
+        "?height=220&width=520&top_left_y=480&top_left_x=360"
+    )
+    letter_cut = opc.crops_for_mathpix_links("opyq-letter", [letter_link])
+    letter_url = letter_cut["crops"][letter_link]
+    letter_x0 = float(letter_url.split("x0=")[1].split("&")[0])
+    check("Mathpix option crop starts after printed (A)", letter_x0 > 0.19)
+    letter_pix = fitz.Pixmap(opc.read_crop(letter_url.split("?")[0][len(opc.CROP_URL_PREFIX):]))
+    check(
+        "Mathpix option crop keeps the structure ink",
+        letter_pix.pixel(letter_pix.width // 2, letter_pix.height // 2)[:3] == (0, 0, 0),
+    )
+    suggested = opc.crop_suggested_figures(
+        "opyq-letter",
+        [1],
+        [{"place": "A", "page": 1, "box_2d": [165, 165, 260, 460]}],
+    )
+    opt_urls = (suggested.get("options") or [[]])[0]
+    opt_url = opt_urls[0] if opt_urls else ""
+    check("suggested option A crop is cut", bool(opt_url))
+    opt_x0 = float(opt_url.split("x0=")[1].split("&")[0])
+    check("suggested option A crop starts after printed (A)", opt_x0 > 0.19)
 
     # Question Bank uploads have no original PDF: the picture is downloaded while its link still loads.
     jpg = fitz.Pixmap(fitz.csRGB, fitz.IRect(0, 0, 40, 20), False)
@@ -127,6 +163,51 @@ with tempfile.TemporaryDirectory() as tmp:
     check(
         "watermark wash clears stipple hatch dots",
         washed.pixel(1, 1)[:3] == (255, 255, 255) and washed.pixel(30, 5)[:3] == (255, 255, 255),
+    )
+
+    # Shaded ion spheres (compact mid-gray disks) must survive wash (2021 P1 Chem Q22).
+    spheres = fitz.Pixmap(fitz.csRGB, fitz.IRect(0, 0, 80, 80), False)
+    spheres.set_rect(spheres.irect, (255, 255, 255))
+    spheres.set_rect(fitz.IRect(10, 10, 45, 45), (170, 170, 170))  # filled Y sphere
+    spheres.set_rect(fitz.IRect(18, 18, 28, 28), (240, 240, 240))  # sphere highlight
+    spheres.set_rect(fitz.IRect(48, 48, 62, 62), (120, 120, 120))  # smaller X sphere
+    for x, y in ((2, 2), (4, 3), (70, 5), (72, 8), (3, 70)):
+        spheres.set_rect(fitz.IRect(x, y, x + 1, y + 1), (150, 150, 150))  # hatch stipple
+    spheres_washed = fitz.Pixmap(opc._picture_png(spheres.tobytes("png")))
+    check(
+        "watermark wash keeps shaded ion spheres",
+        spheres_washed.pixel(14, 14)[:3] == (170, 170, 170)
+        and spheres_washed.pixel(55, 55)[:3] == (120, 120, 120),
+    )
+
+    # Thin mid-gray ring bonds (2021 P1 Q37) must survive wash; hatch dots still go.
+    rings = fitz.Pixmap(fitz.csRGB, fitz.IRect(0, 0, 64, 64), False)
+    rings.set_rect(rings.irect, (255, 255, 255))
+    rings.set_rect(fitz.IRect(12, 12, 52, 14), (198, 198, 198))
+    rings.set_rect(fitz.IRect(12, 50, 52, 52), (198, 198, 198))
+    rings.set_rect(fitz.IRect(12, 12, 14, 52), (198, 198, 198))
+    rings.set_rect(fitz.IRect(50, 12, 52, 52), (198, 198, 198))
+    rings.set_rect(fitz.IRect(20, 30, 44, 32), (198, 198, 198))  # inner double-bond
+    for x, y in ((2, 2), (4, 3), (58, 5), (3, 58)):
+        rings.set_rect(fitz.IRect(x, y, x + 1, y + 1), (150, 150, 150))
+    rings_washed = fitz.Pixmap(opc._picture_png(rings.tobytes("png")))
+    check(
+        "watermark wash keeps mid-gray ring / double-bond strokes",
+        rings_washed.pixel(30, 13)[:3] == (198, 198, 198)
+        and rings_washed.pixel(13, 30)[:3] == (198, 198, 198)
+        and rings_washed.pixel(30, 31)[:3] == (198, 198, 198),
+    )
+    check(
+        "watermark wash still clears hatch beside gray rings",
+        rings_washed.pixel(2, 2)[:3] == (255, 255, 255),
+    )
+    check(
+        "watermark wash keeps sphere highlights",
+        spheres_washed.pixel(22, 22)[:3] == (240, 240, 240),
+    )
+    check(
+        "watermark wash still clears stipple beside spheres",
+        spheres_washed.pixel(2, 2)[:3] == (255, 255, 255),
     )
 
     # Attach original: wash on save so See original / future crops never reintroduce hatch.

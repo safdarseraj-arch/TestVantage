@@ -13,8 +13,12 @@ const KEEP_PICTURES_ROUTE = '/api/official-pyq/original/mathpix-picture/keep'
 const MATHPIX_CROP_LINK = /^https?:\/\/cdn\.mathpix\.com\/cropped\/[A-Za-z0-9._~\-/?=&%]+$/i
 const MATHPIX_CROP_LINKS_RE = /https?:\/\/cdn\.mathpix\.com\/cropped\/[^\s)}"'<>\]]+/gi
 const LINKS_PER_REQUEST = 200
+/** Cutting pictures from the PDF is slower than downloading them, so those go in small batches. */
+const CROPS_PER_REQUEST = 40
+const requestLimit = (ms) =>
+  typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function' ? { signal: AbortSignal.timeout(ms) } : {}
 /** Bump when crop wash / serve headers change so browsers drop old immutable hatch caches. */
-const ORIGINAL_CROP_WASH_QUERY = 'wash=9'
+const ORIGINAL_CROP_WASH_QUERY = 'wash=10'
 /** Links the helper already answered for in this session (kept, saved, or gone). */
 const keptThisSession = new Set()
 let storedSweepDone = false
@@ -132,6 +136,7 @@ export async function keepMathpixPicturesLocal(links) {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ urls: part }),
+        ...requestLimit(180000),
       })
       if (!res.ok) return { ok: false, saved, kept, failed, error: `Could not keep the pictures (${res.status}).` }
       data = await res.json()
@@ -188,13 +193,14 @@ export async function keepAllStoredMathpixPicturesLocal(storage = typeof localSt
 export async function saveLocalCopiesOfMathpixPictures(paperId, links) {
   let saved = 0
   let skipped = 0
-  for (let i = 0; i < links.length; i += LINKS_PER_REQUEST) {
+  for (let i = 0; i < links.length; i += CROPS_PER_REQUEST) {
     let res
     try {
       res = await fetch(`/api/official-pyq/original/${encodeURIComponent(paperId)}/mathpix-crops`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ urls: links.slice(i, i + LINKS_PER_REQUEST) }),
+        body: JSON.stringify({ urls: links.slice(i, i + CROPS_PER_REQUEST) }),
+        ...requestLimit(120000),
       })
     } catch {
       return { ok: false, error: 'Hybrid AI (port 8000) is not running.' }

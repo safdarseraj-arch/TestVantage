@@ -135,6 +135,7 @@ function partExtract(extracted, text) {
  *   file?: File the range's PDF (fetched from the server when omitted)
  *   extracted?: any an already-read scan (tests)
  *   storeOriginal?: (paperId: string, file: File) => Promise<unknown>
+ *   deferGapHeal?: boolean the caller fills gaps and runs Auto-fix after import
  *   solutionStore?: BookSolutionStore | null where answers for other ranges are kept (the server when omitted; null: none)
  *   onProgress?: (pct: number, label?: string) => void
  *   signal?: AbortSignal
@@ -178,6 +179,7 @@ export async function importBookRange(args) {
           bookName: book.name,
           bookChapter: part.chapter,
           bookExercise: part.title,
+          bookExerciseKey: bookExerciseKey(String(part.title || '').replace(/\s*\(continued\b.*$/i, '')),
           bookPartKind: part.kind,
           bookNoOptions: part.kind === 'examples' || !/\(\s*[A-Da-d]\s*\)/.test(part.text.split(/\\section\*\{(?:ANSWER KEY|HINTS)/)[0]),
           bookPageStart: range.start,
@@ -257,6 +259,38 @@ export async function importBookRange(args) {
       p.answered = cards.filter(hasCardAnswer).length
       p.solved = cards.filter((q) => String(q.solution || '').trim()).length
     }
+  }
+
+  // Same Quality check + Auto-fix spine as Official PYQ and Any paper.
+  if (ids.length) {
+    try {
+      const { persistOfficialPyqQualityRun } = await import('./officialPyqLocalQuality.js')
+      const { getOfficialPyqPendingPaper } = await import('./officialPyqPendingStore.js')
+      for (const pid of ids) {
+        const fresh = getOfficialPyqPendingPaper(/** @type {string} */ (pid))
+        if (fresh && String(fresh.status || '') === 'pending_review') {
+          persistOfficialPyqQualityRun(fresh)
+        }
+      }
+    } catch {
+      /* quality runs again from the Pending list if needed */
+    }
+    // Background: fill empty stems / missing figures from the stored pages PDF when safe.
+    if (args.deferGapHeal) {
+      /* The caller runs gap filling and Auto-fix together, in that order. */
+    } else void import('./officialPyqHealFromSavedPdf.js')
+      .then(({ maybeAutoHealOfficialPyqGapsFromSavedPdf }) =>
+        Promise.all(
+          ids.map((pid) =>
+            maybeAutoHealOfficialPyqGapsFromSavedPdf(/** @type {string} */ (pid), {
+              reason: 'book_range',
+            }).catch(() => null),
+          ),
+        ),
+      )
+      .catch(() => {
+        /* optional; Pending “Fix gaps from saved PDF” remains */
+      })
   }
 
   const lastExercise = [...split.parts].reverse().find((p) => p.kind === 'exercise')?.title || ''

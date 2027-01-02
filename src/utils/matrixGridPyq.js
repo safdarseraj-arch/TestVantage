@@ -8,6 +8,7 @@
  * matrixAnswerAlternates holds other column sets the printed key also accepts ("(R) OR (R) and (T)").
  * matrixMarking { perRow, correct, wrong, unattempted } is the section's printed scheme.
  */
+import { withMultipleCorrectKeyShape } from './answerAlternatives.js'
 
 export const MATRIX_GRID_FACT_TYPE = 'matrix_grid'
 export const MATRIX_GRID_DEFAULT_ROWS = 4
@@ -62,7 +63,7 @@ export function cardTypeFieldsForFactType(type) {
 export function withFactType(q, type) {
   const next = { ...q, ...cardTypeFieldsForFactType(type) }
   if (type !== MATRIX_GRID_FACT_TYPE && next.matrixResponseMode === 'grid') delete next.matrixResponseMode
-  return next
+  return withMultipleCorrectKeyShape(next)
 }
 
 const WORD = { two: 2, three: 3, four: 4, five: 5, six: 6 }

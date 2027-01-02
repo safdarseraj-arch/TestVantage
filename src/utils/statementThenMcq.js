@@ -65,8 +65,8 @@ export function repairStatementThenMcqCard(q, source) {
   const opts = Array.isArray(q.options) ? q.options.map((o) => String(o ?? '').trim()) : []
   // Number-answer cards must never pick up Both/Only (I)/(II) choices from another stem in OCR.
   if (/^(?:numerical|integer|passage_integer)$/.test(type)) {
-    if (!opts.length) return q
-    if (optionsLookLikeStatementThenChoices(opts) || opts.every((o) => !o)) {
+    if (!opts.length || opts.every((o) => !o)) return q
+    if (optionsLookLikeStatementThenChoices(opts)) {
       return { ...q, options: [] }
     }
     return { ...q, options: [] }

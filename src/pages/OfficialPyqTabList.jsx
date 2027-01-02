@@ -6,6 +6,7 @@
 import { memo, useCallback, useEffect, useMemo, useState } from 'react'
 import { getOfficialPyqExamLabel } from '../data/officialPyqSources'
 import { localQualityListMark } from '../utils/officialPyqLocalQuality.js'
+import { getOfficialPyqUploadRepair } from '../utils/officialPyqUploadRepair.js'
 import {
   countOfficialPyqPendingByStatus,
   listOfficialPyqPendingSummaries,
@@ -210,7 +211,12 @@ function OfficialPyqTabList({
                       </span>
                     ) : p.status === 'pending_review' ? (
                       <span className="cc-sub" data-testid="official-pyq-local-quality">
-                        Quality check by local AI is running
+                        Quality check has not been run yet
+                      </span>
+                    ) : null}
+                    {p.status === 'pending_review' && getOfficialPyqUploadRepair(p.id)?.label ? (
+                      <span className="cc-sub" data-testid="official-pyq-upload-repair">
+                        {getOfficialPyqUploadRepair(p.id).label}
                       </span>
                     ) : null}
                     <span className="official-pyq-open-label">Open preview</span>
@@ -229,7 +235,7 @@ function OfficialPyqTabList({
                             onQualityFix(p)
                           }}
                         >
-                          {qualityBusyId === paperKey ? 'Checking…' : 'Run quality check and fix'}
+                          {qualityBusyId === paperKey ? 'Checking…' : 'Run quality check and fix (Q + solutions)'}
                         </button>
                       ) : null}
                       {onDelete ? (

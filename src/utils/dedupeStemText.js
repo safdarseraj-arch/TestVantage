@@ -1,11 +1,11 @@
-import { keepStructuredQuestionLines } from './repairMatrixStem.js'
+import { keepStructuredQuestionLines, restoreVerticalStatisticListLines } from './repairMatrixStem.js'
 
 function collapseDedupeSpace(text) {
-  const t = String(text ?? '')
-  if (keepStructuredQuestionLines(t)) {
-    return t.replace(/[^\S\n]+/g, ' ').replace(/\n{3,}/g, '\n\n').trim()
+  const restored = restoreVerticalStatisticListLines(text)
+  if (keepStructuredQuestionLines(restored)) {
+    return restored.replace(/[^\S\n]+/g, ' ').replace(/\n{3,}/g, '\n\n').trim()
   }
-  return t.replace(/\s+/g, ' ').trim()
+  return restored.replace(/\s+/g, ' ').trim()
 }
 
 /**
@@ -38,11 +38,15 @@ export function dedupeRepeatedStemPhrase(text) {
   )
   out = out.replace(/(\$[^$\n]{18,}\$)\s*\1+/gi, '$1')
 
+  // Only drop a *second* copy of the same integral. Searching from
+  // `needle.length - 2` re-finds the first match when it starts later in the
+  // text (2022 P2 Q14: one `\int…\mathrm{dx}` became `= }` and KaTeX failed).
   const intMatch = out.match(/((?:\\int\b|\bint\s)[\s\S]{12,280}?d\s*x)/i)
   if (intMatch) {
     const needle = intMatch[1].trim()
-    const pos2 = out.indexOf(needle, needle.length - 2)
-    if (pos2 > 8) {
+    const pos1 = typeof intMatch.index === 'number' ? intMatch.index : out.indexOf(needle)
+    const pos2 = pos1 >= 0 ? out.indexOf(needle, pos1 + Math.max(1, needle.length)) : -1
+    if (pos1 >= 0 && pos2 > pos1) {
       const head = out.slice(0, pos2).trim()
       const rest = out.slice(pos2 + needle.length).trim()
       const headPrefix = head.slice(0, Math.min(48, head.length))

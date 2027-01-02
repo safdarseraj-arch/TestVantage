@@ -20,6 +20,7 @@ import { sanitizeStemForDisplay } from './sanitizeStemForDisplay.js'
 import { latexExtractionIncomplete } from './healTruncatedLatex.js'
 import { maybeHealHybridDraftQuestion } from './hybridLatexSanitize.js'
 import { parseMatchingListForDisplay } from './parseMatchingListDisplay.js'
+import { isOfficialPyq } from './pyqDetect.js'
 
 function filledMatchRowCount(text) {
   const parsed = parseMatchingListForDisplay(text)
@@ -79,6 +80,9 @@ export function persistQuestionForBank(q, all = []) {
     q?.extractedRaw ?? q?.preparedText ?? q?.ocrText ?? q?.rawOcr ?? '',
   )
   if (!q || typeof q !== 'object' || q.placeholder === true) return q
+  // Official papers are already cleaned at publish; legacy OCR heals turn prose like
+  // "Sometimes" into a 3x3 vmatrix and swap Column-II labels in as A–D options.
+  if (isOfficialPyq(q)) return q
   const incomingHealed = healUploadQuestionCard(q, source) ?? q
   const incomingText = sanitizeStemForDisplay(incomingHealed.text, incomingHealed.options)
   const base = slimQuestionImageFields(

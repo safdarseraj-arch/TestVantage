@@ -125,7 +125,26 @@ ANSWER: B`)
     text: 'Match List I with List II\nList I\n(P) <smiles>CCO</smiles>\nList II\n(1) alcohol',
     options: ['P-1', 'P-2', 'P-3', 'P-4'],
   }
-  check('Match-list structures are left alone', officialPyqScanStructurePlace(listCard) === '')
+  check('Match-list structures without a page crop are left alone', officialPyqScanStructurePlace(listCard) === '')
+  check(
+    'Match-list structures stay flagged while a code is still beside a page crop',
+    officialPyqScanStructurePlace({
+      ...listCard,
+      text: `${listCard.text}\n\\includegraphics{/api/official-pyq/original/crops/opyq-1-p3-aaaaaaaaaaaaaaaa.png?page=3&x0=0.1&y0=0.2&x1=0.4&y1=0.3}`,
+    }) === 'text',
+  )
+  check(
+    'Match-list page crops with no leftover code are left alone',
+    officialPyqScanStructurePlace({
+      ...listCard,
+      text: 'Match List I with List II\nList I\n(P) alcohol\nList II\n(1) alcohol\n\\includegraphics{/api/official-pyq/original/crops/opyq-1-p3-aaaaaaaaaaaaaaaa.png?page=3&x0=0.1&y0=0.2&x1=0.4&y1=0.3}',
+    }) === '',
+  )
+  check(
+    'SMILES in the solution are flagged',
+    officialPyqScanStructurePlace({ text: 'Compounds I to V', options: ['a', 'b', 'c', 'd'], solution: '<smiles>c1ccccc1</smiles>' }) ===
+      'solution',
+  )
   check('A card without codes is not flagged', officialPyqScanStructureReason({ text: 'Plain words here', options: ['1', '2'] }) === '')
 }
 

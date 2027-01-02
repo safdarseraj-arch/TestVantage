@@ -9,6 +9,7 @@ import {
   saveVerifiedBankDrafts,
   BANK_DRAFTS_SAVED_EVENT,
 } from '../utils/bankMathpixUpload.js'
+import { stampBankQuestionsWithQuality, localQualityListMark } from '../utils/bankLocalQuality.js'
 
 function countOptions(options) {
   return (options ?? []).filter((o) => String(o ?? '').trim()).length
@@ -66,9 +67,20 @@ export default function BankUploadVerifyStep({
       setNote('No questions to save. Re-split first.')
       return
     }
-    const saved = saveVerifiedBankDrafts(questions, paperMeta)
+    const checked = stampBankQuestionsWithQuality(
+      questions.map((q) => ({
+        ...q,
+        ocrEngine: q.ocrEngine || 'mathpix',
+        extractedRaw: q.extractedRaw || ocrText,
+        preparedText: q.preparedText || ocrText,
+      })),
+      ocrText,
+    )
+    setQuestions(checked)
+    const saved = saveVerifiedBankDrafts(checked, paperMeta)
+    const mark = localQualityListMark(checked[0]?.localQuality)
     setNote(
-      `Saved ${saved.length} question(s) to Draft (no solutions yet). Open Draft to review, then use Regenerate solution when ready.`,
+      `Saved ${saved.length} question(s) to Draft after quality check${mark ? ` (${mark})` : ''}. Open Draft to review, then Fill with Hybrid AI when ready.`,
     )
     try {
       window.dispatchEvent(new CustomEvent(BANK_DRAFTS_SAVED_EVENT, { detail: { count: saved.length } }))

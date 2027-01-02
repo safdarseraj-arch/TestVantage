@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import env_loader  # noqa: F401 - loads .env before genai.Client()
+from gemini_client import make_gemini_client
 
 import asyncio
 import logging
@@ -36,7 +37,7 @@ _PDF_MODEL = "gemini-3.7-flash"
 _PROJECT_ROOT = Path(__file__).resolve().parent
 DIAGRAMS_DIR = _PROJECT_ROOT / "static" / "diagrams"
 
-client = genai.Client()
+client = make_gemini_client()
 
 
 class PdfExtractedQuestion(BaseModel):

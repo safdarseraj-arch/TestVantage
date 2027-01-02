@@ -219,6 +219,22 @@ export function addQuestionReport(input) {
   const list = loadReportsRaw()
   list.unshift(report)
   saveReportsRaw(list)
+  try {
+    const reason = [report.categoryLabel, report.subReasonLabel].filter(Boolean).join(' · ')
+    void import('./appErrorLog.js')
+      .then((m) =>
+        m.recordAppError({
+          source: 'user_report',
+          kind: report.subReason || report.category || 'question_report',
+          message: reason || 'User reported a question problem',
+          detail: report.comment || undefined,
+          questionId: report.questionId,
+        }),
+      )
+      .catch(() => {})
+  } catch {
+    /* never block reports */
+  }
   return report
 }
 
@@ -239,6 +255,23 @@ export function markQuestionReportReviewed(id) {
   }
   list[idx] = next
   saveReportsRaw(list)
+  try {
+    const questionId = next.questionId ? String(next.questionId) : ''
+    if (questionId) {
+      void import('./appErrorLog.js')
+        .then((m) =>
+          m.resolveAppErrorsMatching({
+            questionId,
+            sources: ['user_report'],
+            status: 'fixed',
+            fixNote: 'User report marked reviewed',
+          }),
+        )
+        .catch(() => {})
+    }
+  } catch {
+    /* never block report review */
+  }
   return next
 }
 

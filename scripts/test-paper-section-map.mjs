@@ -187,6 +187,7 @@ assert.deepEqual(
   'duplicate 6,6,8 labels must become unique 1,2,3',
 )
 assert.equal(new Set(dupNums.map((q) => q.pyqSlot)).size, 3)
+assert.equal(new Set(dupNums.map((q) => q.printedNumber)).size, 3, 'duplicate printed OCR labels must not remain')
 
 const PROCESS_RAW = `
 SECTION 1
@@ -203,6 +204,16 @@ assert.match(PROCESS_RAW, /SECTION 1|ONLY ONE/, 'step 1: raw still has section i
 const processMap = parsePaperSectionMap(PROCESS_RAW)
 assert.ok(processMap.passageRanges?.length, 'step 2: passage ranges come from RAW, before split')
 assert.equal(passageRangeContains(processMap, 3), false, 'Q3 is not in any paragraph child range')
+{
+  const bareMap = parsePaperSectionMap(
+    '\\section*{Paragraph}\n\nA special metal S conducts electricity without any resistance, as shown in the figure below.\n' +
+      '\\item[13.] When the dipole is placed at distance r\n(A) one\n(B) two\n(C) three\n(D) four\n' +
+      '\\item[14.] The work done in bringing the dipole\n(A) one\n(B) two\n(C) three\n(D) four\n',
+  )
+  assert.equal(passageRangeContains(bareMap, 13), true, 'bare Paragraph covers Q13')
+  assert.equal(passageRangeContains(bareMap, 14), true, 'bare Paragraph covers Q14')
+  assert.equal(passageRangeContains(bareMap, 12), false, 'bare Paragraph does not cover the question before it')
+}
 assert.equal(passageRangeContains(processMap, 14), true, 'Q14 is in Paragraph I range')
 assert.equal(passageRangeContains(processMap, 15), true, 'Q15 is in Paragraph I range')
 assert.equal(
@@ -258,5 +269,47 @@ assert.match(String(chem14?.passageText), /organic compound|C_\{?9\}/)
 assert.ok(!looksLikePhysicsComprehension(math14?.passageText))
 assert.ok(!/relations R from S|set of all relations/i.test(String(phys14?.passageText)))
 assert.ok(!/relations R from S|set of all relations/i.test(String(chem14?.passageText)))
+
+// FIITJEE Word OCR: Physics header without SECTION 1 → sequential ranges from headers,
+// not a truncated SECTION 1 cycle that mis-tags Math as Physics.
+{
+  const { parsePaperSubjectRanges } = await import('../src/utils/parsePaperSectionMap.js')
+  const fiitjee = `
+MATHEMATICS
+SECTION 1 (Maximum Marks: 24)
+This section contains EIGHT (08) questions.
+Q.1. Let $f(x)=x$. The value is ____.
+Q.2. Let $g(x)=2x$. The value is ____.
+Q.17. Match the lists.
+Q.18. Ellipse area.
+
+PHYSICS
+Q.5. A disk rolls. The value of $x$ is ____.
+Q.6. A sphere rolls. The value is ____.
+Q.13. Six charges around a hexagon.
+Q.15. A circular loop.
+Q.18. Two lenses.
+
+PART III: CHEMISTRY
+SECTION 1 (Maximum Marks: 24)
+Q.1. $2$ mol of Hg. The value is ____.
+Q.2. Reduction potential. The value is ____.
+Q.17. Organic match.
+Q.18. Final chem.
+
+ANSWER KEY MATHEMATICS 1. 1 2. 2 PHYSICS 5. 1 6. 2 CHEMISTRY 1. 90 2. 0.7
+`
+  const ranges = parsePaperSubjectRanges(fiitjee)
+  assert.equal(ranges.length, 3, 'three subject windows')
+  assert.deepEqual(
+    ranges.map((r) => r.subject),
+    ['mathematics', 'physics', 'chemistry'],
+  )
+  assert.equal(ranges[0].from, 1)
+  assert.ok(ranges[0].to >= 4, 'math covers its printed Qs')
+  assert.equal(ranges[1].subject, 'physics')
+  assert.ok(ranges[1].from === ranges[0].to + 1, 'physics follows math sequentially')
+  assert.ok(!ranges.some((r) => r.source === 'section_cycle'), 'incomplete SECTION 1 cycles must not win')
+}
 
 console.log('test-paper-section-map: ok')

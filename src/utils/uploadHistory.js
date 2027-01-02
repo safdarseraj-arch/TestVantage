@@ -73,6 +73,52 @@ export function recordUploadHistory(entry = {}) {
   } catch {
     /* quota / private mode */
   }
+  try {
+    void import('./localAiErrorLearning.js')
+      .then((m) => {
+        if (row.error || row.mode === 'error') {
+          m.learnFromErrorOutcome({
+            knownErrorId: `upload:${String(row.error || 'failed').slice(0, 40)}`,
+            title: 'Upload / OCR failed',
+            cause: row.error || 'Upload failed',
+            fixNote: row.needsAgentRepair
+              ? 'Re-run OCR with Mathpix; check keys; then quality check.'
+              : 'Retry upload / OCR; review engine and file type.',
+            status: 'fixed',
+            source: 'upload',
+          })
+        } else if (row.readyToSave || (Number(row.found) || 0) > 0) {
+          m.learnFromErrorOutcome({
+            knownErrorId: `upload-ok:${String(row.engine || row.detectedType || 'ocr').slice(0, 40)}`,
+            title: 'Upload / OCR succeeded',
+            cause: `Engine ${row.engine || 'ocr'} · type ${row.detectedType || 'unknown'}`,
+            fixNote: `Prefer this path: ${[row.engine, row.detectedType].filter(Boolean).join(' / ') || 'successful OCR'}`,
+            status: 'auto_fixed',
+            auto: true,
+            source: 'upload',
+          })
+        }
+      })
+      .catch(() => {})
+  } catch {
+    /* never block upload history */
+  }
+  if (row.error || row.mode === 'error') {
+    try {
+      void import('./appErrorLog.js')
+        .then((m) =>
+          m.recordAppError({
+            source: 'upload',
+            kind: row.mode === 'error' ? 'upload_failed' : 'upload_error',
+            message: row.error || `Upload failed (${row.fileName || 'file'})`,
+            detail: [row.engine, row.detectedType, row.stemPreview].filter(Boolean).join(' · ') || undefined,
+          }),
+        )
+        .catch(() => {})
+    } catch {
+      /* never block upload history */
+    }
+  }
   return row
 }
 

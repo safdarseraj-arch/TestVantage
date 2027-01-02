@@ -37,6 +37,7 @@ for (const block of ['Pick one.\n\nZero Marks to all', 'Pick one.\n\\section*{Ze
   assert.equal(read.bonusMarksToAll, undefined, block)
   assert.equal(read.answerSource, 'from_paper', block)
 }
+assert.equal(detectAnswerFromPaper('Pick one.\nAns. (Dropped)').zeroMarksToAll, true, 'Allen Ans. (Dropped)')
 assert.equal(detectAnswerFromPaper('x\nMARKS TO ALL').bonusMarksToAll, true, '"MARKS TO ALL" stays a bonus')
 assert.equal(detectAnswerFromPaper('x\nMARKS TO ALL').zeroMarksToAll, undefined)
 assert.equal(stripAnswerMetaLines('Pick one.\nZero Marks to all'), 'Pick one.')
@@ -100,5 +101,24 @@ for (const n of [23, 60]) {
 const quality = localOfficialPyqQualityCheck(after)
 assert.deepEqual(quality.failedGoTo, [], `still flagged: ${quality.failedGoTo}`)
 assert.equal(quality.passed, true)
+
+const droppedQuality = localOfficialPyqQualityCheck({
+  id: 'drop-paper',
+  exam: 'jee-main',
+  status: 'pending_review',
+  questions: [{
+    id: 'drop-q',
+    text: 'The Zener diode resistor in the printed circuit should be found from the load current.',
+    options: ['4000', '10', '100', '1000'],
+    questionType: 'single_correct',
+    questionNumber: 1,
+    printedNumber: 1,
+    subject: 'physics',
+    zeroMarksToAll: true,
+    answerSource: 'institute',
+    answerInstitute: 'Dropped',
+  }],
+})
+assert.ok(droppedQuality && Array.isArray(droppedQuality.lines), 'a dropped institute answer does not crash the quality check')
 
 console.log('test-official-pyq-zero-marks: ok')

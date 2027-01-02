@@ -46,6 +46,15 @@ const COMBOS = [
 
 assert.equal(optionsLookLikeAssertionCombinations(COMBOS), true)
 assert.equal(stemHasAssertionStatements(BODY), true)
+assert.equal(
+  optionsLookLikeAssertionCombinations(['A, D, E only', 'A, D only', 'B, D only', 'B, C only']),
+  true,
+  'JEE Main 2026 combination choices have no brackets',
+)
+assert.equal(
+  optionsLookLikeAssertionCombinations(['B and D only', 'A and B only', 'A and C only', 'B and C only']),
+  true,
+)
 
 const peeled = peelAssertionCombinationBlock(BODY)
 assert.ok(peeled)
@@ -81,6 +90,31 @@ assert.equal(healed.options[0], '(A), (B) and (C) only')
 const shown = sanitizeStemForDisplay(fullStem, COMBOS)
 assert.match(shown, /\(A\).*\\mathrm\{E\}=0/s, 'preview must keep statement (A)')
 assert.match(shown, /Choose the most appropriate/i, 'preview must keep Choose line')
+
+const mainStem = [
+  'Which of the following are true for a single slit diffraction?',
+  '(A) Width of central maxima increases with increase in wavelength keeping slit width constant.',
+  '(B) Width of central maxima increases with decrease in wavelength keeping slit width constant.',
+  '(C) Width of central maxima increases with decrease in slit width at constant wavelength.',
+  '(D) Width of central maxima increases with increase in slit width at constant wavelength.',
+  '\\item[(E)] Brightness of central maxima increases for decrease in wavelength at constant slit width.',
+].join('\n')
+const mainShown = sanitizeStemForDisplay(mainStem, ['A, D, E only', 'A, D only', 'B, D only', 'B, C only'])
+assert.match(mainShown, /\(A\) Width of central maxima/, 'preview must keep the printed (A) statement')
+assert.match(mainShown, /\(E\)\s+Brightness of central maxima/, 'preview must keep statement (E)')
+
+const arrhenius = [
+  'Correct statements regarding Arrhenius equation among the following are :',
+  '(A) Factor $\\mathrm{e}^{-\\mathrm{Ea} / \\mathrm{RT}}$ corresponds to fraction of molecules having kinetic energy less than Ea.',
+  '(B) At a given temperature, lower the Ea, faster is the reaction.',
+  '(C) Increase in temperature by about 10°C doubles the rate of reaction.',
+  '(D) Plot of log k vs $\\frac{1}{\\mathrm{~T}}$ gives a straight line with slope $=-\\frac{\\mathrm{Ea}}{\\mathrm{R}}$.',
+  'Choose the correct answer from the options given below :',
+].join('\n')
+assert.match(
+  sanitizeStemForDisplay(arrhenius, ['B and D only', 'A and B only', 'A and C only', 'B and C only']),
+  /\(B\) At a given temperature/,
+)
 
 assert.equal(
   normalizeMcqOptionForRender('(A), (B) and (C) only'),

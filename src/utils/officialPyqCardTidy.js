@@ -12,7 +12,7 @@ const compact = (text) =>
     .replace(/[\s${}~]/g, '')
     .toLowerCase()
 
-const MARKER_LEAD_RE = /^\s*(?:\\item\s*\[\s*Q\s*\.?\s*\]\s*|Q\s*\.\s*)(\d{1,3})\b[ \t]*[.:)]?[ \t]*/
+const MARKER_LEAD_RE = /^\s*\*?\s*(?:\\item\s*\[\s*Q\s*\.?\s*\]\s*|Q\s*\.\s*)(\d{1,3})\b[ \t]*[.:)]?[ \t]*/
 const NUMBER_LEAD_RE = /^\s*(\d{1,3})(?:[ \t]*[.)])?[ \t]+(?=\S)/
 
 /** The first two words of the text, as a pattern that tolerates any spacing. */
@@ -32,14 +32,43 @@ function openingPattern(rest) {
 export function stemWithoutPrintedNumber(q, ocr) {
   const text = String(q?.text ?? '')
   const printed = Number(q?.printedNumber)
+  // Sections restart their numbering, so the number printed on the page can differ from the
+  // card's place in the subject (2019 P1 Chem Q17 is printed "Q.5"). Trust an explicit Q marker
+  // in the scan followed by the same opening words.
+  const explicitLead = text.match(MARKER_LEAD_RE)
+  const leadAny = text.match(NUMBER_LEAD_RE)
+  const candidate = explicitLead || leadAny
+  if (candidate && Number(candidate[1]) !== printed) {
+    const rest = text.slice(candidate[0].length)
+    const words = rest.trim().split(/\s+/).slice(0, 4)
+    if (words.length >= 3 && /^[A-Z][a-z]{2,}$/.test(words[0])) {
+      const opening = words.map(escapeRe).join('\\s+')
+      const explicit = new RegExp(
+        `(?:\\\\item\\s*\\[\\s*\\*?\\s*Q\\s*\\.?\\s*\\]\\s*|\\bQ\\s*\\.\\s*)${Number(candidate[1])}\\s*[.)]?\\s*${opening}`,
+      )
+      if (explicit.test(String(ocr ?? ''))) return rest.trimStart()
+    }
+  }
   if (!Number.isFinite(printed) || printed <= 0) return ''
   const marker = text.match(MARKER_LEAD_RE)
   if (marker && Number(marker[1]) === printed && text.slice(marker[0].length).trim()) {
     return text.slice(marker[0].length).trimStart()
   }
+  // Booklet reprints mark the question "*Q. 2" even when the card's slot number is continuous
+  // (2019 P2 Phys Q10). The star marker is never part of the stem.
+  const starred = text.match(/^\s*\*\s*Q\s*\.?\s*\d{1,3}\s*[.):]?\s+(?=[A-Za-z(\\])/)
+  if (starred && text.slice(starred[0].length).trim()) return text.slice(starred[0].length).trimStart()
   const lead = text.match(NUMBER_LEAD_RE)
   if (!lead || Number(lead[1]) !== printed) return ''
   const rest = text.slice(lead[0].length)
+  // "\item[10.] 10 mole of oxygen …": the quantity equals the question number.
+  const quantity = text.trim().split(/\s+/).slice(0, 3)
+  if (quantity.length >= 2 && !/^\s*\d{1,3}[.)]/.test(text)) {
+    const printedQuantity = new RegExp(
+      `(?:\\\\item\\s*\\[\\s*(?:Q\\s*\\.?\\s*\\]\\s*)?${printed}\\s*[.)]?\\s*\\]?|Q\\s*\\.?\\s*${printed}\\s*[.)]?|(?:^|\\n)[ \\t]*${printed}\\s*[.)])\\s*${quantity.map(escapeRe).join('\\s+')}`,
+    )
+    if (printedQuantity.test(String(ocr ?? ''))) return ''
+  }
   const opening = openingPattern(rest)
   if (!opening) return ''
   const inScan = new RegExp(
@@ -48,7 +77,8 @@ export function stemWithoutPrintedNumber(q, ocr) {
   return inScan.test(String(ocr ?? '')) ? rest.trimStart() : ''
 }
 
-const OWN_OPTION_LINE_RE = /^\s*(?:\[\s*([A-D])\s*\]|\(\s*([A-D])\s*\)|([A-D])\s*[.)])\s*(\S.*)$/
+const OWN_OPTION_LINE_RE =
+  /^\s*(?:\\item\s*\[\s*([A-D])\s*\.?\s*\]|\[\s*([A-D])\s*\]|\(\s*([A-D])\s*\)|([A-D])\s*[.)])\s*(\S.*)$/
 
 /**
  * The stem without its own options repeated as "[A] … [D]" / "(A) …" lines (2017 P2 Q48).
@@ -63,8 +93,8 @@ export function stemWithoutOwnOptionLines(q) {
   lines.forEach((line, i) => {
     const m = line.match(OWN_OPTION_LINE_RE)
     if (!m) return
-    const at = (m[1] || m[2] || m[3]).charCodeAt(0) - 65
-    const body = compact(m[4])
+    const at = (m[1] || m[2] || m[3] || m[4]).charCodeAt(0) - 65
+    const body = compact(m[5])
     if (body && options[at] && body === options[at]) drop.add(i)
   })
   if (drop.size < 3) return ''
@@ -90,12 +120,13 @@ export function choicesLeftInStem(q) {
   const choices = new Map()
   lines.forEach((line, i) => {
     const m = line.match(OWN_OPTION_LINE_RE)
-    if (m) choices.set(i, m[4].trim())
+    const body = m?.[5]
+    if (body) choices.set(i, body.trim())
   })
   if (choices.size < 3 || choices.size > 4) return null
   const letters = [...choices.keys()].map((i) => {
     const m = lines[i].match(OWN_OPTION_LINE_RE)
-    return m?.[1] || m?.[2] || m?.[3]
+    return m?.[1] || m?.[2] || m?.[3] || m?.[4]
   })
   if (letters.join('') !== 'ABCD'.slice(0, letters.length)) return null
   const labels = ROMAN.slice(0, options.length)
@@ -244,17 +275,32 @@ const MATHPIX_PIECE_RE =
 /** "compound ↑", "(Peroxyester)": words of a drawing that the scan printed as text between its pieces. */
 const DRAWING_WORDS_RE = /^[ \t]*\(?[A-Za-z][A-Za-z'-]{3,}(?:[ \t]+[A-Za-z'-]+)?\)?(?:[ \t]*[↑↓])?[ \t]*$/
 const NOT_DRAWING_WORDS_RE = /^\s*\(?(?:fig|figure|list|column|codes?|table|answer|ans|note|given|where|then|and|or)\b/i
+/**
+ * Reagent / step OCR that fell out of a stacked reaction-scheme crop (2023 P1 Q36):
+ * "(i) PhMgBr , then H2O" between scheme pieces — join the pieces, drop the stray line.
+ */
+const SCHEME_REAGENT_FRAGMENT_RE =
+  /^[ \t]*(?:\(?\s*(?:i{1,3}|iv|v)\s*\)\s*)?(?:PhMgBr|MeMgBr|RMgX|anhyd\.?|AlCl|NaBH|LiAlH|H_?\{?2\}?\s*O|H_?\{?3\}?\s*O|then\b|conc\.|dil\.)[\s\S]{0,140}$/i
 /** Pieces of one drawing are this close on the scan page (about two lines of print). */
 const PIECE_GAP = 120
 /** About one printed letter on a Mathpix page, for the drawing's words beside a piece. */
 const LETTER_WIDTH = 20
+
+function isJoinableBetweenSchemePieces(line) {
+  const t = String(line ?? '')
+  if (!t.trim()) return true
+  if (DRAWING_WORDS_RE.test(t) && !NOT_DRAWING_WORDS_RE.test(t)) return true
+  if (SCHEME_REAGENT_FRAGMENT_RE.test(t)) return true
+  return false
+}
 
 /**
  * The text with a drawing the scan cut into pieces shown whole: two or more pictures of one page
  * that sit together, with the drawing's own words printed as text between them (2014 P2 Q37's
  * peroxyester scheme came as five pieces and "compound ↑", "(Peroxyester)"). Mathpix draws any
  * box of the page, so the pieces become one picture of the box around them, widened by the
- * length of those words because they sit beside a piece. '' when no drawing is in pieces.
+ * length of those words because they sit beside a piece. Also joins stacked reaction-scheme
+ * pieces with stray reagent OCR between them (2023 P1 Q36 P–S). '' when no drawing is in pieces.
  * @param {unknown} text
  */
 export function stemWithJoinedFigurePieces(text) {
@@ -282,7 +328,7 @@ export function stemWithJoinedFigurePieces(text) {
         last = k
         continue
       }
-      if (!lines[k].trim() || (DRAWING_WORDS_RE.test(lines[k]) && !NOT_DRAWING_WORDS_RE.test(lines[k]))) {
+      if (isJoinableBetweenSchemePieces(lines[k])) {
         pending.push(lines[k])
         continue
       }
@@ -297,14 +343,20 @@ export function stemWithJoinedFigurePieces(text) {
       bottom = Math.max(bottom, b.y + b.h)
       return true
     })
-    if (pieces.length < 2 || !words.length || !together) {
+    // Need drawing-words between pieces, or 3+ stacked scheme slices (P–S) even if OCR left
+    // a reagent fragment / nothing between them.
+    const canJoin = pieces.length >= 2 && together && (words.length > 0 || pieces.length >= 3)
+    if (!canJoin) {
       out.push(lines[i])
       i += 1
       continue
     }
     const x0 = Math.min(...boxes.map((b) => b.x))
     const y0 = boxes[0].y
-    const x1 = Math.max(...boxes.map((b) => b.x + b.w)) + Math.max(...words.map((w) => w.trim().length)) * LETTER_WIDTH
+    const sideWords = words.filter((w) => DRAWING_WORDS_RE.test(w) && !SCHEME_REAGENT_FRAGMENT_RE.test(w))
+    const x1 =
+      Math.max(...boxes.map((b) => b.x + b.w)) +
+      (sideWords.length ? Math.max(...sideWords.map((w) => w.trim().length)) * LETTER_WIDTH : 0)
     out.push(`\\includegraphics{${first[1]}?height=${bottom - y0}&width=${x1 - x0}&top_left_y=${y0}&top_left_x=${x0}}`)
     changed = true
     i = last + 1
@@ -367,6 +419,8 @@ function cropWidthFraction(url) {
 /**
  * True when a crop looks like two structures clubbed together or a tall watermark slab
  * (FIITJEE hatch + two molecules in one Gemini box).
+ * Stem / numbered SMILES must stay tight — wide short A–D Fischer rows are NOT clubbed
+ * for options (use originalOptionCropLooksClubbed).
  * @param {string} url
  */
 export function originalCropLooksClubbedOrWatermarkSlab(url) {
@@ -375,6 +429,21 @@ export function originalCropLooksClubbedOrWatermarkSlab(url) {
   if (w >= 0.34) return true
   if (h >= 0.16) return true
   if (w > 0 && h > 0 && w / h >= 2.4) return true
+  return false
+}
+
+/**
+ * Option A–D page crops: wide short rows (Fischer / multi-structure Q54/Q78) are valid.
+ * Only tall stacks (two options in one box) or near-page slabs count as clubbed.
+ * @param {string} url
+ */
+export function originalOptionCropLooksClubbed(url) {
+  const h = cropHeightFraction(url)
+  const w = cropWidthFraction(url)
+  if (!(h > 0) && !(w > 0)) return false
+  // Two option rows glued vertically, or a watermark slab that ate the page.
+  if (h >= 0.16) return true
+  if (w >= 0.92 && h >= 0.12) return true
   return false
 }
 
@@ -449,11 +518,12 @@ export function textWithOriginalFigureCrops(text, urls) {
   return cleaned !== t.trim() ? cleaned : ''
 }
 
-const SCAN_PLACEHOLDER_LINE_RE = /^[ \t]*\[(?:Figure|Image|Diagram)\][ \t]*\n?/gim
+const SCAN_PLACEHOLDER_LINE_RE = /^[ \t]*\[(?:Figure|Image|Diagram)(?:\s*:[^\]]*)?\][ \t]*\n?/gim
 
 /**
- * "[Figure]" is the scan's caption for a picture it could not name; it stands on a line of its own
- * above the picture (2014 P2 Q21–Q23). '' when there is none.
+ * "[Figure]" / "[Diagram: …]" is invented caption prose for a picture the card already
+ * has (or the scan could not name). It stands on a line of its own (2014 P2 Q21–Q23;
+ * 2022 P1 solenoid List-I). '' when there is none.
  * @param {unknown} text
  */
 export function stemWithoutScanPlaceholders(text) {

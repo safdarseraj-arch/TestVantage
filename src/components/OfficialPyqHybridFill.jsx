@@ -74,8 +74,9 @@ export default function OfficialPyqHybridFill({ paperId, onChanged }) {
         signal: ctl.signal,
         isFatal: keyIsMissing,
         onProgress: ({ from, to, total, filled }) => {
+          // Only the progress line changes here. Reloading the preview on every
+          // question redraws the maths and can freeze the page mid-fill.
           setNote(`Questions ${from}–${to} of ${total} (two at a time). Saved so far: ${filled}.`)
-          onChanged?.()
         },
       })
       onChanged?.()

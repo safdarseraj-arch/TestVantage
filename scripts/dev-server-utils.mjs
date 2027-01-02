@@ -3,7 +3,8 @@
  */
 import { spawn, exec, execSync } from 'child_process'
 import http from 'http'
-import { existsSync, openSync, readFileSync, writeFileSync, unlinkSync } from 'fs'
+import { connect } from 'net'
+import { existsSync, openSync, readFileSync, renameSync, statSync, writeFileSync, unlinkSync } from 'fs'
 import { dirname, join } from 'path'
 import { fileURLToPath } from 'url'
 
@@ -20,22 +21,36 @@ export function log(msg) {
   console.log(msg)
 }
 
-export function ping(url) {
+export function ping(url, timeoutMs = 2500) {
   return new Promise((resolve) => {
     const req = http.get(url, (res) => {
       res.resume()
       resolve(Boolean(res.statusCode && res.statusCode < 500))
     })
     req.on('error', () => resolve(false))
-    req.setTimeout(2500, () => {
+    req.setTimeout(timeoutMs, () => {
       req.destroy()
       resolve(false)
     })
   })
 }
 
-export async function isRunning() {
-  return (await ping(BASE_URL)) || (await ping(LOCALHOST_URL))
+export async function isRunning(timeoutMs = 2500) {
+  return (await ping(BASE_URL, timeoutMs)) || (await ping(LOCALHOST_URL, timeoutMs))
+}
+
+/** True while some process still accepts connections on the dev port, even when it answers slowly. */
+export function isPortTaken(port = PORT) {
+  return new Promise((resolve) => {
+    const socket = connect({ host: HOST, port })
+    const done = (taken) => {
+      socket.destroy()
+      resolve(taken)
+    }
+    socket.once('connect', () => done(true))
+    socket.once('error', () => done(false))
+    socket.setTimeout(3000, () => done(false))
+  })
 }
 
 export function waitForServer(maxMs = 90000) {
@@ -68,6 +83,8 @@ export function freePort(port = PORT) {
       for (const line of out.split(/\r?\n/)) {
         if (!/LISTENING/.test(line)) continue
         const parts = line.trim().split(/\s+/)
+        // findstr ":8000" also lists connections to :8000 and listeners on :80001.
+        if (!String(parts[1] || '').endsWith(`:${port}`)) continue
         const pid = parts[parts.length - 1]
         if (pid && /^\d+$/.test(pid)) pids.add(pid)
       }
@@ -91,7 +108,19 @@ export function freePort(port = PORT) {
   }
 }
 
-function isPidAlive(pid) {
+/** Keep one older log so a long-running server cannot fill the disk. */
+export function rotateLog(file, maxBytes = 8 * 1024 * 1024) {
+  try {
+    if (statSync(file).size <= maxBytes) return
+    const old = `${file.replace(/\.log$/, '')}.old.log`
+    if (existsSync(old)) unlinkSync(old)
+    renameSync(file, old)
+  } catch {
+    /* no log yet, or another process holds it */
+  }
+}
+
+export function isPidAlive(pid) {
   if (!pid) return false
   try {
     if (process.platform === 'win32') {
@@ -171,6 +200,7 @@ function viteSpawnArgs() {
 }
 
 export function spawnDetachedVite() {
+  rotateLog(LOG_FILE)
   const logFd = openSync(LOG_FILE, 'a')
   const { command, args } = viteSpawnArgs()
   const child = spawn(command, args, {

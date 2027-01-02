@@ -126,6 +126,30 @@ await test('a key the paper prints but the scan lost is flagged; Compare reports
   assert.equal(compared.verdict, 'differs')
   assert.ok(compared.differences.some((d) => d.kind === 'wrong_answer'))
 
+  // Cosmetic parens only: "(C, D)" vs card "C, D" must not stay as a wrong_answer.
+  const multi = {
+    questionType: 'multiple_correct',
+    options: ['a', 'b', 'c', 'd'],
+    correctIndices: [2, 3],
+  }
+  const cosmetic = withPrintedAnswerDifference(
+    {
+      verdict: 'differs',
+      printed_answer: '(C, D)',
+      differences: [
+        { kind: 'missing_figure', detail: 'schemes broken' },
+        { kind: 'wrong_answer', detail: 'The page prints answer (C, D); the card says C, D.' },
+      ],
+    },
+    multi,
+  )
+  assert.equal(
+    cosmetic.differences.some((d) => d.kind === 'wrong_answer'),
+    false,
+    '(C, D) vs C, D is not a real answer difference',
+  )
+  assert.ok(cosmetic.differences.some((d) => d.kind === 'missing_figure'))
+
   const paper = addOfficialPyqPendingPaper({ exam: 'jee-advanced', year: 2093, session: 'Paper 1', sourceLabel: 'test', preparedText: ocr, questions })
   updateOfficialPyqPendingPaper(paper.id, { localQuality: localOfficialPyqQualityCheck({ ...getOfficialPyqPendingPaper(paper.id), preparedText: ocr }) })
   assert.deepEqual(officialPyqAutoFixTodo(getOfficialPyqPendingPaper(paper.id)).sort(), [7, 8])

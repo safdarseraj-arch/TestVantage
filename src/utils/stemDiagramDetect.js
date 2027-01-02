@@ -132,7 +132,11 @@ export function hasSeparateStemFigureCue(stem = '') {
     /\bas\s+shown\b/i.test(blob) ||
     /\bin\s+the\s+(?:figure|diagram|circuit)\s+(?:shown|below|above)\b/i.test(blob) ||
     /\b(?:figure|diagram|circuit)\s+shows?\b/i.test(blob) ||
-    /\bcircuit\s+shown\b/i.test(blob)
+    /\bcircuit\s+shown\b/i.test(blob) ||
+    // 2022 P1 Chem: "Consider the following reaction." / "reaction sequence given below"
+    /(?:consider(?:ing)? the following reaction|following reaction(?:\s+scheme|\s+sequence)?|reaction sequence given below)\b/i.test(
+      blob,
+    )
   )
 }
 

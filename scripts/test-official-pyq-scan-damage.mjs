@@ -33,7 +33,8 @@ const { paperItemsFromMathpixOcr, restoreGluedQuestionNumbers } = await import('
 const { LOCAL_QUALITY_REVISION, localOfficialPyqQualityCheck, repairOfficialPyqUntilQuality } = await import(
   '../src/utils/officialPyqLocalQuality.js'
 )
-const { importQuestionsToOfficialPyqPending, validateOfficialPyqForPublish } = await import('../src/utils/officialPyqApproval.js')
+const { approveOfficialPyqPaper, importQuestionsToOfficialPyqPending, validateOfficialPyqForApprove, validateOfficialPyqForPublish } = await import('../src/utils/officialPyqApproval.js')
+const { healUploadQuestionCard, restoreMissingListIFromSource } = await import('../src/utils/extendTruncatedStem.js')
 const { getOfficialPyqPendingPaper, updateOfficialPyqPendingPaper } = await import('../src/utils/officialPyqPendingStore.js')
 const { recheckOfficialPyqCardQuality } = await import('../src/utils/officialPyqCardEdit.js')
 const { buildPaperFacts } = await import('../src/utils/officialPyqPaperFacts.js')
@@ -207,6 +208,105 @@ test('Approve and Publish trust only a current quality mark; confirmed facts sta
   assert.match(validateOfficialPyqForPublish(stale).errors.join(' '), /quality check has not passed\. Go to Q 1/, 'an old pass is checked again')
 })
 
+test('Approve refuses a remaining quality error even when the saved mark is missing or still says pass', () => {
+  const answered = {
+    id: 'a1',
+    subject: 'physics',
+    questionType: 'single_correct',
+    text: 'A block of mass 2 kg is pushed by a force of 10 N on a smooth floor. Its acceleration is',
+    options: ['2', '5', '10', '20'],
+    correctIndex: 1,
+    answerSource: 'from_paper',
+    solution: 'a = F/m = 5',
+  }
+  const pending = {
+    id: 'approve-gate',
+    status: 'pending_review',
+    year: 2024,
+    exam: 'jee-main',
+    sourceLabel: 'Official NTA',
+    paperLabel: 'Approve gate fixture',
+    adminFacts: { confirmedAt: 1, confirmedBy: 'test' },
+    questions: [answered],
+  }
+  const missingAnswer = { ...answered, correctIndex: undefined }
+  const noMark = { ...pending, questions: [missingAnswer] }
+  assert.match(
+    validateOfficialPyqForApprove(noMark).errors.join(' '),
+    /quality check has not passed\. Go to Q 1/,
+    'Approve must re-run the quality check when no mark is saved',
+  )
+  const stalePass = {
+    ...pending,
+    questions: [missingAnswer],
+    localQuality: { revision: LOCAL_QUALITY_REVISION, passed: true, failedGoTo: [], lines: [] },
+  }
+  assert.match(
+    validateOfficialPyqForApprove(stalePass).errors.join(' '),
+    /quality check has not passed\. Go to Q 1/,
+    'Approve must not trust a saved pass after the card lost its answer',
+  )
+  assert.equal(validateOfficialPyqForApprove({ ...pending, localQuality: { revision: LOCAL_QUALITY_REVISION, passed: true, failedGoTo: [], lines: [] } }).ok, true)
+
+  const stored = importQuestionsToOfficialPyqPending({
+    exam: 'jee-main',
+    year: 2024,
+    sourceLabel: 'Official NTA (approve gate)',
+    questions: [answered],
+  })
+  const imported = getOfficialPyqPendingPaper(stored.id)
+  updateOfficialPyqPendingPaper(stored.id, {
+    adminFacts: { confirmedAt: Date.now(), confirmedBy: 'test' },
+    questions: [{ ...imported.questions[0], answerSource: 'from_paper', correctIndex: undefined }],
+    localQuality: { revision: LOCAL_QUALITY_REVISION, passed: true, failedGoTo: [], lines: [] },
+  })
+  const refused = approveOfficialPyqPaper(stored.id)
+  assert.equal(refused.ok, false, 'Approve itself must refuse a remaining quality error')
+  assert.match((refused.errors || []).join(' '), /quality check has not passed/)
+  assert.equal(getOfficialPyqPendingPaper(stored.id).status, 'pending_review')
+})
+
+test('heal must not copy another Match List-I onto a complete Main card (23 Jan S1 Q66)', () => {
+  const ocr = [
+    '\\item[28.] Match List-I with List-II.',
+    'List-I',
+    'Relation',
+    '\\item[(A)] Faraday law relation',
+    '\\item[(B)] Ampere Maxwell relation',
+    '\\item[(C)] Gauss electrostatics relation',
+    '\\item[(D)] Ampere circuital relation',
+    'List-II',
+    '\\item[(I)] Ampere circuital law',
+    '\\item[(II)] Faraday law',
+    '\\item[(III)] Ampere-Maxwell law',
+    '\\item[(IV)] Gauss law',
+    'Ans. (2)',
+    '\\item[66.] Match List-I with List-II.',
+    'List-I',
+    'Functional group (detection)',
+    '\\item[(A)] Unsaturation (Baeyer test)',
+    '\\item[(B)] Alcoholic group (Ceric ammonium nitrate test)',
+    '\\item[(C)] Aldehyde group (Tollen reagent)',
+    '\\item[(D)] Phenolic group (FeCl3 test)',
+    'List-II',
+    '\\item[(I)] Red colour Appears',
+    '\\item[(II)] Silver mirror appears',
+    '\\item[(III)] Violet colour appears',
+    '\\item[(IV)] Discharge of pink colour',
+    'Ans. (3)',
+  ].join('\n')
+  const text =
+    'Match List-I with List-II.\n\nList-I\nFunctional group (detection)\n(A) Unsaturation (Baeyer test)\n(B) Alcoholic group (Ceric ammonium nitrate test)\n(C) Aldehyde group (Tollen reagent)\n(D) Phenolic group (FeCl3 test)\n\nList-II\nChange observed during detection\n(I) Red colour Appears\n(II) Silver mirror appears\n(III) Violet colour appears\n(IV) Discharge of pink colour\n\nChoose the correct answer from the options given below :'
+  const options = ['A-III, B-IV, C-II, D-I', 'A-III, B-IV, C-I, D-II', 'A-IV, B-I, C-II, D-III', 'A-IV, B-III, C-II, D-I']
+  assert.equal(restoreMissingListIFromSource(text, options, ocr), text)
+  const healed = healUploadQuestionCard(
+    { text, options, questionType: 'single_correct', printedNumber: 66, questionNumber: 66 },
+    ocr,
+  )
+  assert.match(String(healed?.text ?? ''), /Unsaturation/)
+  assert.doesNotMatch(String(healed?.text ?? ''), /Faraday/)
+})
+
 test('paper facts are unknown when the scan prints question numbers above its section instructions total', () => {
   const header =
     'SECTION 1\nThis section contains FOUR (04) questions.\nEach question has FOUR options. ONLY ONE of these four options is the correct answer.\n'
@@ -216,6 +316,83 @@ test('paper facts are unknown when the scan prints question numbers above its se
   const whole = buildPaperFacts(`${header}${Array.from({ length: 4 }, (_, i) => `Q. ${i + 1} Question ${i + 1}.`).join('\n')}`)
   assert.equal(whole.known, true)
   assert.equal(whole.expectedQuestionCount, 4)
+})
+
+test('quality repair must not overwrite Q10 with Q9 when OCR uses \\item[] *Q.10. (2022 P1)', async () => {
+  const { ocrQuestionBodyForCard, ocrBodyMatchesStoredStem } = await import('../src/utils/extendTruncatedStem.js')
+  const q9Stem =
+    'Consider the equation $\\int_{1}^{e} \\frac{\\left(\\log _{e} x\\right)^{\\frac{1}{2}}}{x\\left(a-(\\log _{e} x)^{\\frac{3}{2}}\\right)^2} dx = 1$, which of the following is/are TRUE?'
+  const q10Stem =
+    'Let $a_{1}, a_{2}, a_{3}, \\ldots$. be an arithmetic progression with $a_{1}=7$ and common difference $8$. Let $T_{1}, T_{2}, T_{3}, \\ldots$ be such that $T_{1}=3$ and $T_{n+1}-T_{n}=a_{n}$ for $n\\ge 1$. Then, which of the following is/are TRUE?'
+  const ocr = [
+    '\\item[Q.] 9. Consider the equation $\\int_{1}^{e} \\frac{\\left(\\log _{e} x\\right)^{\\frac{1}{2}}}{x\\left(a-(\\log _{e} x)^{\\frac{3}{2}}\\right)^2} dx = 1$',
+    'which of the following is/are TRUE?',
+    '(A) $a=2$',
+    '\\item[] *Q.10. Let $a_{1}, a_{2}, a_{3}, \\ldots$. be an arithmetic progression with $a_{1}=7$ and common difference $8$.',
+    'Let $T_{1}, T_{2}, T_{3}, \\ldots$ be such that $T_{1}=3$ and $T_{n+1}-T_{n}=a_{n}$ for $n\\ge 1$.',
+    'Then, which of the following is/are TRUE?',
+    '(A) $T_{20}=163$',
+    '\\item[Q.] 11. Let $P_{1}$ and $P_{2}$ be two planes.',
+  ].join('\n')
+  const wrongBody = ocrQuestionBodyForCard(q10Stem, ocr)
+  assert.ok(
+    !wrongBody || ocrBodyMatchesStoredStem(wrongBody, q10Stem),
+    'OCR body for Q10 must not open as Q9',
+  )
+  assert.equal(
+    Boolean(wrongBody && /Consider the equation/i.test(String(wrongBody).slice(0, 120))),
+    false,
+    'Q10 OCR window must not start on Q9',
+  )
+  const paper = {
+    id: 'scan-damage-q10-guard',
+    status: 'pending_review',
+    preparedText: ocr,
+    questions: [
+      {
+        pyqSlot: 9,
+        questionNumber: 9,
+        printedNumber: 9,
+        subject: 'mathematics',
+        questionType: 'multiple_correct',
+        text: q9Stem,
+        options: ['$a=2$', '$a=3$', '$a=4$', '$a=5$'],
+        solution: 'Sol. From the integral, $a=2$.',
+        solutionSource: 'from_paper',
+      },
+      {
+        pyqSlot: 10,
+        questionNumber: 10,
+        printedNumber: 10,
+        subject: 'mathematics',
+        questionType: 'multiple_correct',
+        text: q10Stem,
+        options: ['$T_{20}=163$', '$T_{20}=164$', '$T_{20}=165$', '$T_{20}=166$'],
+        solution: 'Sol. $T_n$ grows with the AP.',
+        solutionSource: 'from_paper',
+      },
+      {
+        pyqSlot: 11,
+        questionNumber: 11,
+        printedNumber: 11,
+        subject: 'mathematics',
+        questionType: 'numerical',
+        text: 'Let $P_{1}$ and $P_{2}$ be two planes.',
+        options: ['', '', '', ''],
+      },
+    ],
+  }
+  const repaired = repairOfficialPyqUntilQuality(paper)
+  const out9 = String(repaired.paper.questions[0]?.text ?? '')
+  const out10 = String(repaired.paper.questions[1]?.text ?? '')
+  assert.match(out9, /Consider the equation/)
+  assert.match(out10, /arithmetic progression/)
+  assert.doesNotMatch(out10.slice(0, 80), /Consider the equation/)
+  assert.equal(
+    (repaired.quality?.lines || []).some((line) => /same question is also on Q 9/i.test(String(line))),
+    false,
+    'Q10 must stay distinct from Q9 after quality repair',
+  )
 })
 
 if (failed) {

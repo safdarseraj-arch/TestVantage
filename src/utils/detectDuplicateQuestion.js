@@ -436,9 +436,9 @@ export function decidePublishDuplicateChoice(hasDuplicate, choice) {
 export function questionBankPlaceLabel(q) {
   const raw = String(q?.sub_bank_type ?? q?.subBankType ?? '').trim().toLowerCase()
   if (raw === 'ai' || raw === 'hybrid' || raw === 'hybrid_ai') return 'Hybrid AI'
-  if (raw === 'pyq' || raw === 'official_pyq' || q?.officialPyq === true) return 'Official PYQ'
+  if (raw === 'pyq' || raw === 'official_pyq' || q?.officialPyq === true) return 'PYQ'
   if (raw === 'similar_pyq' || raw === 'similar') return 'Similar PYQ'
-  if (String(q?.bankSource ?? '') === 'official_pyq') return 'Official PYQ'
+  if (String(q?.bankSource ?? '') === 'official_pyq') return 'PYQ'
   return 'Main'
 }
 

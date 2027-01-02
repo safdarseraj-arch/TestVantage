@@ -168,9 +168,18 @@ export function stemRepeatsOptionPictures(q) {
   if (figures.length < 4) return null
   const firstAt = figures[0].index ?? -1
   if (firstAt < 20) return null
-  const prose = text.slice(0, firstAt).replace(FIGURE_RE, ' ').replace(/\n{3,}/g, '\n\n').trim()
+  const prose = text
+    .slice(0, firstAt)
+    .replace(FIGURE_RE, ' ')
+    .replace(/(?:^|\n)\s*\\item\s*\[[A-D]\.?\]\s*(?=\n|$)/g, '\n')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim()
   if (prose.length < 20) return null
-  if (!ASKS_FOR_A_PICTURE_RE.test(prose) && !/\b(?:circuit|biased|structure|compound)\b/i.test(prose)) {
+  if (
+    !ASKS_FOR_A_PICTURE_RE.test(prose) &&
+    !/\b(?:circuit|biased|structure|compound|disaccharide|molecule|diagram)\b/i.test(prose) &&
+    !/\bis\s*$/i.test(prose)
+  ) {
     return null
   }
   return prose

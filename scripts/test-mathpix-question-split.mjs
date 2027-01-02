@@ -571,6 +571,69 @@ assert.ok(
 assert.equal(new Set(fromThree.map((q) => q.pyqSlot)).size, fromThree.length, 'unique pyqSlot 1–51')
 assert.equal(fromThree.filter((q) => Number(q.printedNumber) === 1).length, 3, 'printed Q.1 kept thrice')
 
+// Allen booklets sometimes print Mathematics as "Q. 1" and the later subjects as "\item[26.]".
+const mixedBooklet = [
+  'PHYSICS',
+  'SECTION-A',
+  ...Array.from({ length: 8 }, (_, i) => `\\item[${i + 26}.] Physics question ${i + 26} asks for a value.\n(1) 1\n(2) 2\n(3) 3\n(4) 4`),
+  'MATHEMATICS',
+  'SECTION-A',
+  ...Array.from({ length: 8 }, (_, i) => `\\item[Q.] ${i + 1} Mathematics question ${i + 1} asks for a value.\n(1) 1\n(2) 2\n(3) 3\n(4) 4`),
+].join('\n\n')
+const mainNumbered = paperItemsFromMathpixOcr(
+  [
+    'MATHEMATICS',
+    '\\item[Q.] 9 then the sum is equal to :',
+    '(1) 3',
+    '(2) 3/2',
+    '(3) 1',
+    '(4) 2',
+    'Ans. (4)',
+    '\\item[Q.] 10 next question asks for a value.',
+    '(1) 34',
+    '(2) 28',
+    '(3) 40',
+    '(4) 6',
+  ].join('\n'),
+)
+assert.deepEqual(
+  mainNumbered.find((q) => Number(q.printedNumber) === 9)?.options,
+  ['3', '$\\frac{3}{2}$', '1', '2'],
+  'JEE Main (1)-(4) choices must stay in printed order',
+)
+
+assert.equal(countMathpixQuestionMarkers(mixedBooklet), 16, 'mixed Q. and item numbers must both count')
+const mixedItems = paperItemsFromMathpixOcr(mixedBooklet)
+assert.equal(mixedItems.length, 16, `mixed booklet must split into 16, got ${mixedItems.length}`)
+assert.deepEqual(
+  mixedItems.map((q) => Number(q.printedNumber)).sort((a, b) => a - b),
+  [1, 2, 3, 4, 5, 6, 7, 8, 26, 27, 28, 29, 30, 31, 32, 33],
+)
+const shortItemList = 'Q. 1 Read the list.\n\\item[2.] first step\n\\item[4.] second step\nQ. 2 Next question asks for a value.'
+assert.equal(countMathpixQuestionMarkers(shortItemList), 2, 'a short item list is not extra questions')
+
+const { parsePaperSectionMap } = await import('../src/utils/parsePaperSectionMap.js')
+const adBooklet = [
+  'PHYSICS',
+  ...Array.from({ length: 8 }, (_, i) => `\\item[Q.] ${i + 26} Physics question ${i + 26} asks for a value.`),
+  'SCORE PAPERS PHYSICS EXPRESS | MAIN PYQ',
+  '\\begin{itemize}',
+  '\\item[13] full-syllabus tests',
+  '\\item[] 100+ additional mock tests',
+  'CHEMISTRY',
+  ...Array.from({ length: 8 }, (_, i) => `\\item[Q.] ${i + 51} Chemistry question ${i + 51} asks for a value.`),
+  'MATHEMATICS',
+  ...Array.from({ length: 8 }, (_, i) => `\\item[Q.] ${i + 1} Mathematics question ${i + 1} asks for a value.`),
+].join('\n')
+const adItems = paperItemsFromMathpixOcr(adBooklet)
+assert.equal(adItems.length, 24, `ad booklet must stay 24 questions, got ${adItems.length}`)
+assert.deepEqual(
+  ['physics', 'chemistry', 'mathematics'].map((subject) => adItems.filter((q) => q.subject === subject).length),
+  [8, 8, 8],
+  'an ad line must not move questions into the wrong subject',
+)
+assert.equal(parsePaperSectionMap(adBooklet).subjectRanges.length > 0, true)
+
 const sameStem = {
   text: 'Let $f(x)=x$. Then $f(2)$ equals',
   options: ['$0$', '$1$', '$2$', '$3$'],
@@ -725,6 +788,40 @@ const smilesMcq = `Aspartame is a dipeptide.
 const smilesRec = recoverOptionsFromStem(smilesMcq, [])
 assert.equal(smilesRec.options.filter((o) => /<smiles>/i.test(o)).length, 4, 'SMILES itemize becomes A–D')
 assert.doesNotMatch(smilesRec.stem, /<smiles>/i)
+
+// 2022 P2 Chem Q18: OCR drops (A); structures after "which are", then \\item[(B)]…\\item[(D)].
+const glucoseStem = `Treatment of D-glucose with aqueous NaOH results in a mixture of monosaccharides, which are
+<smiles>O=C[C@H](O)[C@H](O)[C@H](O)[C@H](O)CO</smiles>
+<smiles>O=C[C@H](O)[C@H](O)[C@H](O)[C@H](O)CO</smiles>
+and
+<smiles>O=C[C@H](O)[C@H](O)[C@H](O)[C@H](O)CO</smiles>
+(B)
+<smiles>O=C(CO)C(O)C(O)C(O)CO</smiles>
+<smiles>O=C[C@H](O)[C@H](O)[C@H](O)[C@H](O)CO</smiles>
+and
+<smiles>O=C[C@H](O)[C@H](O)[C@H](O)[C@H](O)CO</smiles>
+(C)
+<smiles>O=C[C@H](O)[C@H](O)[C@H](O)[C@H](O)CO</smiles>
+<smiles>O=C(CO)C(O)C(O)C(O)CO</smiles>
+and
+<smiles>O=C[C@H](O)[C@H](O)[C@H](O)[C@H](O)CO</smiles>
+(D)
+<smiles>O=C[C@H](O)[C@H](O)[C@H](O)[C@H](O)[C@H](O)CO</smiles>
+, and
+<smiles>O=C[C@H](O)[C@H](O)[C@H](O)[C@H](O)CO</smiles>`
+const glucoseBroken = [
+  '<smiles>O=C(CO)C(O)C(O)C(O)CO</smiles>',
+  '<smiles>O=C(CO)C(O)C(O)C(O)CO</smiles>',
+  '<smiles>O=C[C@H](O)[C@H](O)[C@H](O)[C@H](O)[C@H](O)CO</smiles>',
+  '',
+]
+const glucoseRec = recoverOptionsFromStem(glucoseStem, glucoseBroken)
+assert.match(glucoseRec.stem, /which are\s*$/i, 'glucose stem stops at which are')
+assert.doesNotMatch(glucoseRec.stem, /<smiles>|\(B\)/i, 'glucose option SMILES leave the stem')
+assert.equal(glucoseRec.options.filter((o) => String(o).trim()).length, 4, 'glucose recovers A–D')
+assert.match(glucoseRec.options[0], /O=C\[C@H\]/, 'glucose A is aldose block')
+assert.match(glucoseRec.options[1], /O=C\(CO\)/, 'glucose B starts with ketose')
+assert.match(glucoseRec.options[3], /\[C@H\]\(O\)CO/, 'glucose D is filled')
 
 const aspartameDup = `The structure of aspartame is
 <smiles>COC(=O)[C@H](Cc1ccccc1)NC(=O)C[C@H](N)C(=O)O</smiles>
@@ -1106,5 +1203,26 @@ assert.equal(laterOpts.filter((o) => o.trim()).length, 4, 'options after the lat
 assert.match(laterOpts[0], /P\s*(?:\\rightarrow|→)\s*2/)
 assert.match(String(laterCard.text), /later-q\.jpg/)
 assert.doesNotMatch(String(laterCard.text), /CC1CCCC2\(C\)C\(=O\)CCCC12O/)
+
+const truthTables = [
+  String.raw`\begin{tabular}[t]{|l|l|l|l|l|} \hline Inputs & Output \\ \hline A & B & C & D & Y \\ \hline 1 & 1 & 0 & 1 & 1 \\ \hline 0 & 0 & 1 & 1 & 0 \\ \hline 1 & 0 & 1 & 0 & 1 \\ \hline 1 & 1 & 1 & 1 & 0 \\ \hline \end{tabular}`,
+  String.raw`\begin{tabular}[t]{|l|l|l|l|l|} \hline Inputs & Output \\ \hline A & B & C & D & Y \\ \hline 1 & 1 & 0 & 1 & 1 \\ \hline 0 & 0 & 1 & 1 & 0 \\ \hline 1 & 0 & 1 & 0 & 0 \\ \hline 1 & 1 & 1 & 1 & 1 \\ \hline \end{tabular}`,
+  String.raw`\begin{tabular}[t]{|l|l|l|l|l|} \hline Inputs & Output \\ \hline A & B & C & D & Y \\ \hline 1 & 1 & 0 & 1 & 0 \\ \hline 0 & 0 & 1 & 1 & 0 \\ \hline 1 & 0 & 1 & 0 & 1 \\ \hline 1 & 1 & 1 & 1 & 1 \\ \hline \end{tabular}`,
+  String.raw`\begin{tabular}[t]{|l|l|l|l|l|} \hline Inputs & Output \\ \hline A & B & C & D & Y \\ \hline 1 & 1 & 0 & 1 & 0 \\ \hline 0 & 0 & 1 & 1 & 1 \\ \hline 1 & 0 & 1 & 0 & 1 \\ \hline 1 & 1 & 1 & 1 & 1 \\ \hline \end{tabular}`,
+]
+const truthStem = 'The correct truth table for the given input data of the following logic gate is :'
+const recoveredTables = recoverOptionsFromStem(truthStem, truthTables)
+assert.equal(recoveredTables.options.filter((o) => String(o).trim()).length, 4)
+assert.equal(new Set(recoveredTables.options.map((o) => String(o))).size, 4, 'truth-table options stay different')
+for (const opt of recoveredTables.options) {
+  assert.match(String(opt), /\\end\{tabular\}/)
+  assert.match(String(opt), /1 & 1 & 1 & 1 & [01]/)
+}
+const healedTables = healPaperItemCards([
+  { text: truthStem, options: truthTables, questionNumber: 35 },
+])
+assert.equal(healedTables.length, 1)
+assert.equal(new Set((healedTables[0].options || []).map((o) => String(o))).size, 4)
+assert.match(String(healedTables[0].options[0]), /\\end\{tabular\}/)
 
 console.log('test-mathpix-question-split: Mathpix dump splits; 1-blob Gemini is failure; Re-parse heals')

@@ -64,7 +64,7 @@ export default function QuickTagPanel({ question, bankQuestions, onSave, onCance
         </p>
         {q.officialPyq ? (
           <p className="form-hint">
-            Official PYQ passage questions are <strong>NVQ</strong> (type a number), not{' '}
+            PYQ passage questions are <strong>NVQ</strong> (type a number), not{' '}
             <strong>SCQ</strong> (A–D). If Gemini chose SCQ or PSCQ, change Type to NVQ, or{' '}
             <strong>PIVQ</strong> when several parts share one passage.
           </p>

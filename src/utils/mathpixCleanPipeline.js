@@ -19,6 +19,8 @@
 import {
   closedChemReactionDisplays,
   finishedMathReviewView,
+  foldOrphanedReactionIiiSteps,
+  foldStyreneSchemeToTwoLines,
   hasUnclosedDisplayMath,
   latexExtractionIncomplete,
   splitGluedChemDisplayEquations,
@@ -210,7 +212,12 @@ function wrapBareMatrixEnvs(text) {
  */
 /** Scanner notes stay on cleanNotes. They are not question text. */
 function stripScannerNotesFromQuestionText(text) {
-  return String(text ?? '')
+  const s = String(text ?? '')
+  // The leading [^\n]* is slow on long lines, so look for a note first.
+  if (!/(?:Not inventing|missing List-[I]{1,2}|Extraction incomplete|Math looks cut off|Raw LaTeX is still showing)/i.test(s)) {
+    return s.replace(/\n{3,}/g, '\n\n').trim()
+  }
+  return s
     .replace(/[^\n]*(?:Not inventing|missing List-[I]{1,2}|Extraction incomplete|Math looks cut off|Raw LaTeX is still showing)[^\n]*/gi, '')
     .replace(/\n{3,}/g, '\n\n')
     .trim()
@@ -316,6 +323,21 @@ export function restoreDroppedMsOnGivenLine(text) {
   return raw.replace(
     /\\hat\{\s*(?:\\jmath|j)\s*\}\s*\^\{-2\}/g,
     '\\hat{\\jmath} \\mathrm{~ms}^{-2}',
+  )
+}
+
+/**
+ * Italic l in quantum numbers is often read as the digit 1
+ * (`n = 3, 1 = 2` for printed `n = 3, l = 2`, 2026 Main 23 Jan Q61).
+ * Only when the same line also names m_l or m_s.
+ * @param {unknown} text
+ */
+export function restoreQuantumAzimuthalL(text) {
+  const raw = String(text ?? '')
+  if (!/quantum|m_\{|m\}_/i.test(raw)) return raw
+  return raw.replace(
+    /((?:\\mathrm\{\s*n\s*\}|\bn)\s*=\s*\d)\s*,\s*1\s*=\s*([0-6])\b/g,
+    '$1, l = $2',
   )
 }
 
@@ -678,9 +700,20 @@ export function tidyMatchListRowLabels(text) {
 
 export function cleanMathpixCardText(text) {
   let t = tidyMatchListRowLabels(htmlReactionsToMath(String(text ?? '')))
-  t = splitGluedChemDisplayEquations(t)
+  // `$\\multirow[t]{2}{*}{(S)$\\includegraphics{…}$}` — Mathpix multirow smash around a
+  // List-I (S) figure (2023 P1 Chem Q16). Closer may be `$}` or `}$`; OCR often omits
+  // the `$` after `(S)` and uses `![](…)` instead of `\\includegraphics`.
+  t = t.replace(
+    /\$?\\multirow\[[^\]]*\]\{[^}]*\}\{[^}]*\}\{\(S\)\$?(\\includegraphics\{[^}]+\}|!\[[^\]]*\]\([^)]+\))\$?\}/g,
+    '(S)$1',
+  )
+  t = t.replace(
+    /\$\\multirow\\lfloor[\s\S]*?\{\(S\)\$?(\\includegraphics\{[^}]+\}|!\[[^\]]*\]\([^)]+\))\$?\}/g,
+    '(S)$1',
+  )
+  t = foldStyreneSchemeToTwoLines(foldOrphanedReactionIiiSteps(splitGluedChemDisplayEquations(t)))
   t = inlineSingleSymbolDisplayMath(t)
-  t = restoreDroppedMsOnGivenLine(t)
+  t = restoreQuantumAzimuthalL(restoreDroppedMsOnGivenLine(t))
   t = t.replace(/\$\$\s*(?=\\includegraphics\b)/g, (full, offset, whole) => {
     const opensBefore = (String(whole).slice(0, offset).match(/\$\$/g) || []).length
     return opensBefore % 2 === 1 ? full : ''

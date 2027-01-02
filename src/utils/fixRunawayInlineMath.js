@@ -197,6 +197,41 @@ export function unwrapEnglishDollarBlocks(text) {
   return out
 }
 
+/** Rewrite only the prose outside $…$ and $$…$$, so a command already inside math stays there. */
+function mapOutsideMath(text, rewrite) {
+  const src = String(text ?? '')
+  let out = ''
+  let i = 0
+  while (i < src.length) {
+    if (src.startsWith('$$', i)) {
+      const end = src.indexOf('$$', i + 2)
+      if (end !== -1) {
+        out += src.slice(i, end + 2)
+        i = end + 2
+        continue
+      }
+    }
+    if (src[i] === '$') {
+      const end = src.indexOf('$', i + 1)
+      if (end !== -1) {
+        out += src.slice(i, end + 1)
+        i = end + 1
+        continue
+      }
+      // A lone trailing $ has no closer. Leaving i on it never ends the scan
+      // (matrix stem split leaves "\\frac{...}$ is").
+      out += '$'
+      i += 1
+      continue
+    }
+    const next = src.indexOf('$', i)
+    const stop = next === -1 ? src.length : next
+    out += rewrite(src.slice(i, stop))
+    i = stop
+  }
+  return out
+}
+
 /**
  * Keep English words outside $…$; only isolate LaTeX commands (e.g. \angle).
  * @param {string} text
@@ -210,12 +245,17 @@ export function embedInlineLatexInProse(text) {
   if (!/\\[a-zA-Z]+/.test(out)) return out
 
   if (ENGLISH_IN_MATH.test(out)) {
-    out = out.replace(
-      /(^|[^$])([^$\n]*\b(?:and|the|of|between|with|from)\s+[^$\n]*\\angle[^$\n]*)/gi,
-      (full, before, chunk) => {
-        if (chunk.includes('$')) return full
-        return before + chunk.replace(ISOLATE_LATEX_CMD, (m) => `$${m}$`)
-      },
+    // A finished $…30^{\circ}…\angle…$ line also contains "and". Isolating \angle
+    // inside that span splits 30 into 3 and 0 and leaves \mathrm on the next line
+    // (2019 P1 maths Q2, solution after the figure).
+    out = mapOutsideMath(out, (prose) =>
+      prose.replace(
+        /(^|[^$])([^$\n]*\b(?:and|the|of|between|with|from)\s+[^$\n]*\\angle[^$\n]*)/gi,
+        (full, before, chunk) => {
+          if (chunk.includes('$')) return full
+          return before + chunk.replace(ISOLATE_LATEX_CMD, (m) => `$${m}$`)
+        },
+      ),
     )
   }
 

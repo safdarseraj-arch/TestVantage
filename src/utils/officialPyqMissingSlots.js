@@ -22,9 +22,20 @@ export function isOfficialPyqPlaceholder(q) {
 
 /** @param {unknown} paper */
 export function officialPyqExpectedTotal(paper) {
+  // Confirmed admin Paper facts win (handled via paperFacts after confirm).
   const storedFacts = paper?.paperFacts
+  if (storedFacts?.known && storedFacts?.source === 'admin' && Number(storedFacts.expectedQuestionCount) >= 8) {
+    return Number(storedFacts.expectedQuestionCount)
+  }
+  // Upload-time confirmation (before full section facts) beats OCR-inflated counts.
+  const uploadConfirmed = Number(paper?.uploadConfirmedExpected)
+  if (Number.isFinite(uploadConfirmed) && uploadConfirmed >= 8) return uploadConfirmed
   if (storedFacts?.known && Number(storedFacts.expectedQuestionCount) >= 8) {
     return Number(storedFacts.expectedQuestionCount)
+  }
+  const storedExpected = Number(paper?.expectedQuestionCount)
+  if (Number.isFinite(storedExpected) && storedExpected >= 8 && paper?.uploadConfirmedExpected) {
+    return storedExpected
   }
   const ocr = String(paper?.preparedText ?? '').trim()
   if (ocr.length >= 80) {
@@ -46,10 +57,47 @@ export function officialPyqExpectedTotal(paper) {
  * @param {unknown[]} questions
  * @param {number} expected
  */
+function filledStemCount(questions) {
+  return (Array.isArray(questions) ? questions : []).filter(
+    (q) => !isOfficialPyqPlaceholder(q) && String(q?.text ?? q?.stem ?? '').trim(),
+  ).length
+}
+
+function uniqueFilledStemCount(questions) {
+  const seen = new Set()
+  for (const q of Array.isArray(questions) ? questions : []) {
+    if (isOfficialPyqPlaceholder(q)) continue
+    const stem = String(q?.text ?? q?.stem ?? '')
+      .replace(/\$+/g, '')
+      .replace(/\\[A-Za-z]+/g, ' ')
+      .replace(/\s+/g, ' ')
+      .trim()
+      .slice(0, 96)
+      .toLowerCase()
+    if (stem.length >= 12) seen.add(stem)
+  }
+  return seen.size
+}
+
 export function listOfficialPyqMissingSlots(questions, expected) {
   const target = Number(expected) || 0
   if (target < 2) return []
   const list = Array.isArray(questions) ? questions : []
+  // Full paper of real cards: slot labels can collide after a restart reprint,
+  // but that is not a short count. Do not invent holes such as Q47–Q54 on a 51-card sitting.
+  if (filledStemCount(list) >= target && uniqueFilledStemCount(list) >= target) return []
+  // Honest OCR-gap placeholders already mark the real holes (e.g. Physics Q1–4).
+  // Prefer those slots over inventing trailing Q47–Q54 when the paper is padded to expected.
+  const placeholderSlots = []
+  list.forEach((q, i) => {
+    if (!isOfficialPyqPlaceholder(q)) return
+    if (String(q?.text ?? q?.stem ?? '').trim()) return
+    const n = officialPyqSlotNumber(q, i)
+    if (n >= 1 && n <= Math.max(target, list.length)) placeholderSlots.push(n)
+  })
+  if (list.length >= target && placeholderSlots.length) {
+    return [...new Set(placeholderSlots)].sort((a, b) => a - b)
+  }
   const filled = new Set()
   list.forEach((q, i) => {
     if (isOfficialPyqPlaceholder(q) && !String(q?.text ?? '').trim()) return
@@ -87,10 +135,28 @@ export function makeOfficialPyqPlaceholder(slot, paperId = '') {
  * @param {unknown[]} questions
  * @param {number} expected
  * @param {string} [paperId]
+ * @param {number[]} [preferredMissing] known OCR-gap slots to keep (e.g. Phys Q19–22)
  */
-export function reserveOfficialPyqMissingSlots(questions, expected, paperId = '') {
+export function reserveOfficialPyqMissingSlots(questions, expected, paperId = '', preferredMissing = []) {
   const list = Array.isArray(questions) ? questions.slice() : []
-  const missing = listOfficialPyqMissingSlots(list, expected)
+  let missing = listOfficialPyqMissingSlots(list, expected)
+  const target = Number(expected) || 0
+  const preferred = [...new Set(
+    (Array.isArray(preferredMissing) ? preferredMissing : [])
+      .map(Number)
+      .filter((n) => Number.isFinite(n) && n >= 1 && n <= target),
+  )].sort((a, b) => a - b)
+  // Quality often drops placeholders then renumbers 1..filled — naive missing becomes
+  // trailing Q49–54. Prefer the real OCR-gap slots when the counts match.
+  if (
+    preferred.length &&
+    missing.length &&
+    preferred.length === missing.length &&
+    missing[0] === target - missing.length + 1 &&
+    missing.every((n, i) => n === missing[0] + i)
+  ) {
+    missing = preferred
+  }
   if (!missing.length) return list
   const have = new Set(list.map((q, i) => officialPyqSlotNumber(q, i)))
   for (const slot of missing) {
@@ -100,6 +166,62 @@ export function reserveOfficialPyqMissingSlots(questions, expected, paperId = ''
     }
   }
   return list.sort((a, b) => officialPyqSlotNumber(a) - officialPyqSlotNumber(b))
+}
+
+/**
+ * Trim / renumber filled cards to `expected`, keeping known placeholder slot
+ * numbers (honest OCR gaps) instead of inventing trailing Q49–54.
+ * @param {unknown[]} questions
+ * @param {number} expected
+ * @param {string} [paperId]
+ * @param {(qs: unknown[], cap: number) => unknown[]} [trimFn]
+ */
+export function packOfficialPyqToExpected(questions, expected, paperId = '', trimFn = null) {
+  const target = Number(expected) || 0
+  const list = Array.isArray(questions) ? questions : []
+  if (target < 8) return list.slice()
+  const knownHoles = [
+    ...new Set(
+      list
+        .map((q, i) => (isOfficialPyqPlaceholder(q) ? officialPyqSlotNumber(q, i) : 0))
+        .filter((n) => n >= 1 && n <= target),
+    ),
+  ].sort((a, b) => a - b)
+  let filled = list.filter((q) => q && !isOfficialPyqPlaceholder(q))
+  if (typeof trimFn === 'function') filled = trimFn(filled, target)
+  if (filled.length > target) filled = filled.slice(0, target)
+  if (filled.length >= target) {
+    return assignUniqueOfficialPyqNumbers(filled.slice(0, target))
+  }
+  const deficit = target - filled.length
+  const holes =
+    knownHoles.length === deficit
+      ? knownHoles
+      : Array.from({ length: deficit }, (_, i) => target - deficit + 1 + i)
+  const holeSet = new Set(holes)
+  let fi = 0
+  /** @type {object[]} */
+  const out = []
+  for (let slot = 1; slot <= target; slot += 1) {
+    if (holeSet.has(slot)) {
+      out.push(makeOfficialPyqPlaceholder(slot, paperId))
+      continue
+    }
+    const q = filled[fi++]
+    if (!q) {
+      out.push(makeOfficialPyqPlaceholder(slot, paperId))
+      continue
+    }
+    const printed = Number(q.printedNumber ?? q.questionNumber ?? q.pyqSlot)
+    out.push({
+      ...q,
+      pyqSlot: slot,
+      questionNumber: slot,
+      printedNumber: Number.isFinite(printed) && printed > 0 ? printed : slot,
+      placeholder: false,
+    })
+  }
+  return out
 }
 
 /**
@@ -165,40 +287,61 @@ function slotFingerprint(text) {
 }
 
 /**
- * Drop a consecutive reprint of the same printed number + same stem.
+ * Drop reprints of the same stem (consecutive same printed number, or any later
+ * exact fingerprint match). Keeps the stronger/earlier card so subject slots are
+ * not filled with Physics reprints after a Gemini over-count trim.
  * @param {unknown[]} questions
  */
 export function dedupeUploadQuestionSlots(questions) {
   const list = Array.isArray(questions) ? questions : []
   const out = []
+  const seenStem = new Set()
   for (const q of list) {
     if (!q || typeof q !== 'object') continue
     const prev = out[out.length - 1]
     const prevN = Number(prev?.printedNumber ?? prev?.questionNumber ?? prev?.pyqSlot)
     const nextN = Number(q?.printedNumber ?? q?.questionNumber ?? q?.pyqSlot)
+    const fp = slotFingerprint(q.text)
     const sameNum = prev && prevN > 0 && prevN === nextN
-    const sameStem =
-      prev && slotFingerprint(prev.text) && slotFingerprint(prev.text) === slotFingerprint(q.text)
+    const sameStem = prev && fp && fp === slotFingerprint(prev.text)
     if (sameNum && sameStem) continue
+    if (fp.length >= 24 && seenStem.has(fp)) continue
+    if (fp.length >= 24) seenStem.add(fp)
     out.push(q)
   }
   return assignUniqueOfficialPyqNumbers(out)
 }
 
 /**
- * Sequential paper numbers 1..N. Two real cards that OCR both labelled "6"
- * stay two cards — only the label is rewritten so 7 is not skipped.
+ * Sequential paper slots 1..N. Two real cards that OCR both labelled "6"
+ * stay two cards — pyqSlot / questionNumber are rewritten so Missing-Q does
+ * not treat duplicate OCR numbers as holes.
+ *
+ * printedNumber keeps the OCR label, including restart-paper repeats
+ * (Physics/Chem/Math each print Q.1). Accidental back-to-back OCR dups
+ * inside one subject run (6,6,8) rewrite the later printedNumber to the
+ * sequential slot so figure/OCR-span lookup stays unique in that run.
  * @param {unknown[]} questions
  */
 export function assignUniqueOfficialPyqNumbers(questions) {
   const list = Array.isArray(questions) ? questions : []
+  /** @type {Set<number>} */
+  const usedInRun = new Set()
+  let prevRaw = 0
   return list.map((q, i) => {
-    const printed = Number(q?.printedNumber ?? q?.questionNumber ?? q?.pyqSlot)
+    const n = i + 1
+    const rawPrinted = Number(q?.printedNumber ?? q?.questionNumber ?? q?.pyqSlot)
+    let printed = Number.isFinite(rawPrinted) && rawPrinted > 0 ? rawPrinted : n
+    // Subject restart: printed drops sharply (…17, then 1…) — allow Q.1 again.
+    if (prevRaw > 0 && printed > 0 && printed + 2 < prevRaw) usedInRun.clear()
+    if (usedInRun.has(printed)) printed = n
+    usedInRun.add(printed)
+    prevRaw = Number.isFinite(rawPrinted) && rawPrinted > 0 ? rawPrinted : printed
     return {
       ...q,
-      pyqSlot: i + 1,
-      questionNumber: i + 1,
-      printedNumber: Number.isFinite(printed) && printed > 0 ? printed : i + 1,
+      pyqSlot: n,
+      questionNumber: n,
+      printedNumber: printed,
     }
   })
 }

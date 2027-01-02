@@ -43,17 +43,73 @@ function sectionType(window) {
   const t = String(window || '')
   if (matrixGridSectionFacts(t)) return MATRIX_GRID_FACT_TYPE
   if (/matching\s+list|match\s+list|list[-\s]match|match\s+the\s+following/i.test(t)) return 'matrix_match'
-  if (/one\s+or\s+more/i.test(t)) return 'multiple_correct'
+  if (/one\s+or\s+mo(?:re|er)/i.test(t)) return 'multiple_correct'
   if (/only\s+one/i.test(t)) return 'single_correct'
   // FIITJEE JEE Main: "20 multiple choice questions… four choices (1),(2),(3),(4)" = single correct.
   if (/multiple\s+choice/i.test(t)) return 'single_correct'
-  if (/numerical/i.test(t)) return 'numerical'
+  if (/numeri?cal/i.test(t)) return 'numerical'
   if (/non[-\s]?negative\s+integer|\binteger\b/i.test(t)) return 'integer'
   return ''
 }
 
 const PRINTED_Q_LABEL_RE =
-  /\\item\s*\[\s*Q\.?\s*\]\s*(\d{1,3})(?!\d)|\\item\s*\[\s*Q\.?\s*(\d{1,3})\s*\]|(?<![A-Za-z\\])Q\s*\.\s*(\d{1,3})(?!\d)/g
+  /\\item\s*\[\s*\*?\s*Q\.?\s*\]\s*(\d{1,3})(?!\d)|\\item\s*\[\s*\]\s*\*?\s*Q\s*\.?\s*(\d{1,3})(?!\d)|\\item\s*\[\s*\*?\s*Q\.?\s*(\d{1,3})\s*\.?\s*\]|(?<![A-Za-z\\])\*?\s*Q\s*\.\s*(\d{1,3})(?!\d)/g
+
+/**
+ * Allen JEE Main booklets print SECTION-A and SECTION-B, not
+ * "This section contains …". From 2025 the sitting is 20 single-correct
+ * and 5 numerical questions in each subject. Earlier sittings used 10 numerical.
+ * @param {string} text
+ */
+function jeeMainBookletFacts(text) {
+  const src = String(text ?? '')
+  if (!/\bJEE[-\s]*MAIN\b/i.test(src) || /\bJEE[-\s]*ADVANCED\b/i.test(src)) return null
+  if (!/SECTION\s*[-–]?\s*A\b/i.test(src) || !/SECTION\s*[-–]?\s*B\b/i.test(src)) return null
+  const yearHit =
+    src.match(/\b(?:JANUARY|FEBRUARY|MARCH|APRIL|MAY|JUNE|JULY|AUGUST|SEPTEMBER|OCTOBER|NOVEMBER|DECEMBER)\s+(20\d{2})\b/i) ||
+    src.match(/\b(20\d{2})\b/)
+  const year = Number(yearHit?.[1] || 0)
+  const labels = [
+    ...src.matchAll(/\\item\s*\[\s*Q\.?\s*\]\s*(\d{1,3})(?!\d)|\\item\s*\[\s*(\d{1,3})\s*\.\s*\]/gi),
+  ].map((m) => Number(m[1] || m[2]) || 0)
+  const highest = Math.max(0, ...labels)
+  const total = year >= 2025 || highest === 75 ? 75 : year > 0 && year < 2025 ? 90 : highest >= 90 ? 90 : 0
+  if (total !== 75 && total !== 90) return null
+  if (highest > 0 && highest < total - 2) return null
+  const per = total / 3
+  const numerical = total === 75 ? 5 : 10
+  const single = per - numerical
+  const subjects = ['mathematics', 'physics', 'chemistry']
+  const sections = []
+  subjects.forEach((subject, part) => {
+    sections.push({
+      subject,
+      part,
+      headingMissing: false,
+      count: single,
+      stems: 0,
+      type: 'single_correct',
+      kind: 'questions',
+      source: 'SECTION-A',
+    })
+    sections.push({
+      subject,
+      part,
+      headingMissing: false,
+      count: numerical,
+      stems: 0,
+      type: 'numerical',
+      kind: 'questions',
+      source: 'SECTION-B',
+    })
+  })
+  return {
+    known: true,
+    expectedQuestionCount: total,
+    sections,
+    notes: [],
+  }
+}
 
 /**
  * Read part headings and "This section contains …" lines.
@@ -70,7 +126,7 @@ export function buildPaperFacts(raw) {
   // 2014: "This section contains 10 multiple choice type questions".
   // FIITJEE JEE Main booklets print "10 Numerical based questions" (not "numerical value type").
   const re =
-    /This section contains\s+([A-Za-z]+|\d+)\s*(?:\(\s*0*(\d+)\s*\)\s*)?(?:(?:multiple\s+choice|integer(?:\s+answer)?|numerical(?:\s+(?:value|based))?|single\s+correct)\s+(?:type\s+)?)?(question stems?|paragraphs?|matching list(?:\s+sets)?|list[-\s]match\s+sets?|questions?)\b(?!\s+(?:corresponding\s+to|based\s+on|on|for)\s+each\b)/gi
+    /This section contains\s+([A-Za-z]+|\d+)\s*(?:\(\s*0*(\d+)\s*\)\s*)?(?:(?:multiple\s+choice|integer(?:\s+answer)?|numeri?cal(?:\s+(?:value|based))?|single\s+correct)\s+(?:type\s+)?)?(question stems?|paragraphs?|matching list(?:\s+sets)?|list[-\s]match\s+sets?|questions?)\b(?!\s+(?:corresponding\s+to|based\s+on|on|for)\s+each\b)/gi
   let m
   let subject = ''
   let sawHeading = false
@@ -101,7 +157,7 @@ export function buildPaperFacts(raw) {
     const stop = ahead
       .slice(20)
       .search(
-        /This section contains\s+(?:[A-Za-z]+|\d+)\s*(?:\(\s*0*\d+\s*\)\s*)?(?:(?:multiple\s+choice|integer(?:\s+answer)?|numerical(?:\s+(?:value|based))?|single\s+correct)\s+(?:type\s+)?)?(?:question(?!s?\s+(?:corresponding\s+to|based\s+on|on|for)\s+each\b)|paragraph|matching list|list[-\s]match)|\bSECTION\s*[-–]?\s*\d/i,
+        /This section contains\s+(?:[A-Za-z]+|\d+)\s*(?:\(\s*0*\d+\s*\)\s*)?(?:(?:multiple\s+choice|integer(?:\s+answer)?|numeri?cal(?:\s+(?:value|based))?|single\s+correct)\s+(?:type\s+)?)?(?:question(?!s?\s+(?:corresponding\s+to|based\s+on|on|for)\s+each\b)|paragraph|matching list|list[-\s]match)|\bSECTION\s*[-–]?\s*\d/i,
       )
     const window = stop >= 0 ? ahead.slice(0, stop + 20) : ahead
     let count = 0
@@ -142,6 +198,8 @@ export function buildPaperFacts(raw) {
     })
   }
   if (!sections.length) {
+    const booklet = jeeMainBookletFacts(text)
+    if (booklet) return booklet
     notes.push('OCR does not contain “This section contains …” instructions, so the facts card is unknown.')
   }
   const headings = new Set(
@@ -165,7 +223,7 @@ export function buildPaperFacts(raw) {
   // Restart numbering never prints a label above the total, so a higher label means a lost instruction.
   const highestLabel = Math.max(
     0,
-    ...[...text.matchAll(PRINTED_Q_LABEL_RE)].map((l) => Number(l[1] || l[2] || l[3]) || 0),
+    ...[...text.matchAll(PRINTED_Q_LABEL_RE)].map((l) => Number(l[1] || l[2] || l[3] || l[4]) || 0),
   )
   if (known && highestLabel > expectedQuestionCount) {
     notes.push(

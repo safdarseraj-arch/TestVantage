@@ -11,6 +11,7 @@ import {
 } from '../utils/parseMatchingListDisplay.js'
 import { latexExtractionIncomplete } from '../utils/healTruncatedLatex.js'
 import { findOptionsBlockStart } from '../utils/mcqOptionMarkers.js'
+import { labelledBandRepeatsStoredOptions } from '../utils/labelledOptionBand.js'
 import { stripTrailingPyqSectionHeader } from '../utils/bulkExtractClean.js'
 import { convertLatexTabularToArray } from '../utils/latexTabularDisplay.js'
 import { reviewMarkSpans, sliceTextByFlagSpans } from '../utils/officialPyqReviewFlags.js'
@@ -76,7 +77,10 @@ function stemTextForPreview(text, options = []) {
     const keepStatements =
       optionsLookLikeAssertionCombinations(options) || keepLabelledStemStructures(t, options)
     const optStart = hasOptions && !keepStatements ? findOptionsBlockStart(t) : -1
-    if (optStart > 40) t = t.slice(0, optStart).trim()
+    // Statement rows use the same (A)–(D) labels. Cut them only when they repeat the stored choices.
+    if (optStart > 40 && labelledBandRepeatsStoredOptions(t.slice(optStart), options)) {
+      t = t.slice(0, optStart).trim()
+    }
     if (!keepStatements) {
       t = stripTrailingOptionMarkerFromStem(stripLeakedOptionsFromStem(t, options), options)
     }

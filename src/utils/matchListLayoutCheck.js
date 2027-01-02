@@ -86,7 +86,7 @@ const labelOf = (row) => String(row?.label ?? '').replace(/[()\s.]/g, '')
 /** Question words the drawn lists do not show anywhere. */
 function lostQuestionWords(text, parsed, rows, options) {
   const drawn = plainWords(
-    [parsed?.intro, parsed?.outro, parsed?.listITitle, parsed?.listIITitle, ...rows.map((row) => row?.text), ...(options || [])].join('\n'),
+    [parsed?.intro, parsed?.outro, parsed?.listITitle, parsed?.listIITitle, parsed?.listISubtitle, parsed?.listIISubtitle, ...rows.map((row) => row?.text), ...(options || [])].join('\n'),
   )
   return [...plainWords(text)].filter((w) => !drawn.has(w))
 }

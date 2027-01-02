@@ -71,6 +71,7 @@ import QuestionBankHubNav from '../components/QuestionBankHubNav'
 import QuestionBankSubBankNav from '../components/QuestionBankSubBankNav'
 import BankReviewApproveStrip from '../components/BankReviewApproveStrip'
 import BankHybridFill from '../components/BankHybridFill.jsx'
+import BankLocalQualityCheck from '../components/BankLocalQualityCheck.jsx'
 import {
   countHybridAiDrafts,
   countHybridAiDraftTrays,
@@ -7584,9 +7585,14 @@ export default function QuestionBank() {
       )}
 
       {(panelHub === 'view' || (panelHub === 'review' && accessMainBank)) && viewTab === 'draft' && canPublishBank && (
-        <ErrorBoundary compact title="Fill with Hybrid AI">
-          <BankHybridFill drafts={shownDrafts} onChanged={refresh} />
-        </ErrorBoundary>
+        <>
+          <ErrorBoundary compact title="Quality check">
+            <BankLocalQualityCheck drafts={shownDrafts} onChanged={refresh} />
+          </ErrorBoundary>
+          <ErrorBoundary compact title="Fill with Hybrid AI">
+            <BankHybridFill drafts={shownDrafts} onChanged={refresh} />
+          </ErrorBoundary>
+        </>
       )}
 
       {panelHub === 'view' && (

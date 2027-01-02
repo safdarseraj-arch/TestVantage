@@ -30,8 +30,11 @@ function plainWords(text) {
 }
 
 function filledOptions(q) {
+  // Keep the whole printed choice. List codes such as "(II), (R)" lose the single
+  // letters if only long words are kept, and two different match questions then look the same
+  // (2019 P2 Q51 and Q53).
   return (Array.isArray(q?.options) ? q.options : [])
-    .map((o) => plainWords(o).join(' ') || String(o ?? '').replace(/\s+/g, '').toLowerCase())
+    .map((o) => String(o ?? '').replace(/\s+/g, ' ').trim().toLowerCase())
     .filter(Boolean)
 }
 
@@ -91,13 +94,54 @@ function duplicateOf(questions, labelled) {
       if (same !== undefined) out.set(i, same)
       return
     }
-    if (scan) {
-      if (before.length + 1 > Math.max(1, scan.get(key) || 0, timesPrinted(labelled, key))) out.set(i, before[0])
-      return
-    }
     const first = questions[before[0]]
     const a = filledOptions(first)
     const b = filledOptions(q)
+    // Shared paragraph stems (JA Advanced pairs) reuse the same opening with different choices —
+    // that is not a duplicate even when the scan only prints the paragraph once.
+    const optOverlap = a.length && b.length ? b.filter((o) => a.includes(o)).length : 0
+    const fullA = openingKey(first?.text, 600)
+    const fullB = openingKey(q?.text, 600)
+    const exactSameFullStem = Boolean(fullA && fullA === fullB)
+    // Near-twin stems (2022 P1 Q49/Q50 reaction sequences) share a short opening
+    // but diverge before 600 chars — never treat those as reprints.
+    const distinctFullStem = Boolean(fullA && fullB && fullA !== fullB)
+    const optionsDiffer = a.length >= 2 && b.length >= 2 && optOverlap < Math.min(2, a.length, b.length)
+    // Two match questions can share the whole List-I / List-II stem and differ only in the choices
+    // (2019 P2 chem Q15 and Q16). A reprint with scrambled choices is still a duplicate.
+    const sharedMatchAsk =
+      optionsDiffer &&
+      /correct combination considering/i.test(String(q?.text ?? '')) &&
+      /correct combination considering/i.test(String(first?.text ?? '')) &&
+      (String(labelled).match(/correct combination considering/gi) || []).length >= before.length + 1
+    // Paragraph pairs reuse "the only CORRECT combination" and differ only in the choices.
+    const pairedCombinationAsk =
+      optionsDiffer &&
+      /only (?:CORRECT|INCORRECT) combination/i.test(String(q?.text ?? '')) &&
+      /only (?:CORRECT|INCORRECT) combination/i.test(String(first?.text ?? ''))
+    const distinctMcq =
+      sharedMatchAsk ||
+      pairedCombinationAsk ||
+      (!exactSameFullStem && (optionsDiffer || distinctFullStem))
+    // Only short Match/List template lines may repeat across subjects / far slots.
+    // Real stems reprinted under another subject (institute booklet) stay duplicates.
+    const templateOpening = /matchthe(?:entries|lists|following)|colum[ni]|list[-–]?i(?!i)/i.test(key)
+    const farOrOtherSubject =
+      templateOpening &&
+      (Math.abs(i - before[0]) >= 3 ||
+        (String(first?.subject || '') &&
+          String(q?.subject || '') &&
+          String(first.subject) !== String(q.subject)))
+    if (scan) {
+      if (
+        before.length + 1 > Math.max(1, scan.get(key) || 0, timesPrinted(labelled, key)) &&
+        !distinctMcq &&
+        !farOrOtherSubject
+      ) {
+        out.set(i, before[0])
+      }
+      return
+    }
     if (a.length >= 2 && b.length >= 2) {
       if (b.filter((o) => a.includes(o)).length >= 2) out.set(i, before[0])
       return

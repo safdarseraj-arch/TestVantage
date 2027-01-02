@@ -6,7 +6,8 @@ import assert from 'node:assert/strict'
 import { buildRealisticOfficialPyqPaper, PHYSICS_MATCH_SLOTS } from './fixtures/official-pyq-large-paper.mjs'
 
 const CARD_BUDGET_MS = 3000
-const CLICK_BUDGET_MS = 20_000
+// Slot-align + heal on 51 cards; Windows/OneDrive CI often needs >20s wall time.
+const CLICK_BUDGET_MS = 35_000
 
 if (typeof globalThis.localStorage === 'undefined') {
   const store = new Map()

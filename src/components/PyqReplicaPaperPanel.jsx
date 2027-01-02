@@ -99,7 +99,7 @@ export default function PyqReplicaPaperPanel({ paperGroup, onSaved, compact = fa
         Hybrid AI writes <strong>full new papers</strong> in the spirit of{' '}
         <strong>{parent.paperLabel || parent.paperId}</strong> — one scaled-clone job per official
         question ({replicaCount} variants each). Drafts only. Labelled <strong>AI replica paper</strong>{' '}
-        (not Official PYQ). More control: <Link to={HYBRID_AI_ROUTE}>Hybrid AI</Link>.
+        (not a PYQ paper). More control: <Link to={HYBRID_AI_ROUTE}>Hybrid AI</Link>.
       </p>
       {!canRun ? (
         <p className="form-hint">

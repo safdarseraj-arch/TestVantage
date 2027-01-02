@@ -96,6 +96,8 @@ test('"Q. 12" / "3 " printed marker in front of the text is flagged and removed'
   assert.match(q3.text, /^As shown in the figures/)
   const real = mcq('3 moles of an ideal gas expand isothermally at 300 K. The work done is', ['1', '2', '3', '4'], { printedNumber: 3 })
   assert.equal(tidy.stemWithoutPrintedNumber(real, '\\item[Q.] 3 Three moles of an ideal gas'), '', 'a number that is not the scan marker stays')
+  const starred = mcq('*Q. 7 The compound(s) having peroxide linkage is(are)', ['a', 'b', 'c', 'd'], { printedNumber: 7 })
+  assert.equal(tidy.stemWithoutPrintedNumber(starred, ''), 'The compound(s) having peroxide linkage is(are)', 'FIITJEE "*Q. 7" class XI marker (2024 P2 Chem Q41)')
 })
 
 test("the card's own options repeated as [A] … [D] lines in the stem are removed", () => {

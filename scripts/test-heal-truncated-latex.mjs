@@ -602,6 +602,45 @@ assert.equal(
   'do not invent List-I when OCR has no rows',
 )
 
+const MAIN_MATCH_OCR = [
+  '\\item[28.] Match List-I with List-II.',
+  'List-I',
+  'Relation',
+  '\\item[(A)] Faraday law relation',
+  '\\item[(B)] Ampere Maxwell relation',
+  '\\item[(C)] Gauss electrostatics relation',
+  '\\item[(D)] Ampere circuital relation',
+  'List-II',
+  '\\item[(I)] Ampere circuital law',
+  '\\item[(II)] Faraday law',
+  '\\item[(III)] Ampere-Maxwell law',
+  '\\item[(IV)] Gauss law',
+  'Ans. (2)',
+  '\\item[66.] Match List-I with List-II.',
+  'List-I',
+  'Functional group (detection)',
+  '\\item[(A)] Unsaturation (Baeyer test)',
+  '\\item[(B)] Alcoholic group (Ceric ammonium nitrate test)',
+  '\\item[(C)] Aldehyde group (Tollen reagent)',
+  '\\item[(D)] Phenolic group (FeCl3 test)',
+  'List-II',
+  '\\item[(I)] Red colour Appears',
+  '\\item[(II)] Silver mirror appears',
+  '\\item[(III)] Violet colour appears',
+  '\\item[(IV)] Discharge of pink colour',
+  'Ans. (3)',
+].join('\n')
+const mainQ66 =
+  'Match List-I with List-II.\n\nList-I\nFunctional group (detection)\n(A) Unsaturation (Baeyer test)\n(B) Alcoholic group (Ceric ammonium nitrate test)\n(C) Aldehyde group (Tollen reagent)\n(D) Phenolic group (FeCl3 test)\n\nList-II\nChange observed during detection\n(I) Red colour Appears\n(II) Silver mirror appears\n(III) Violet colour appears\n(IV) Discharge of pink colour\n\nChoose the correct answer from the options given below :'
+const mainQ66Opts = ['A-III, B-IV, C-II, D-I', 'A-III, B-IV, C-I, D-II', 'A-IV, B-I, C-II, D-III', 'A-IV, B-III, C-II, D-I']
+assert.equal(
+  restoreMissingListIFromSource(mainQ66, mainQ66Opts, MAIN_MATCH_OCR),
+  mainQ66,
+  'a complete Main List-I must not take another question\'s rows (23 Jan S1 Q66)',
+)
+assert.match(restoreMissingListIFromSource(mainQ66, mainQ66Opts, MAIN_MATCH_OCR), /Unsaturation/)
+assert.doesNotMatch(restoreMissingListIFromSource(mainQ66, mainQ66Opts, MAIN_MATCH_OCR), /Faraday/)
+
 const healedListI = healOfficialPyqPaperQuestions(
   {
     exam: 'jee-advanced',

@@ -6,6 +6,8 @@ import {
   LOG_FILE,
   clearLock,
   ensureNodeModules,
+  freePort,
+  isPortTaken,
   isRunning,
   killPid,
   readLock,
@@ -19,8 +21,12 @@ const CHECK_MS = 12_000
 const RESTART_COOLDOWN_MS = 4000
 const MAX_RAPID_RESTARTS = 8
 
+/** A busy server can miss a few checks. Only a long silence counts as hung. */
+const MAX_MISSED_CHECKS = 5
+
 let rapidRestarts = 0
 let lastRestartAt = 0
+let missedChecks = 0
 
 function note(msg) {
   const line = `[${new Date().toISOString()}] ${msg}\n`
@@ -32,10 +38,19 @@ function note(msg) {
 }
 
 async function ensureVite() {
-  if (await isRunning()) {
+  if (await isRunning(8000)) {
     rapidRestarts = 0
+    missedChecks = 0
     return
   }
+
+  if (await isPortTaken()) {
+    missedChecks += 1
+    if (missedChecks < MAX_MISSED_CHECKS) return
+    note('dev-monitor: server stopped answering — restarting it')
+    freePort()
+  }
+  missedChecks = 0
 
   const now = Date.now()
   if (now - lastRestartAt < RESTART_COOLDOWN_MS) return
@@ -63,7 +78,7 @@ async function ensureVite() {
     note('dev-monitor: Vite ready')
   } catch {
     note('dev-monitor: Vite did not respond in 45s — check .dev-server.log')
-    if (lock.vitePid) killPid(lock.vitePid)
+    killPid(vitePid)
   }
 }
 

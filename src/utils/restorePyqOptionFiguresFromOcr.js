@@ -1,3 +1,4 @@
+import { memoizeInSource as rememberInSource } from './textMemo.js'
 /**
  * When Compare crops are loose (stem text / hatch inside the box) but the scan still has
  * clean SMILES for that option, prefer the SMILES. Also rebuild ranking chains that lost
@@ -5,7 +6,7 @@
  */
 
 import { isOriginalCropUrl } from './mathpixMedia.js'
-import { originalCropLooksClubbedOrWatermarkSlab } from './officialPyqCardTidy.js'
+import { originalOptionCropLooksClubbed } from './officialPyqCardTidy.js'
 import { normalizeNumberedStemSmiles } from './smilesDisplay.js'
 
 const SMILES_OPT_RE =
@@ -19,11 +20,8 @@ const RANK_OPT_RE =
 function looksLikeBadOptionCrop(url) {
   const u = String(url ?? '')
   if (!isOriginalCropUrl(u)) return false
-  if (originalCropLooksClubbedOrWatermarkSlab(u)) return true
-  const h = Number((u.match(/[?&]y0=([\d.]+)/i) || [])[1])
-  const h1 = Number((u.match(/[?&]y1=([\d.]+)/i) || [])[1])
-  if (Number.isFinite(h) && Number.isFinite(h1) && Math.abs(h1 - h) >= 0.12) return true
-  return false
+  // Wide short Fischer / multi-structure rows are good; only tall stacks are bad.
+  return originalOptionCropLooksClubbed(u)
 }
 
 /** Tall stem slab only — wide short rows are multi-structure drawings (Q78 A–D), not bad crops. */
@@ -43,8 +41,13 @@ function optionCropUrl(opt) {
 }
 
 /** @param {unknown} stem @param {unknown} source */
+const rememberedCardWindow = rememberInSource((stem, src) => findOcrWindowForCard(stem, src))
+
 function ocrWindowForCard(stem, source) {
-  const src = String(source ?? '')
+  return rememberedCardWindow(String(stem ?? ''), String(source ?? ''))
+}
+
+function findOcrWindowForCard(stem, src) {
   const plain = String(stem ?? '')
     .replace(/\\includegraphics[\s\S]*?(?:\}|$)/gi, ' ')
     .replace(/!\[[^\]]*\]\([^)]+\)/g, ' ')
@@ -196,10 +199,17 @@ export function preferOcrSmilesOverBadOptionCrops(q, source) {
     const fromLetter = bodies.get(String.fromCharCode(65 + i))
     const body = fromNum || fromLetter
     if (!body) return opt
+    // The printed drawing on the original page is the authority. SMILES from the scan
+    // often describe a different structure, so they never replace distinct printed crops.
+    if (smiles.size && isOriginalCropUrl(url) && /[?&]x0=/.test(url) && !dupCrops) return opt
     // Identical OCR SMILES/CDN bodies never beat a page crop — even a slightly wide
     // option box — or every FIITJEE structure option collapses to one drawing.
     // Exception: duplicated crop URLs already fail Quality ("two options the same").
     if (!distinctOcr && isOriginalCropUrl(url) && !dupCrops) return opt
+    // A boxed page crop is the printed graph or drawing. Four scan pictures replace it
+    // only when the crop has no page box, or the box is a clubbed stack.
+    const boxedCrop = isOriginalCropUrl(url) && /[?&]x0=[\d.]+/i.test(url) && /[?&]y0=[\d.]+/i.test(url)
+    if (fourNumbered && boxedCrop && !looksLikeBadOptionCrop(url) && !dupCrops) return opt
     if (fourNumbered || looksLikeBadOptionCrop(url) || (dupCrops && distinctOcr)) {
       changed = true
       return body
@@ -236,6 +246,7 @@ export function preferOcrSmilesOverBadStemCrops(q, source) {
         const url = urlA || urlB || ''
         const body = smiles.get(String(marker).toUpperCase())
         if (!body) return full
+        if (isOriginalCropUrl(url) && /[?&]x0=/.test(url)) return full
         if (looksLikeBadOptionCrop(url) || /<smiles>/i.test(window)) {
           return `${lead}${body}`
         }
@@ -253,7 +264,7 @@ export function preferOcrSmilesOverBadStemCrops(q, source) {
     const only = smiles.size === 1 ? [...smiles.values()][0] : `<smiles>${uniqueBare[0]}</smiles>`
     next = next.replace(
       /\\includegraphics(?:\[[^\]]*\])?\{([^}]+)\}|!\[[^\]]*\]\(([^)]+)\)/g,
-      (full, a, b) => (looksLikeTallBadStemCrop(a || b) ? only : full),
+      (full, a, b) => (!/[?&]x0=/.test(a || b) && looksLikeTallBadStemCrop(a || b) ? only : full),
     )
   }
   if (next === text) return q

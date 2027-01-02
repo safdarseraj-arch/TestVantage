@@ -42,6 +42,8 @@ export function chapterRelation(a, b) {
 
 /** "EXERCISE 3.3 (continued, Q 21-40)" is part of exercise 3.3. */
 export function bookPaperExerciseKey(paper) {
+  const stored = String(paper?.bookExerciseKey ?? '').trim()
+  if (stored) return stored
   return bookExerciseKey(String(paper?.bookExercise ?? '').replace(/\s*\(continued\b.*$/i, ''))
 }
 

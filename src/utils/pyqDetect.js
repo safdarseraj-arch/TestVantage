@@ -128,7 +128,7 @@ export function pyqProvenanceLabel(q) {
   if (src === AI_SIMILAR_SOURCE || q.bankSource === AI_SIMILAR_BANK_SOURCE) return AI_SIMILAR_SOURCE
   if (isSimilarToPyq(q)) return SIMILAR_TO_PYQ_SOURCE
   if (isPyqStyleAi(q)) return 'PYQ-style (AI)'
-  if (isOfficialPyq(q)) return 'Official PYQ'
+  if (isOfficialPyq(q)) return 'PYQ'
   if (isPyqLike(q)) return 'PYQ'
   return ''
 }

@@ -306,6 +306,7 @@ await test('one-time move: published papers become Approved, keep content, remem
     status: 'approved',
     questions: cards,
   })
+  updateOfficialPyqPendingPaper(paper.id, { adminFacts: { confirmedAt: Date.now(), confirmedBy: 'test' } })
   const row = (id, slot, text) => ({
     id,
     text,

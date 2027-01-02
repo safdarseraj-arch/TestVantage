@@ -1,0 +1,127 @@
+{
+  "paper": "JEE Advanced 2021 Paper 1",
+  "paperId": "opyq-1797228673766-l7g9zp2",
+  "originalPdf": "JA2021P1.pdf (38 pages)",
+  "finishedAt": "2026-12-14T10:41:48.020Z",
+  "slots": {
+    "filled": 57,
+    "total": 57,
+    "emptySlots": []
+  },
+  "autoFixBefore": {
+    "fixed": [
+      46,
+      47,
+      49
+    ],
+    "needsAdmin": [
+      {
+        "goTo": 31,
+        "reason": "Compare found no correction"
+      },
+      {
+        "goTo": 44,
+        "reason": "Compare found no correction"
+      }
+    ]
+  },
+  "questionCompareAll": {
+    "matches": 29,
+    "differs": 23,
+    "error": 2,
+    "differsGoTo": [
+      5,
+      6,
+      9,
+      10,
+      14,
+      15,
+      18,
+      24,
+      27,
+      28,
+      29,
+      31,
+      35,
+      36,
+      37,
+      39,
+      41,
+      42,
+      43,
+      50,
+      53,
+      54,
+      55
+    ],
+    "failedGoTo": [
+      44,
+      46
+    ]
+  },
+  "autoFixAfter": {
+    "fixed": [
+      48,
+      49
+    ],
+    "needsAdmin": []
+  },
+  "solutionCompareAll": {
+    "checked": 56,
+    "matches": 45,
+    "differs": 11,
+    "missing": 0
+  },
+  "qualityStillFailed": [
+    9,
+    31,
+    39
+  ],
+  "priorityHuman": [
+    {
+      "goTo": 24,
+      "issue": "Chem stem asks y but paper Q.5 asks x (slot mix with Q.6)"
+    },
+    {
+      "goTo": 27,
+      "issue": "Passage glued with next Q / Sol. text"
+    },
+    {
+      "goTo": 28,
+      "issue": "Wrong question body (thermo Q.14) vs printed Q.9; wrong key"
+    },
+    {
+      "goTo": 29,
+      "issue": "Missing structure options; key 2.5 vs C,D"
+    },
+    {
+      "goTo": 35,
+      "issue": "Reaction scheme needs page crop (broken LaTeX)"
+    },
+    {
+      "goTo": 36,
+      "issue": "Incomplete reactant/scheme figure"
+    },
+    {
+      "goTo": 37,
+      "issue": "Q18 not found on original page"
+    },
+    {
+      "goTo": 41,
+      "issue": "Wrong extracted question / answer A vs B"
+    },
+    {
+      "goTo": 55,
+      "issue": "Completely different stem vs printed Q14 matrix"
+    },
+    {
+      "goTo": 14,
+      "issue": "Answer key B,D vs printed A,D"
+    },
+    {
+      "goTo": 54,
+      "issue": "Option alpha = -1 vs printed alpha = 1"
+    }
+  ],
+  "autoCorrectedSources": "auto_compare on several cards (5,12,20,21,26,29,30,36,38,44,45,46,47,48,49)"
+}

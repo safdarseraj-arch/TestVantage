@@ -10,12 +10,16 @@
  */
 
 import { answerSourceBadgeLabel } from './answerProvenance.js'
+import { cleanOfficialPyqQuestionList } from './officialPyqFinalCleanup.js'
+import { getOfficialPyqUploadRepair, isOfficialPyqUploadRepairActive } from './officialPyqUploadRepair.js'
 import {
   LOCAL_QUALITY_REVISION,
   localOfficialPyqQualityCheck,
+  officialPyqInitialUploadCheck,
   persistOfficialPyqQualityRun,
 } from './officialPyqLocalQuality.js'
-import { enforceAdminFactsOnQuestions, factsForPaper } from './officialPyqAdminFacts.js'
+import { recordPipelineUpload } from './officialPyqPipelineErrors.js'
+import { alignQuestionsToAdminFactSlots, factsForPaper } from './officialPyqAdminFacts.js'
 import { letterAlternativesOf, numericalAlternativesOf } from './answerAlternatives.js'
 import {
   looksLikeAnswerKeyMappingBlob,
@@ -37,7 +41,7 @@ import {
   officialPyqPaperSourceText,
   prepareOfficialPyqHealContext,
 } from './extendTruncatedStem.js'
-import { enrichMatchListsFromOcr } from './restoreMatchListsOcr.js'
+import { enrichMatchListsFromOcr, matchListPaperAlignmentBroken } from './restoreMatchListsOcr.js'
 import { gridFieldsOf, isMatrixGridCard } from './matrixGridPyq.js'
 import { addImportedPyqs } from './pyqStore.js'
 import {
@@ -89,6 +93,7 @@ import {
   officialPyqStoredOcrText,
   pyqExtractLowCountThreshold,
   questionsFromOfficialPyqExtract,
+  trimOverCountPyqQuestions,
 } from './pyqGeminiExtract.js'
 import { sanitizeMathpixOcrText } from './mathpixQuestionSplit.js'
 import { formatStoredPrintedAnswerKey, readPrintedAnswerKey } from './printedAnswerKey.js'
@@ -189,7 +194,7 @@ export function pendingQuestionToPyqItem(paper, q, index) {
     pyqSlot: q.pyqSlot != null ? Number(q.pyqSlot) : index + 1,
     imported: true,
     officialPyq: true,
-    source: `Official PYQ · ${officialPyqPaperSourceName(paper) || `${getOfficialPyqExamLabel(examPatternId)} ${year}`}`,
+    source: `PYQ · ${officialPyqPaperSourceName(paper) || `${getOfficialPyqExamLabel(examPatternId)} ${year}`}`,
     sourceUrl: paper.sourceUrl,
     sourceLabel: paper.sourceLabel,
     answerSource,
@@ -381,12 +386,40 @@ function officialPyqApproveCheck(paper, preHealed) {
     if (!(Array.isArray(preHealed) && preHealed.length)) {
       try {
         const live = keepApprovedOfficialPyqCards(ready, healOfficialPyqPaperQuestionsEnriched(ready))
-        if (Array.isArray(live) && live.length) healed = live
+        if (Array.isArray(live) && live.length) {
+          const expectedCap = officialPyqExpectedTotal(paper)
+          const stored = Array.isArray(paper.questions) ? paper.questions : []
+          // Institute solutions OCR (FIITJEE etc.) re-heals into Sol. fragments and overshoots
+          // the confirmed paper size — keep the curated stored cards instead.
+          const liveOvershoot = expectedCap >= 40 && live.length > expectedCap + 1
+          const storedFilled = stored.filter(
+            (q) => !isOfficialPyqPlaceholder(q) && String(q?.text ?? q?.stem ?? '').trim(),
+          ).length
+          const liveFilled = live.filter(
+            (q) => !isOfficialPyqPlaceholder(q) && String(q?.text ?? q?.stem ?? '').trim(),
+          ).length
+          const storedCloser =
+            stored.length > 0 &&
+            Math.abs(stored.length - expectedCap) < Math.abs(live.length - expectedCap)
+          // Heal that drops a confirmed full paper (54 stored, 45 after OCR rebuild) keeps the stored cards.
+          const healDroppedConfirmed =
+            expectedCap >= 8 && storedFilled === expectedCap && liveFilled < storedFilled
+          if ((liveOvershoot && storedCloser) || healDroppedConfirmed) {
+            healed = stored
+          } else {
+            healed = live
+          }
+        }
       } catch {
         /* use stored cards */
       }
     }
-    healed = enforceAdminFactsOnQuestions(assignUniqueOfficialPyqNumbers(healed), paper.adminFacts, ocr)
+    const expectedCap = officialPyqExpectedTotal(paper)
+    if (expectedCap >= 40 && healed.length > expectedCap + 1) {
+      healed = trimOverCountPyqQuestions(healed, expectedCap)
+    }
+    healed = alignQuestionsToAdminFactSlots(assignUniqueOfficialPyqNumbers(healed), paper.adminFacts, ocr)
+    healed = cleanOfficialPyqQuestionList(healed, ocr)
     healedOut = healed
     if (!healed.length) {
       errors.push(
@@ -405,9 +438,13 @@ function officialPyqApproveCheck(paper, preHealed) {
     const expected = officialPyqExpectedTotal(paper)
     const filled = healed.filter((q) => !isOfficialPyqPlaceholder(q) && String(q?.text ?? '').trim()).length
     const missing = listOfficialPyqMissingSlots(healed, expected)
-    if (expected > 0 && filled < expected && missing.length) {
+    if (expected > 0 && filled < expected && missing.length && !reserved.length) {
       errors.push(
-        `Do not approve: ${filled} filled question(s), OCR/catalog shows ${expected}. Add missing questions later or re-parse.`,
+        `Do not approve: ${filled} filled question(s), OCR/catalog shows ${expected}. Run Quality check again, or use “Add missing questions later” / re-upload.`,
+      )
+    } else if (expected > 0 && filled < expected && missing.length && reserved.length) {
+      errors.push(
+        `Do not approve until reserved slot(s) are filled (${filled} ready of ${expected}). Run Quality check to pull more from the institute booklet OCR, or add questions manually.`,
       )
     }
     if (expected >= 40 && filled > expected + 1) {
@@ -440,11 +477,25 @@ function officialPyqApproveCheck(paper, preHealed) {
         `Do not approve: ${matchMissingListI.length} match-the-column question(s) are missing List-I. Re-parse stored OCR or upload again.`,
       )
     }
+    const matchAlignBroken = healed.filter(
+      (q) => !isOfficialPyqPlaceholder(q) && matchListPaperAlignmentBroken(q, ocr),
+    )
+    if (matchAlignBroken.length) {
+      const nums = matchAlignBroken
+        .map((q) => Number(q?.pyqSlot ?? q?.questionNumber) || 0)
+        .filter((n) => n > 0)
+        .slice(0, 24)
+      errors.push(
+        `Do not approve: ${matchAlignBroken.length} match-list question(s) still have List-I row pictures out of place${
+          nums.length ? ` (Go to Q ${nums.join(', ')})` : ''
+        }. Run Quality check or Auto-fix, then try again.`,
+      )
+    }
     const missingList = officialPyqMissingListMessage(healed, (q, i) =>
       storedReviewIndex(paper.questions, q, i),
     )
     if (missingList) errors.push(missingList)
-    errors.push(...paperWideQualityBlockers(paper, filled))
+    errors.push(...paperWideQualityBlockers({ ...ready, questions: healed, preparedText: ocr || ready.preparedText }, filled))
     if (paper.exam === 'jee-advanced' && !isOtherPaper(paper)) {
       const min = pyqExtractLowCountThreshold('jee-advanced')
       const ocrExpected = expectedPyqPaperQuestionTarget(paper.exam, paper.session, paper.preparedText)
@@ -486,8 +537,16 @@ export function officialPyqHealProgressPercent(done, total) {
  *
  * @param {string} paperId
  */
+function uploadRepairBlocksApproval(paperId) {
+  const state = getOfficialPyqUploadRepair(paperId)?.state
+  return isOfficialPyqUploadRepairActive(paperId) || state === 'queued' || state === 'running'
+}
+
 function* officialPyqApproveStages(paperId) {
   const paper = getOfficialPyqPendingPaper(paperId)
+  if (uploadRepairBlocksApproval(paperId)) {
+    return { ok: false, errors: ['Automatic repair is still running for this paper. Wait for it to finish before approving.'], questionCount: 0 }
+  }
   yield { pct: 2, label: 'Checking and healing the paper…' }
   const ocr = paper ? getOfficialPyqPendingOcrText(paper.id) : ''
   const ready =
@@ -518,6 +577,9 @@ function* officialPyqApproveStages(paperId) {
   if (!check.ok || !paper) {
     return { ok: false, errors: check.errors, questionCount: 0 }
   }
+  if (uploadRepairBlocksApproval(paperId)) {
+    return { ok: false, errors: ['Automatic repair is still running for this paper. Wait for it to finish before approving.'], questionCount: 0 }
+  }
 
   yield { pct: 95, label: 'Saving the approved paper…' }
   // Already healed and enriched by the gate above — these exact cards are what Publish sends later.
@@ -536,6 +598,7 @@ function* officialPyqApproveStages(paperId) {
     errors: [],
     questionCount: Array.isArray(saved.questions) ? saved.questions.length : 0,
     paperId,
+    paper: saved,
   }
 }
 
@@ -627,43 +690,58 @@ export function validateOfficialPyqForPublish(paper) {
 const FACTS_UNKNOWN_LINE = /facts card is unknown/i
 /** Soft notes that must not stop Publish once cards themselves are clean (failedGoTo empty). */
 const SOFT_PUBLISH_QUALITY_LINE =
-  /institute(?:'s)? options could not be matched|looks like official Q|text differs from the institute|Hybrid AI got a different answer|its answer and solution were not used/i
+  /institute(?:'s)? options could not be matched|looks like official Q|text differs from the institute|Institute says .+ official key says|Hybrid AI got a different answer|its answer and solution were not used/i
 
 /**
- * The quality check failed (re-run when the saved mark is from an older check), or the card count is not the count the admin confirmed
+ * Turn one quality mark into an Approve / Publish error, or '' when the mark
+ * is only a facts-unknown / soft note that confirmed facts already cover.
+ * @param {OfficialPyqPendingPaper} paper
+ * @param {{ passed?: boolean, failedGoTo?: number[], lines?: string[] } | null | undefined} quality
+ */
+function qualityMarkBlockMessage(paper, quality) {
+  if (quality?.passed !== false) return ''
+  const failed = Array.isArray(quality.failedGoTo) ? quality.failedGoTo : []
+  // Confirmed facts stand in for a scan whose instructions give no section counts.
+  // Soft institute / Hybrid AI notes alone must not freeze Publish when no card failed.
+  const lines = (Array.isArray(quality.lines) ? quality.lines : []).filter((line) => {
+    const text = String(line)
+    if (paper.adminFacts?.confirmedAt && FACTS_UNKNOWN_LINE.test(text)) return false
+    if (!failed.length && SOFT_PUBLISH_QUALITY_LINE.test(text)) return false
+    if (!failed.length && FACTS_UNKNOWN_LINE.test(text) && paper.adminFacts?.confirmedAt) return false
+    return true
+  })
+  if (!(failed.length || lines.length)) return ''
+  const nums = failed.slice(0, 24).join(', ')
+  const tip = FACTS_UNKNOWN_LINE.test(String(lines[0] || ''))
+    ? ' Open “Paper facts”, check every row, and press Confirm — then Publish again.'
+    : ' Fix it before continuing.'
+  return `The quality check has not passed.${nums ? ` Go to Q ${nums}.` : ` ${lines[0] || ''}`}${tip}`
+}
+
+/**
+ * The quality check failed (always re-run on the current cards), or the card count is not the count the admin confirmed
  * (a question lost by the split renumbers the rest, so no slot looks empty — 2025 P2 Q5).
+ * A saved pass is not trusted on its own: a later edit, or a missing mark, must not let Approve through.
  * @param {OfficialPyqPendingPaper} paper
  * @param {number} filled
  */
 function paperWideQualityBlockers(paper, filled) {
   const errors = []
-  let quality = paper?.localQuality
-  if (quality && quality.revision !== LOCAL_QUALITY_REVISION) {
-    try {
-      const ocr = String(paper.preparedText ?? '').trim() || getOfficialPyqPendingOcrText(paper.id)
-      quality = localOfficialPyqQualityCheck({ ...paper, preparedText: ocr })
-    } catch {
-      quality = null
-    }
+  const saved = paper?.localQuality
+  const savedCurrent = saved && saved.revision === LOCAL_QUALITY_REVISION ? saved : null
+  let live = null
+  try {
+    const ocr = String(paper.preparedText ?? '').trim() || getOfficialPyqPendingOcrText(paper.id)
+    live = localOfficialPyqQualityCheck({ ...paper, preparedText: ocr })
+  } catch {
+    live = null
   }
-  if (quality?.passed === false) {
-    const failed = Array.isArray(quality.failedGoTo) ? quality.failedGoTo : []
-    // Confirmed facts stand in for a scan whose instructions give no section counts.
-    // Soft institute / Hybrid AI notes alone must not freeze Publish when no card failed.
-    const lines = (Array.isArray(quality.lines) ? quality.lines : []).filter((line) => {
-      const text = String(line)
-      if (paper.adminFacts?.confirmedAt && FACTS_UNKNOWN_LINE.test(text)) return false
-      if (!failed.length && SOFT_PUBLISH_QUALITY_LINE.test(text)) return false
-      if (!failed.length && FACTS_UNKNOWN_LINE.test(text) && paper.adminFacts?.confirmedAt) return false
-      return true
-    })
-    if (failed.length || lines.length) {
-      const nums = failed.slice(0, 24).join(', ')
-      const tip = FACTS_UNKNOWN_LINE.test(String(lines[0] || ''))
-        ? ' Open “Paper facts”, check every row, and press Confirm — then Publish again.'
-        : ' Fix it before continuing.'
-      errors.push(`The quality check has not passed.${nums ? ` Go to Q ${nums}.` : ` ${lines[0] || ''}`}${tip}`)
-    }
+  const savedBlock = qualityMarkBlockMessage(paper, savedCurrent)
+  const liveBlock = live ? qualityMarkBlockMessage(paper, live) : ''
+  if (savedBlock) errors.push(savedBlock)
+  else if (liveBlock) errors.push(liveBlock)
+  else if (!live && !savedCurrent) {
+    errors.push('The quality check has not passed. Run the quality check again. Fix it before continuing.')
   }
   const facts = paper?.adminFacts?.confirmedAt ? factsForPaper(paper) : null
   const expected = facts?.known && facts.source === 'admin' ? Number(facts.expectedQuestionCount) || 0 : 0
@@ -1246,12 +1324,17 @@ export function importQuestionsToOfficialPyqPending(input) {
     throw new Error('No questions found to import. Check the file or paste again.')
   }
   const ocr = String(input.preparedText || '')
+  const uploadConfirmed = Math.floor(
+    Number(input.uploadConfirmedExpected ?? input.expectedQuestionCount) || 0,
+  )
+  const confirmed = uploadConfirmed >= 8 ? uploadConfirmed : 0
   const expected =
-    ocr.length >= 80
-      ? expectedPyqPaperQuestionTarget(input.exam, input.session, ocr)
+    confirmed ||
+    (ocr.length >= 80
+      ? expectedPyqPaperQuestionTarget(input.exam, input.session, ocr, confirmed)
       : questions.length >= 40
-        ? expectedPyqPaperQuestionTarget(input.exam, input.session, '')
-        : undefined
+        ? expectedPyqPaperQuestionTarget(input.exam, input.session, '', confirmed)
+        : undefined)
   const saved = addOfficialPyqPendingPaper({
     ...(isOtherPaper(input)
       ? { paperKind: isBookPaper(input) ? 'book' : 'other', paperName: input.paperName, ...bookPaperFields(input) }
@@ -1269,6 +1352,7 @@ export function importQuestionsToOfficialPyqPending(input) {
     notes: input.notes,
     preparedText: input.preparedText,
     expectedQuestionCount: expected,
+    ...(confirmed ? { uploadConfirmedExpected: confirmed } : {}),
     questions: questions.map((q, i) => ({
       ...q,
       provenance:
@@ -1278,6 +1362,25 @@ export function importQuestionsToOfficialPyqPending(input) {
     })),
     status: 'pending_review',
   })
+  try {
+    let initialCheck = null
+    try {
+      initialCheck = officialPyqInitialUploadCheck({
+        ...saved,
+        questions: input.questions.filter((q) => String(q?.text ?? '').trim()),
+        preparedText: input.preparedText || saved.preparedText,
+      })
+    } catch {
+      /* the count and later checks are still recorded */
+    }
+    recordPipelineUpload(saved, {
+      questions: input.questions,
+      notes: input.notes ?? saved.notes,
+      check: initialCheck,
+    })
+  } catch {
+    /* logging must never stop an upload */
+  }
   try {
     return persistOfficialPyqQualityRun(saved) || saved
   } catch {

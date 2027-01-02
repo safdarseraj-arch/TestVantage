@@ -1,6 +1,7 @@
 import { latexExtractionIncomplete } from './healTruncatedLatex.js'
 import { findOptionsBlockStart } from './mcqOptionMarkers.js'
 import { peelFiguresFromBand } from './peelGluedMcqOptions.js'
+import { labelledBandRepeatsStoredOptions } from './labelledOptionBand.js'
 import { optionsLookLikeAssertionCombinations } from './assertionCombinationMcq.js'
 import { keepLabelledStemStructures } from './restorePyqOptionFiguresFromOcr.js'
 
@@ -94,7 +95,7 @@ export function stripLeakedOptionsFromStem(stem, options = []) {
         /^\(\s*1\s*\)/.test(after.trimStart()) &&
         /\(\s*2\s*\)/.test(after) &&
         /\(\s*[34]\s*\)/.test(after)
-      if (lettered || numbered) {
+      if ((lettered || numbered) && labelledBandRepeatsStoredOptions(after, opts)) {
         // Peel only the first A–D / 1–4 band — keep a glued following question for the splitter.
         let band = after
         const lastMark = lettered
